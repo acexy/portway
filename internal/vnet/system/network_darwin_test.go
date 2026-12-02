@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -28,10 +29,11 @@ func TestDarwinRouteSnapshotIncludesDefaultAndHostRoutes(t *testing.T) {
 	defaultRoute := &route.RouteMessage{Addrs: make([]route.Addr, syscall.RTAX_MAX)}
 	defaultRoute.Addrs[syscall.RTAX_DST] = &route.Inet4Addr{}
 	defaultRoute.Addrs[syscall.RTAX_NETMASK] = &route.Inet4Addr{}
-	hostRoute := &route.RouteMessage{Flags: syscall.RTF_HOST, Addrs: make([]route.Addr, syscall.RTAX_MAX)}
+	hostRoute := &route.RouteMessage{Index: 17, Flags: syscall.RTF_HOST, Addrs: make([]route.Addr, syscall.RTAX_MAX)}
 	hostRoute.Addrs[syscall.RTAX_DST] = &route.Inet4Addr{IP: [4]byte{172, 20, 1, 2}}
 	prefixes, err := parseDarwinNetworkRoutes([]route.Message{defaultRoute, hostRoute})
-	if err != nil || len(prefixes) != 2 || prefixes[0].Bits() != 0 || prefixes[1].Bits() != 32 {
+	if err != nil || len(prefixes) != 2 || prefixes[0].Bits() != 0 || prefixes[1].Bits() != 32 ||
+		prefixes[1].interfaceIndex != 17 || prefixes[1].routeFlags != syscall.RTF_HOST {
 		t.Fatalf("route prefixes = %v, error = %v", prefixes, err)
 	}
 	defaultRoute.Addrs[syscall.RTAX_NETMASK] = nil
@@ -77,7 +79,7 @@ func TestValidateDarwinHelperSocket(t *testing.T) {
 }
 
 func TestDarwinHelperPreservesNetworkConflict(t *testing.T) {
-	response := darwinHelperResponse{Error: "route conflict", ForeignResource: true}
+	response := darwinHelperResponse{Error: "conflict_kind=route interface_name=utun7 network_agent=example", ForeignResource: true}
 	encoded, err := json.ToBytesError(response)
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +88,7 @@ func TestDarwinHelperPreservesNetworkConflict(t *testing.T) {
 	if err := json.ParseBytesError(encoded, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(decoded.networkError(), ErrForeignResource) {
+	if !errors.Is(decoded.networkError(), ErrForeignResource) || !strings.Contains(decoded.networkError().Error(), response.Error) {
 		t.Fatalf("lost conflict category: %v", decoded.networkError())
 	}
 	response.ForeignResource = false
@@ -119,5 +121,15 @@ func TestDarwinManagedDeviceWaitsAfterClose(t *testing.T) {
 	}
 	if err := managed.Close(); err != nil || checks != 2 {
 		t.Fatalf("close not idempotent: checks=%d err=%v", checks, err)
+	}
+}
+
+func TestDarwinNetworkAgentPrefersNetworkExtension(t *testing.T) {
+	output := "\tagent domain:System type:Other\n\tagent domain:NetworkExtension type:VPN flags:0x1 desc:\"Example VPN\"\n"
+	if got := darwinNetworkAgent(output); got != "NetworkExtension type:VPN flags:0x1 desc:\"Example VPN\"" {
+		t.Fatalf("unexpected agent: %q", got)
+	}
+	if got := darwinNetworkAgent("utun7: flags=8051"); got != "" {
+		t.Fatalf("attributed a generic interface: %q", got)
 	}
 }

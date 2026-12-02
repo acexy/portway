@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -116,6 +117,10 @@ func configureDarwinDevice(ctx context.Context, spec NetworkSpec) (Device, error
 		}
 		return checkNetworkConflicts(spec, routes)
 	}); err != nil {
+		var conflict *networkConflict
+		if errors.As(err, &conflict) {
+			conflict.networkAgent = darwinConflictAgent(ctx, conflict.entry)
+		}
 		return nil, err
 	}
 	device, err := OpenDevice()
@@ -421,6 +426,41 @@ func platformIdentityMatches(ownershipManifest) bool { return false }
 
 func uninstallEphemeralNetwork() (string, bool, error) { return "", false, nil }
 
+// Inspect only the matched interface, once after conflict retries are exhausted.
+func darwinConflictAgent(ctx context.Context, entry networkEntry) string {
+	if entry.interfaceName == "" || strings.HasPrefix(entry.interfaceName, "-") {
+		return ""
+	}
+	queryContext, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(queryContext, "/sbin/ifconfig", "-v", entry.interfaceName).Output()
+	if err != nil {
+		return ""
+	}
+	device, err := net.InterfaceByName(entry.interfaceName)
+	if err != nil || device.Index != entry.interfaceIndex {
+		return ""
+	}
+	return darwinNetworkAgent(string(output))
+}
+
+func darwinNetworkAgent(output string) string {
+	var first string
+	for line := range strings.SplitSeq(output, "\n") {
+		agent, ok := strings.CutPrefix(strings.TrimSpace(line), "agent domain:")
+		if !ok || len(agent) > 256 {
+			continue
+		}
+		if strings.HasPrefix(agent, "NetworkExtension ") {
+			return agent
+		}
+		if first == "" {
+			first = agent
+		}
+	}
+	return first
+}
+
 func darwinRouteMessages() ([]route.Message, error) {
 	data, err := route.FetchRIB(syscall.AF_INET, route.RIBTypeRoute, 0)
 	if err != nil {
@@ -429,7 +469,7 @@ func darwinRouteMessages() ([]route.Message, error) {
 	return route.ParseRIB(route.RIBTypeRoute, data)
 }
 
-func darwinNetworkRoutes() ([]netip.Prefix, error) {
+func darwinNetworkRoutes() ([]networkEntry, error) {
 	messages, err := darwinRouteMessages()
 	if err != nil {
 		return nil, err
@@ -437,8 +477,8 @@ func darwinNetworkRoutes() ([]netip.Prefix, error) {
 	return parseDarwinNetworkRoutes(messages)
 }
 
-func parseDarwinNetworkRoutes(messages []route.Message) ([]netip.Prefix, error) {
-	var prefixes []netip.Prefix
+func parseDarwinNetworkRoutes(messages []route.Message) ([]networkEntry, error) {
+	var prefixes []networkEntry
 	for _, message := range messages {
 		entry, ok := message.(*route.RouteMessage)
 		if !ok || len(entry.Addrs) <= syscall.RTAX_DST {
@@ -463,7 +503,9 @@ func parseDarwinNetworkRoutes(messages []route.Message) ([]netip.Prefix, error) 
 				return nil, errors.New("non-contiguous macOS IPv4 route netmask")
 			}
 		}
-		prefixes = append(prefixes, netip.PrefixFrom(netip.AddrFrom4(destination.IP), bits))
+		prefixes = append(prefixes, networkEntry{
+			Prefix: netip.PrefixFrom(netip.AddrFrom4(destination.IP), bits), interfaceIndex: entry.Index, routeFlags: entry.Flags,
+		})
 	}
 	return prefixes, nil
 }

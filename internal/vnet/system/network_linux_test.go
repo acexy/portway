@@ -25,9 +25,13 @@ func TestLinuxOwnershipRequiresInterfaceBinding(t *testing.T) {
 }
 
 func TestLinuxRoutesIncludeHostAndNonMainTables(t *testing.T) {
-	routes, err := parseLinuxNetworkRoutes([]byte(`[{"dst":"default"},{"dst":"172.20.1.2","table":"local"},{"dst":"172.16.0.0/12","table":100}]`))
+	routes, err := parseLinuxNetworkRoutes([]byte(`[{"dst":"default"},{"dst":"172.20.1.2","table":"local","dev":"docker0","protocol":"kernel"},{"dst":"172.16.0.0/12","table":100}]`))
 	if err != nil || len(routes) != 2 || routes[0].Bits() != 32 || routes[1].Bits() != 12 {
 		t.Fatalf("routes = %v, error = %v", routes, err)
+	}
+	if routes[0].interfaceName != "docker0" || routes[0].routeProtocol != "kernel" ||
+		routes[0].routeTable != "local" || routes[1].routeTable != "100" {
+		t.Fatalf("missing route diagnostics: %+v, %+v", routes[0], routes[1])
 	}
 	if _, err := parseLinuxNetworkRoutes([]byte(`[{"dst":"invalid"}]`)); err == nil {
 		t.Fatal("invalid route snapshot accepted")
