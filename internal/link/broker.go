@@ -13,7 +13,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/acexy/golang-toolkit/util/coll"
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/protocol"
@@ -341,19 +340,9 @@ func (broker *Broker) BindWithActivation(
 	broker.mutex.Lock()
 	pending := broker.pending[binding.LinkID]
 	if pending != nil && !time.Now().Before(pending.expiresAt) {
-		delete(broker.pending, binding.LinkID)
-		broker.decrementPendingLocked(pending.target)
-		pending.timer.Stop()
+		broker.removePendingLocked(pending)
 		broker.mutex.Unlock()
-		if pending.target.Reservation != nil {
-			pending.target.Reservation.Close()
-		}
-		if pending.onCancel != nil {
-			pending.onCancel(binding.LinkID)
-		}
-		if pending.ready != nil {
-			pending.ready <- linkOpenResult{err: context.DeadlineExceeded}
-		}
+		pending.finishCancellation(context.DeadlineExceeded)
 		return broker.rejectBinding(connection, binding.LinkID, protocol.LinkErrorInvalidBinding)
 	}
 	if pending == nil ||
@@ -368,8 +357,7 @@ func (broker *Broker) BindWithActivation(
 		broker.mutex.Unlock()
 		return broker.rejectBinding(connection, binding.LinkID, protocol.LinkErrorInvalidBinding)
 	}
-	delete(broker.pending, binding.LinkID)
-	broker.decrementPendingLocked(pending.target)
+	broker.removePendingLocked(pending)
 	pending.timer.Stop()
 	linkContext, cancelLink := context.WithCancel(ctx)
 	managed := newManagedLinkConnection(connection)
@@ -476,19 +464,9 @@ func (broker *Broker) cancel(linkID string, notify bool, err error) {
 		broker.mutex.Unlock()
 		return
 	}
-	delete(broker.pending, linkID)
-	broker.decrementPendingLocked(pending.target)
+	broker.removePendingLocked(pending)
 	broker.mutex.Unlock()
-	pending.timer.Stop()
-	if pending.target.Reservation != nil {
-		pending.target.Reservation.Close()
-	}
-	if pending.onCancel != nil {
-		pending.onCancel(linkID)
-	}
-	if pending.ready != nil {
-		pending.ready <- linkOpenResult{err: err}
-	}
+	pending.finishCancellation(err)
 	if notify {
 		broker.notifyCancellation(pending.target, linkID)
 	}
@@ -515,19 +493,9 @@ func (broker *Broker) cancelMatching(linkID string, err error, allowed func(Targ
 		broker.mutex.Unlock()
 		return
 	}
-	delete(broker.pending, linkID)
-	broker.decrementPendingLocked(pending.target)
+	broker.removePendingLocked(pending)
 	broker.mutex.Unlock()
-	pending.timer.Stop()
-	if pending.target.Reservation != nil {
-		pending.target.Reservation.Close()
-	}
-	if pending.onCancel != nil {
-		pending.onCancel(linkID)
-	}
-	if pending.ready != nil {
-		pending.ready <- linkOpenResult{err: err}
-	}
+	pending.finishCancellation(err)
 	broker.notifyCancellation(pending.target, linkID)
 }
 
@@ -548,49 +516,59 @@ func (broker *Broker) notifyCancellation(target Target, linkID string) {
 	})
 }
 
-func (broker *Broker) CancelSession(clientID string, sessionID string) {
-	broker.mutex.Lock()
-	pendingIDs := make([]string, 0)
-	active := make([]*managedLinkConnection, 0)
-	for linkID, pending := range broker.pending {
-		if pending.target.ClientID == clientID && pending.target.SessionID == sessionID {
-			pendingIDs = append(pendingIDs, linkID)
-		}
+func (broker *Broker) removePendingLocked(pending *brokerPendingLink) {
+	delete(broker.pending, pending.linkID)
+	broker.decrementPendingLocked(pending.target)
+}
+
+func (pending *brokerPendingLink) finishCancellation(err error) {
+	pending.timer.Stop()
+	if pending.target.Reservation != nil {
+		pending.target.Reservation.Close()
 	}
-	for _, link := range broker.active {
-		if link.target.ClientID == clientID && link.target.SessionID == sessionID {
-			active = append(active, link.connection)
-		}
+	if pending.onCancel != nil {
+		pending.onCancel(pending.linkID)
 	}
-	broker.mutex.Unlock()
-	for _, linkID := range pendingIDs {
-		broker.cancel(linkID, false, context.Canceled)
-	}
-	for _, connection := range active {
-		connection.Close()
+	if pending.ready != nil {
+		pending.ready <- linkOpenResult{err: err}
 	}
 }
 
+func (broker *Broker) CancelSession(clientID string, sessionID string) {
+	broker.cancelLinks(func(target Target) bool {
+		return target.ClientID == clientID && target.SessionID == sessionID
+	}, context.Canceled)
+}
+
 func (broker *Broker) CancelBinding(bindingID string) {
+	broker.cancelLinks(func(target Target) bool { return target.BindingID == bindingID }, context.Canceled)
+}
+
+// A nil selector closes admission and revokes all links in the same critical section.
+func (broker *Broker) cancelLinks(matches func(Target) bool, err error) {
+	var pendingLinks []*brokerPendingLink
+	var connections []*managedLinkConnection
 	broker.mutex.Lock()
-	pendingIDs := make([]string, 0)
-	active := make([]*managedLinkConnection, 0)
-	for linkID, pending := range broker.pending {
-		if pending.target.BindingID == bindingID {
-			pendingIDs = append(pendingIDs, linkID)
+	if matches == nil {
+		broker.closed = true
+	}
+	for _, pending := range broker.pending {
+		if matches == nil || matches(pending.target) {
+			broker.removePendingLocked(pending)
+			pendingLinks = append(pendingLinks, pending)
 		}
 	}
-	for _, link := range broker.active {
-		if link.target.BindingID == bindingID {
-			active = append(active, link.connection)
+	for _, active := range broker.active {
+		if matches == nil || matches(active.target) {
+			connections = append(connections, active.connection)
 		}
 	}
 	broker.mutex.Unlock()
-	for _, linkID := range pendingIDs {
-		broker.cancel(linkID, false, context.Canceled)
-	}
-	for _, connection := range active {
+	for _, connection := range connections {
 		connection.Close()
+	}
+	for _, pending := range pendingLinks {
+		pending.finishCancellation(err)
 	}
 }
 
@@ -623,20 +601,7 @@ func (broker *Broker) ReportFailure(
 
 func (broker *Broker) Close() {
 	broker.closeOnce.Do(func() {
-		broker.mutex.Lock()
-		broker.closed = true
-		pendingIDs := coll.MapKeys(broker.pending)
-		active := make([]*managedLinkConnection, 0, len(broker.active))
-		for _, link := range broker.active {
-			active = append(active, link.connection)
-		}
-		broker.mutex.Unlock()
-		for _, linkID := range pendingIDs {
-			broker.cancel(linkID, false, net.ErrClosed)
-		}
-		for _, connection := range active {
-			connection.Close()
-		}
+		broker.cancelLinks(nil, net.ErrClosed)
 	})
 	broker.sendWaitGroup.Wait()
 }

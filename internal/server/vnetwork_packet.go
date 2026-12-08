@@ -48,7 +48,9 @@ func (runtime *serverVNetRuntime) readDevice(device system.Device) {
 			_ = device.Close()
 			return
 		}
-		packet := append([]byte(nil), buffer[:length]...)
+		// Observation and routing borrow this buffer until dispatch returns.
+		// Enqueue takes its own copy only after the destination admits the packet.
+		packet := buffer[:length]
 		runtime.mutex.RLock()
 		userspaceTCP := runtime.userspaceTCP
 		runtime.mutex.RUnlock()

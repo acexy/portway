@@ -132,3 +132,56 @@ func (notice *pausedPeerNotice) SetWriteDeadline(deadline time.Time) error {
 	return nil
 }
 func (notice *pausedPeerNotice) Close() error { return nil }
+
+func BenchmarkRelayWithoutPeerRegistration(b *testing.B) {
+	for _, size := range []int{0, vnetMaximumPeerPairs - 1} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			runtime := &serverVNetRuntime{sessions: make(map[string]serverVNetSession), peerPairs: make(map[string]*serverVNetPeerPair)}
+			for i := range size {
+				first, second := fmt.Sprint(i), fmt.Sprint(i+1)
+				key, _, _ := peerPairKey(first, second)
+				runtime.peerPairs[key] = &serverVNetPeerPair{firstID: first, secondID: second}
+			}
+			runtime.sessions["source"] = serverVNetSession{}
+			runtime.sessions["target"] = serverVNetSession{}
+			b.ReportAllocs()
+			for b.Loop() {
+				runtime.offerPeer("source", "target")
+			}
+		})
+	}
+}
+
+func TestPeerQuotaSurvivesReplacementAndReleasesOnRemoval(t *testing.T) {
+	runtime := &serverVNetRuntime{
+		sessions:   make(map[string]serverVNetSession),
+		peerPairs:  make(map[string]*serverVNetPeerPair),
+		peerCounts: make(map[string]int),
+	}
+	registered := serverVNetSession{peerFingerprint: "registered"}
+	runtime.sessions["source"] = registered
+	runtime.sessions["next"] = registered
+	for i := range vnetMaximumNodePeers {
+		id := fmt.Sprint(i)
+		key, first, second := peerPairKey("source", id)
+		runtime.storePeerPairLocked(key, &serverVNetPeerPair{firstID: first, secondID: second})
+	}
+	if runtime.canOfferPeerLocked("source", "next") {
+		t.Fatal("full node admitted another pair")
+	}
+	key, first, second := peerPairKey("source", "0")
+	now := time.Now()
+	replacement := &serverVNetPeerPair{firstID: first, secondID: second, retryAfter: now}
+	runtime.storePeerPairLocked(key, replacement)
+	if runtime.peerCounts["source"] != vnetMaximumNodePeers || runtime.peerCounts["0"] != 1 {
+		t.Fatal("replacing a generation consumed extra quota")
+	}
+	runtime.expirePeerPairs(now)
+	if !runtime.canOfferPeerLocked("source", "next") || runtime.peerCounts["0"] != 0 {
+		t.Fatal("expired pair retained quota")
+	}
+	runtime.revokeClientPeers("source", "test")
+	if len(runtime.peerCounts) != 0 || len(runtime.peerPairs) != 0 {
+		t.Fatal("revocation retained pair counts")
+	}
+}

@@ -47,6 +47,7 @@ type UserspaceTCP struct {
 	stack        *stack.Stack
 	link         *channel.Endpoint
 	localIP      netip.Addr
+	mtu          uint16
 	output       func([]byte) error
 	mutex        sync.Mutex
 	flows        map[packetdata.Key]time.Time
@@ -60,6 +61,7 @@ type UserspaceTCP struct {
 }
 
 // NewUserspaceTCP creates one bounded IPv4 TCP/UDP stack for a VNet endpoint.
+// Output borrows the packet bytes until the callback returns.
 func NewUserspaceTCP(
 	parent context.Context,
 	localIP netip.Addr,
@@ -102,7 +104,7 @@ func NewUserspaceTCP(
 	}})
 	runtime := &UserspaceTCP{
 		context: ctx, cancel: cancel, stack: networkStack, link: linkEndpoint,
-		localIP: localIP, output: output, flows: make(map[packetdata.Key]time.Time),
+		localIP: localIP, mtu: mtu, output: output, flows: make(map[packetdata.Key]time.Time),
 		hostFlows:    make(map[packetdata.Key]time.Time),
 		flowCancels:  make(map[packetdata.Key]*userspaceFlowOwner),
 		connections:  make(chan struct{}, userspaceTCPMaximumConnections),
@@ -122,7 +124,12 @@ func NewUserspaceTCP(
 // ObserveHostPacket reserves reply delivery to the host before sending its first packet.
 func (runtime *UserspaceTCP) ObserveHostPacket(packet []byte) bool {
 	flow, err := packetdata.ParseIPv4(packet)
-	if err != nil || flow.SourceIP != runtime.localIP {
+	return err == nil && runtime.ObserveHostFlow(flow)
+}
+
+// ObserveHostFlow records a host packet whose IPv4 flow has already been validated.
+func (runtime *UserspaceTCP) ObserveHostFlow(flow packetdata.Flow) bool {
+	if flow.SourceIP != runtime.localIP {
 		return false
 	}
 	key := packetdata.MakeKey(flow)
@@ -157,8 +164,8 @@ func userspaceFlowIdle(protocol uint8) time.Duration {
 // Rejected input is consumed, so capacity pressure never changes delivery mode.
 func (runtime *UserspaceTCP) Handle(packet []byte) bool {
 	flow, err := packetdata.ParseIPv4(packet)
-	if err != nil || (flow.Protocol != packetdata.ProtocolTCP && flow.Protocol != packetdata.ProtocolUDP) ||
-		flow.DestinationIP != runtime.localIP {
+	if err != nil || flow.DestinationIP != runtime.localIP ||
+		(flow.Protocol == packetdata.ProtocolUDP && len(packet) > int(runtime.mtu)) {
 		return true
 	}
 	key := packetdata.MakeKey(flow)
@@ -237,22 +244,21 @@ func (runtime *UserspaceTCP) forwardUDP(request *udp.ForwarderRequest) bool {
 	go func() {
 		defer runtime.waitGroup.Done()
 		defer func() { <-runtime.associations }()
-		defer remote.Close()
-		defer local.Close()
-		forwardUDPAssociation(runtime.context, remote, local)
+		forwardUDPAssociation(runtime.context, remote, local, runtime.mtu)
 	}()
 	return true
 }
 
-func forwardUDPAssociation(ctx context.Context, remote, local net.Conn) {
+// forwardUDPAssociation owns both connections until both copy loops exit.
+func forwardUDPAssociation(ctx context.Context, remote, local net.Conn, mtu uint16) {
 	associationContext, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var lastActivity atomic.Int64
 	lastActivity.Store(time.Now().UnixNano())
 	var waitGroup sync.WaitGroup
-	copyDatagrams := func(destination, source net.Conn) {
+	copyDatagrams := func(destination, source net.Conn, maxPayload int) {
 		defer waitGroup.Done()
-		buffer := make([]byte, userspaceUDPMaximumPayload)
+		buffer := make([]byte, maxPayload)
 		for {
 			deadline := time.Unix(0, lastActivity.Load()).Add(userspaceUDPAssociationIdle)
 			if err := source.SetReadDeadline(deadline); err != nil {
@@ -278,11 +284,11 @@ func forwardUDPAssociation(ctx context.Context, remote, local net.Conn) {
 		}
 	}
 	waitGroup.Add(2)
-	go copyDatagrams(local, remote)
-	go copyDatagrams(remote, local)
+	go copyDatagrams(local, remote, int(mtu)-header.IPv4MinimumSize-header.UDPMinimumSize)
+	go copyDatagrams(remote, local, userspaceUDPMaximumPayload)
 	<-associationContext.Done()
-	_ = remote.SetDeadline(time.Now())
-	_ = local.SetDeadline(time.Now())
+	_ = remote.Close()
+	_ = local.Close()
 	waitGroup.Wait()
 }
 
@@ -340,11 +346,11 @@ func (runtime *UserspaceTCP) writePackets() {
 			return
 		}
 		view := packet.ToView()
-		data := append([]byte(nil), view.AsSlice()...)
-		view.Release()
 		packet.DecRef()
+		data := view.AsSlice()
 		runtime.observeOutput(data)
 		_ = runtime.output(data)
+		view.Release()
 	}
 }
 

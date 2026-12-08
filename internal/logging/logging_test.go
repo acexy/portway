@@ -133,3 +133,15 @@ func TestWindowCounterEmitsFirstAndAggregatesSuppressedEvents(t *testing.T) {
 		t.Fatalf("next window record = (%d, %t), want (2, true)", count, emit)
 	}
 }
+
+func TestDiagnosticEventFieldsPreservePrecedence(t *testing.T) {
+	component := New("http").WithFields(map[string]any{"client": "stable", "scope": "proxy"})
+	fields := map[string]any{"component": "override", "client": "event"}
+	entry := component.eventEntry(fields)
+	if entry.Data["component"] != "override" || entry.Data["client"] != "event" || entry.Data["scope"] != "proxy" {
+		t.Fatalf("unexpected diagnostic fields: %v", entry.Data)
+	}
+	if component.fields["client"] != "stable" || len(fields) != 2 {
+		t.Fatal("emitting an event mutated its input fields")
+	}
+}

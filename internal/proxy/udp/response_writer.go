@@ -31,14 +31,18 @@ func (writer *ResponseWriter) Write(ctx context.Context, payload []byte, address
 	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
 		deadline = parentDeadline
 	}
-	timer := time.NewTimer(time.Until(deadline))
-	defer timer.Stop()
 	select {
 	case writer.gate <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return os.ErrDeadlineExceeded
+	default:
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		select {
+		case writer.gate <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return os.ErrDeadlineExceeded
+		}
 	}
 	defer func() { <-writer.gate }()
 	if err := ctx.Err(); err != nil {

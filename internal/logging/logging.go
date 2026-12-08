@@ -184,6 +184,18 @@ func (l *Logger) WithFields(fields map[string]any) *Logger {
 	}
 }
 
+func (l *Logger) TraceEnabled() bool { return logger.Logrus().IsLevelEnabled(logrus.TraceLevel) }
+func (l *Logger) DebugEnabled() bool { return logger.Logrus().IsLevelEnabled(logrus.DebugLevel) }
+
+// Event fields override stable fields, including the component, as in WithField.
+func (l *Logger) eventEntry(fields map[string]any) *logrus.Entry {
+	combined := make(logrus.Fields, len(l.fields)+len(fields)+1)
+	combined["component"] = l.component
+	coll.MapMerge(combined, l.fields)
+	coll.MapMerge(combined, fields)
+	return logger.Logrus().WithFields(combined)
+}
+
 // Trace writes detailed protocol and lifecycle diagnostics.
 func (l *Logger) Trace(message string) {
 	entry := logger.Logrus().WithField("component", l.component)
@@ -204,14 +216,9 @@ func (l *Logger) TraceWithField(message string, field string, value any) {
 
 // TraceWithFields writes a trace message with event-specific fields.
 func (l *Logger) TraceWithFields(message string, fields map[string]any) {
-	entry := logger.Logrus().WithField("component", l.component)
-	for stableField, stableValue := range l.fields {
-		entry = entry.WithField(stableField, stableValue)
+	if l.TraceEnabled() {
+		l.eventEntry(fields).Trace(message)
 	}
-	for field, value := range fields {
-		entry = entry.WithField(field, value)
-	}
-	entry.Trace(message)
 }
 
 // Debug writes low-frequency request or connection diagnostics.
@@ -225,14 +232,9 @@ func (l *Logger) Debug(message string) {
 
 // DebugWithFields writes debug diagnostics with event-specific fields.
 func (l *Logger) DebugWithFields(message string, fields map[string]any) {
-	entry := logger.Logrus().WithField("component", l.component)
-	for stableField, stableValue := range l.fields {
-		entry = entry.WithField(stableField, stableValue)
+	if l.DebugEnabled() {
+		l.eventEntry(fields).Debug(message)
 	}
-	for field, value := range fields {
-		entry = entry.WithField(field, value)
-	}
-	entry.Debug(message)
 }
 
 // Info writes an informational message.

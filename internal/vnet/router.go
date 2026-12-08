@@ -60,10 +60,13 @@ type routingPolicy struct {
 }
 
 type flowState struct {
-	serviceIP   netip.Addr
-	servicePort uint16
-	protocol    uint8
-	expiresAt   time.Time
+	serviceIP    netip.Addr
+	servicePort  uint16
+	protocol     uint8
+	channelCount uint8
+	channelIndex uint8
+	cleanupIndex int
+	expiresAt    time.Time
 }
 
 // Router owns the bounded authorization state for VNet packet routing.
@@ -76,6 +79,8 @@ type Router struct {
 	policyRejected      uint64
 	policy              routingPolicy
 	flows               map[packetdata.Key]flowState
+	cleanupKeys         []packetdata.Key
+	cleanupCursor       int
 	nodeFlows           map[netip.Addr]int
 	maxFlows            int
 	tcpIdle             time.Duration
@@ -207,7 +212,7 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 		return Destination{}, ErrTargetUnavailable
 	}
 	if router.nextCleanup.IsZero() || !now.Before(router.nextCleanup) {
-		router.removeExpiredLocked(now, routerCleanupBatchSize)
+		router.removeExpiredLocked(now)
 		router.nextCleanup = now.Add(time.Second)
 	}
 	key := packetdata.MakeKey(flow)
@@ -234,8 +239,10 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 		}
 		if atCapacity() {
 			if !now.Before(router.nextCapacityCleanup) {
-				router.removeExpiredLocked(now, router.maxFlows)
-				router.nextCapacityCleanup = now.Add(time.Second)
+				// Spread a full rotation over one second of sustained pressure.
+				batches := (len(router.flows) + routerCleanupBatchSize - 1) / routerCleanupBatchSize
+				router.nextCapacityCleanup = now.Add(time.Second / time.Duration(batches))
+				router.removeExpiredLocked(now)
 			}
 			if atCapacity() {
 				router.capacityRejected++
@@ -251,14 +258,16 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 			return Destination{}, err
 		}
 		state = flowState{
-			serviceIP:   flow.DestinationIP,
-			servicePort: flow.DestinationPort,
-			protocol:    flow.Protocol,
+			serviceIP:    flow.DestinationIP,
+			servicePort:  flow.DestinationPort,
+			protocol:     flow.Protocol,
+			cleanupIndex: len(router.cleanupKeys),
 		}
 		router.nodeFlows[flow.SourceIP]++
 		if flow.DestinationIP != flow.SourceIP {
 			router.nodeFlows[flow.DestinationIP]++
 		}
+		router.cleanupKeys = append(router.cleanupKeys, key)
 		router.flows[key] = state
 	}
 	if flow.Protocol == packetdata.ProtocolTCP {
@@ -266,16 +275,20 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 	} else {
 		state.expiresAt = now.Add(router.udpIdle)
 	}
+	if state.channelCount != router.policy.packetChannels {
+		channelIndex, err := packetdata.ChannelIndex(flow, router.policy.packetChannels)
+		if err != nil {
+			return Destination{}, err
+		}
+		state.channelIndex = channelIndex
+		state.channelCount = router.policy.packetChannels
+	}
 	if flow.IsTCPReset() {
 		router.removeFlowLocked(key)
 	} else {
 		router.flows[key] = state
 	}
-	channelIndex, err := packetdata.ChannelIndex(flow, router.policy.packetChannels)
-	if err != nil {
-		return Destination{}, err
-	}
-	destination := Destination{VirtualIP: flow.DestinationIP, ChannelIndex: channelIndex, PolicyGeneration: router.policyGeneration}
+	destination := Destination{VirtualIP: flow.DestinationIP, ChannelIndex: state.channelIndex, PolicyGeneration: router.policyGeneration}
 	if flow.DestinationIP == router.policy.serverIP {
 		destination.Kind = DestinationServer
 	} else {
@@ -292,23 +305,35 @@ func (router *Router) IsCurrent(destination Destination) bool {
 	return router.policy.enabled && router.policyGeneration == destination.PolicyGeneration
 }
 
-func (router *Router) removeExpiredLocked(now time.Time, limit int) {
-	inspected := 0
-	for key, state := range router.flows {
-		if !now.Before(state.expiresAt) {
-			router.removeFlowLocked(key)
+func (router *Router) removeExpiredLocked(now time.Time) {
+	for range min(routerCleanupBatchSize, len(router.cleanupKeys)) {
+		if router.cleanupCursor >= len(router.cleanupKeys) {
+			router.cleanupCursor = 0
 		}
-		inspected++
-		if inspected >= limit {
-			return
+		key := router.cleanupKeys[router.cleanupCursor]
+		if now.Before(router.flows[key].expiresAt) {
+			router.cleanupCursor++
+		} else {
+			// The last key moves into this slot. Inspect it before advancing.
+			router.removeFlowLocked(key)
 		}
 	}
 }
 
 func (router *Router) removeFlowLocked(key packetdata.Key) {
-	if _, exists := router.flows[key]; !exists {
+	state, exists := router.flows[key]
+	if !exists {
 		return
 	}
+	last := len(router.cleanupKeys) - 1
+	if index := state.cleanupIndex; index != last {
+		movedKey := router.cleanupKeys[last]
+		router.cleanupKeys[index] = movedKey
+		moved := router.flows[movedKey]
+		moved.cleanupIndex = index
+		router.flows[movedKey] = moved
+	}
+	router.cleanupKeys = router.cleanupKeys[:last]
 	delete(router.flows, key)
 	first, second := netip.AddrFrom4(key.FirstIP), netip.AddrFrom4(key.SecondIP)
 	router.admission.Release(first, second)

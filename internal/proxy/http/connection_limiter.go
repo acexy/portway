@@ -12,12 +12,37 @@ import (
 
 var errConnectionCapacity = errors.New("HTTP backend connection capacity reached")
 
+const responseBufferSize = 32 * 1024
+const maxIdleResponseBuffers = 32
+
+// Each response borrows one private buffer until ReverseProxy finishes copying.
+type responseBufferPool chan []byte
+
+func (pool responseBufferPool) Get() []byte {
+	select {
+	case buffer := <-pool:
+		return buffer
+	default:
+		return make([]byte, responseBufferSize)
+	}
+}
+
+func (pool responseBufferPool) Put(buffer []byte) {
+	// Idle buffers can outlive their binding and be reused by another domain.
+	clear(buffer)
+	select {
+	case pool <- buffer:
+	default:
+	}
+}
+
 // ConnectionLimiter bounds pooled backend connections across all domains.
 type ConnectionLimiter struct {
-	slots chan struct{}
-	mutex sync.Mutex
-	pools map[*stdhttp.Transport]*list.Element
-	idle  list.List
+	slots           chan struct{}
+	mutex           sync.Mutex
+	pools           map[*stdhttp.Transport]*list.Element
+	idle            list.List
+	responseBuffers responseBufferPool
 }
 
 // NewConnectionLimiter creates one context-aware global connection limiter.
@@ -26,8 +51,9 @@ func NewConnectionLimiter(maximum int) *ConnectionLimiter {
 		maximum = 1
 	}
 	return &ConnectionLimiter{
-		slots: make(chan struct{}, maximum),
-		pools: make(map[*stdhttp.Transport]*list.Element),
+		slots:           make(chan struct{}, maximum),
+		pools:           make(map[*stdhttp.Transport]*list.Element),
+		responseBuffers: make(responseBufferPool, min(maximum, maxIdleResponseBuffers)),
 	}
 }
 

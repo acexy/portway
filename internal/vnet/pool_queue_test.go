@@ -1,6 +1,7 @@
 package vnet
 
 import (
+	"bytes"
 	"errors"
 	"net"
 	"sync"
@@ -128,5 +129,21 @@ func TestQueuedPoolRechecksAuthorization(t *testing.T) {
 	}
 	if received[1] != 4 {
 		t.Fatal("revoked queued packet was delivered")
+	}
+}
+
+func TestEnqueueOwnsPacketAfterInputBufferReuse(t *testing.T) {
+	pool, peer, _ := queuedTestPool(t)
+	packet := []byte{1, 2, 3}
+	if err := pool.Enqueue(packet, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	clear(packet)
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadPacket(peer, 1150)
+	if err != nil || !bytes.Equal(got, []byte{1, 2, 3}) {
+		t.Fatalf("queued packet after input reuse = %v, %v", got, err)
 	}
 }

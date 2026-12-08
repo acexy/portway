@@ -1,7 +1,11 @@
 package userspace
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -23,6 +27,12 @@ func TestUserspaceReturnsHostUDPRepliesToTUN(t *testing.T) {
 	reply := testpacket.IPv4(packetdata.ProtocolUDP, [4]byte{172, 20, 0, 3}, 53, [4]byte{172, 20, 0, 2}, 50000)
 	if !runtime.ObserveHostPacket(request) {
 		t.Fatal("host request was rejected")
+	}
+	oversized := append(bytes.Clone(reply), make([]byte, 1281-len(reply))...)
+	binary.BigEndian.PutUint16(oversized[2:4], uint16(len(oversized)))
+	binary.BigEndian.PutUint16(oversized[24:26], uint16(len(oversized)-20))
+	if !runtime.Handle(oversized) {
+		t.Fatal("oversized UDP reply reached TUN")
 	}
 	if runtime.Handle(reply) {
 		t.Fatal("host UDP reply was captured by loopback")
@@ -106,7 +116,7 @@ func TestUDPAssociationRechecksActivityAfterOldDeadline(t *testing.T) {
 	remote, local := newScriptedDatagramConn(), newScriptedDatagramConn()
 	finished := make(chan struct{})
 	go func() {
-		forwardUDPAssociation(ctx, remote, local)
+		forwardUDPAssociation(ctx, remote, local, 1150)
 		close(finished)
 	}()
 	<-remote.deadlines
@@ -200,5 +210,79 @@ func TestUserspaceOutputRefreshesFlowAndExpiredACKCannotRevive(t *testing.T) {
 	runtime.mutex.Unlock()
 	if exists {
 		t.Fatal("expired ACK recreated flow")
+	}
+}
+
+func TestUDPAssociationReadsWholeLoopbackDatagram(t *testing.T) {
+	remote, receiver := net.Pipe()
+	local, sender := net.Pipe()
+	defer receiver.Close()
+	defer sender.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		forwardUDPAssociation(ctx, remote, local, 1150)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	if err := sender.SetWriteDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte{0xa5}, userspaceUDPMaximumPayload)
+	// net.Pipe preserves this single write when the association reads it in full.
+	go func() { _, _ = sender.Write(payload) }()
+	reply := make([]byte, len(payload))
+	n, err := receiver.Read(reply)
+	if err != nil || !bytes.Equal(reply[:n], payload) {
+		t.Fatalf("forwarded %d of %d loopback bytes: %v", n, len(payload), err)
+	}
+}
+
+type pausedReadDeadlineConn struct {
+	net.Conn
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (conn *pausedReadDeadlineConn) SetReadDeadline(deadline time.Time) error {
+	close(conn.entered)
+	<-conn.resume
+	return conn.Conn.SetReadDeadline(deadline)
+}
+
+func TestUDPAssociationCancelDuringReadDeadline(t *testing.T) {
+	remote, remotePeer := net.Pipe()
+	local, localPeer := net.Pipe()
+	defer remotePeer.Close()
+	defer localPeer.Close()
+	if err := remotePeer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	paused := &pausedReadDeadlineConn{local, make(chan struct{}), make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		forwardUDPAssociation(ctx, remote, paused, 1150)
+	}()
+	<-paused.entered
+	cancel()
+	_, err := remotePeer.Read(make([]byte, 1))
+	close(paused.resume)
+	if !errors.Is(err, io.EOF) {
+		t.Errorf("remote peer read after cancellation = %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("read deadline renewal delayed association shutdown")
 	}
 }

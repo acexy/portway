@@ -41,7 +41,7 @@ func (manager *clientVNetManager) readDevice(
 			}
 			return
 		}
-		packet := append([]byte(nil), buffer[:length]...)
+		packet := buffer[:length]
 		manager.mutex.Lock()
 		if manager.device != device {
 			migrating := manager.migratingDevice == device
@@ -58,10 +58,10 @@ func (manager *clientVNetManager) readDevice(
 		if err != nil || flow.SourceIP.String() != current.ClientIP {
 			continue
 		}
-		if userspaceTCP != nil && !userspaceTCP.ObserveHostPacket(packet) {
+		if userspaceTCP != nil && !userspaceTCP.ObserveHostFlow(flow) {
 			continue
 		}
-		_ = manager.sendUserspaceTCPPacket(packet)
+		_ = manager.sendPacket(flow, packet)
 	}
 }
 
@@ -109,6 +109,10 @@ func (manager *clientVNetManager) sendUserspaceTCPPacket(packet []byte) error {
 	if err != nil {
 		return err
 	}
+	return manager.sendPacket(flow, packet)
+}
+
+func (manager *clientVNetManager) sendPacket(flow packetdata.Flow, packet []byte) error {
 	manager.mutex.Lock()
 	assignment := manager.assignment
 	peerEndpoint := manager.peerEndpoint
