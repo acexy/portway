@@ -294,7 +294,7 @@ func (manager *Registry) sync(
 			continue
 		}
 		existing := existingProxies[declaration.Name]
-		unchanged := existing != nil &&
+		unchanged := existing != nil && existing.endpoint == reusableEndpoints[declaration.RemotePort] &&
 			sameProxyDeclaration(existing.declaration, declaration)
 		if unchanged && existing.sessionID == sessionID {
 			nextProxies[declaration.Name] = existing

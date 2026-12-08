@@ -3,6 +3,8 @@ package registry
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1013,4 +1015,86 @@ func syncWithAvailablePorts(
 	}
 	t.Fatalf("test ports remained unavailable after %d attempts: %+v", attempts, result.Error)
 	return nil, SyncResult{}
+}
+
+func TestTCPAdmissionAndFailedEndpointRetirement(t *testing.T) {
+	manager := newTestTCPProxyManager(t)
+	manager.Attach("client", "session", control.NewWriter(io.Discard))
+	ports, result := syncWithAvailablePorts(t, 2, reserveTCPPort, func(ports []uint16) SyncResult {
+		return manager.Sync("client", "session", "first", SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("before", ports[0]), tcpProxyDeclaration("keep", ports[1]),
+		}})
+	})
+	if result.Status != SyncStatusApplied {
+		t.Fatal(result.Error)
+	}
+	original := manager.clients["client"].tcpProxies["before"]
+	unaffected := manager.endpoints[ports[1]]
+	request := SyncRequest{Revision: 2, Proxies: []protocol.ProxyDeclaration{
+		tcpProxyDeclaration("after", ports[0]), tcpProxyDeclaration("keep", ports[1]),
+	}}
+	if result := manager.Sync("client", "session", "rename", request); result.Status != SyncStatusApplied {
+		t.Fatal(result.Error)
+	}
+	manager.Activate("client", "session")
+	if _, err := manager.admitTCPVisitor(original.endpoint, original, nil, nil); !errors.Is(err, errInactiveTCPBinding) {
+		t.Fatalf("accepted visitor through retired binding: %v", err)
+	}
+	current := manager.clients["client"].tcpProxies["after"]
+	cancelled := make(chan struct{})
+	if _, err := manager.admitTCPVisitor(current.endpoint, current, func(string) { close(cancelled) }, nil); err != nil {
+		t.Fatal(err)
+	}
+	current.endpoint.Close()
+	manager.retireFailedTCPEndpoint(ports[0], current.endpoint)
+	select {
+	case <-cancelled:
+	default:
+		t.Fatal("failed endpoint retained pending visitor")
+	}
+	if manager.endpoints[ports[0]] != nil || manager.clients["client"].tcpProxies["after"] != nil ||
+		manager.endpoints[ports[1]] != unaffected || manager.SnapshotStats().TCPProxies != 1 {
+		t.Fatal("failed endpoint retirement affected the wrong resources")
+	}
+	request.Revision++
+	if result := manager.Sync("client", "session", "replace", request); result.Status != SyncStatusApplied {
+		t.Fatal(result.Error)
+	}
+	replacement := manager.endpoints[ports[0]]
+	manager.retireFailedTCPEndpoint(ports[0], current.endpoint)
+	if replacement == nil || replacement == current.endpoint || manager.endpoints[ports[0]] != replacement {
+		t.Fatal("stale notification removed replacement endpoint")
+	}
+}
+
+func TestFailedTCPMirrorEndpointRetiresAllMembers(t *testing.T) {
+	manager := newTestTCPProxyManager(t)
+	port := reserveTCPPort(t)
+	if err := manager.ConfigureMirrorGroups(config.ProxyMirrorConfig{Governed: []config.ProxyMirrorGroupConfig{{
+		Name: "mirror", Type: protocol.ProxyTypeTCP, Public: mirrorPublic(port),
+		PrimaryClientID: "first", ClientIDs: []string{"first", "second"},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	request := SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("echo", port)}}
+	for _, id := range []string{"first", "second"} {
+		manager.AttachAuthenticated(id, id, nil, authentication.Context{Mode: authentication.ModeGoverned, ClientID: id}, 0)
+		if result := manager.Sync(id, id, "first", request); result.Status != SyncStatusApplied {
+			t.Fatal(result.Error)
+		}
+	}
+	old := manager.tcpMirrorGroups[port]
+	old.tcpEndpoint.Close()
+	manager.retireFailedTCPEndpoint(port, old.tcpEndpoint)
+	if stats := manager.SnapshotStats(); stats.TCPMirrorGroups != 1 || stats.TCPMirrorMembers != 0 || stats.TCPProxies != 0 {
+		t.Fatalf("unexpected mirror counts: %+v", stats)
+	}
+	request.Revision++
+	if result := manager.Sync("first", "first", "replace", request); result.Status != SyncStatusApplied {
+		t.Fatal(result.Error)
+	}
+	manager.retireFailedTCPEndpoint(port, old.tcpEndpoint)
+	if group := manager.tcpMirrorGroups[port]; group == old || group.tcpEndpoint == nil || len(group.tcpMembers) != 1 {
+		t.Fatal("failed to preserve replacement mirror group")
+	}
 }

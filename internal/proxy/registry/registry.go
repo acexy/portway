@@ -29,6 +29,7 @@ type Registry struct {
 	linkBroker            *link.Broker
 	mutex                 sync.Mutex
 	registrationMutex     sync.Mutex
+	tcpRetirements        sync.WaitGroup
 	clients               map[string]*clientState
 	endpoints             map[uint16]*proxytcp.Endpoint
 	endpointBindings      map[uint16]*tcpProxyBinding

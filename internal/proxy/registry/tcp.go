@@ -9,6 +9,7 @@ import (
 
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/protocol"
+	"github.com/acexy/portway/internal/proxy/mirror"
 	proxytcp "github.com/acexy/portway/internal/proxy/tcp"
 )
 
@@ -20,47 +21,13 @@ func (manager *Registry) openVisitor(
 	startedAt := time.Now()
 	remoteAddress := visitor.RemoteAddr().String()
 	localAddress := visitor.LocalAddr().String()
-	manager.mutex.Lock()
-	state, exists := manager.clients[binding.clientID]
-	if manager.closed ||
-		!exists ||
-		!state.active ||
-		state.sessionID != binding.sessionID ||
-		manager.endpointBindings[binding.declaration.RemotePort] != binding ||
-		state.tcpProxies[binding.declaration.Name] != binding ||
-		state.writer == nil {
-		manager.mutex.Unlock()
-		manager.logger.WithComponent("proxy_tcp").DebugWithFields(
-			"TCP visitor rejected",
-			map[string]any{
-				"event":          "tcp_visitor_rejected",
-				"client_id":      binding.clientID,
-				"proxy_name":     binding.declaration.Name,
-				"proxy_type":     protocol.ProxyTypeTCP,
-				"remote_address": remoteAddress,
-				"local_address":  localAddress,
-				"reason":         "proxy_inactive",
-			},
-		)
-		visitor.Close()
-		return
-	}
-	writer := state.writer
-	sessionID := state.sessionID
-	authenticationContext := state.authentication
-	maxActiveLinks := state.maxActiveLinks
-	manager.mutex.Unlock()
 	visitorLogger := manager.logger.WithComponent("proxy_tcp").WithFields(map[string]any{
 		"client_id":      binding.clientID,
-		"session_id":     sessionID,
+		"session_id":     binding.sessionID,
 		"proxy_name":     binding.declaration.Name,
 		"proxy_type":     protocol.ProxyTypeTCP,
 		"remote_address": remoteAddress,
 		"local_address":  localAddress,
-	})
-	visitorLogger.TraceWithFields("TCP visitor accepted", map[string]any{
-		"event":  "tcp_visitor_accepted",
-		"result": "accepted",
 	})
 	var finishOnce sync.Once
 	finish := func(
@@ -99,14 +66,7 @@ func (manager *Registry) openVisitor(
 		})
 	}
 
-	linkID, err := manager.linkBroker.ServeStreamAsync(
-		link.Target{
-			ClientID: binding.clientID, SessionID: sessionID,
-			BindingName: binding.declaration.Name, TrafficType: link.TrafficTypeTCP,
-			BindingID: binding.bindingID, Writer: writer,
-			Authentication: authenticationContext,
-			MaxActiveLinks: maxActiveLinks,
-		},
+	linkID, err := manager.admitTCPVisitor(endpoint, binding,
 		func(cancelledLinkID string) {
 			visitor.Close()
 			finish(cancelledLinkID, "cancelled", "link_cancelled", false, 0, proxytcp.ForwardResult{}, nil)
@@ -128,10 +88,51 @@ func (manager *Registry) openVisitor(
 			return forwardError
 		},
 	)
+	if errors.Is(err, errInactiveTCPBinding) {
+		manager.logger.WithComponent("proxy_tcp").DebugWithFields(
+			"TCP visitor rejected",
+			map[string]any{
+				"event":          "tcp_visitor_rejected",
+				"client_id":      binding.clientID,
+				"proxy_name":     binding.declaration.Name,
+				"proxy_type":     protocol.ProxyTypeTCP,
+				"remote_address": remoteAddress,
+				"local_address":  localAddress,
+				"reason":         "proxy_inactive",
+			},
+		)
+		visitor.Close()
+		return
+	}
+	visitorLogger.TraceWithFields("TCP visitor accepted", map[string]any{
+		"event":  "tcp_visitor_accepted",
+		"result": "accepted",
+	})
 	if err != nil {
 		visitor.Close()
 		finish(linkID, "failed", tcpLinkRequestFailureReason(err), false, 0, proxytcp.ForwardResult{}, err)
 	}
+}
+
+var errInactiveTCPBinding = errors.New("inactive TCP binding")
+
+func (manager *Registry) admitTCPVisitor(endpoint *proxytcp.Endpoint, binding *tcpProxyBinding, onCancel func(string), forward link.StreamHandler) (string, error) {
+	manager.mutex.Lock()
+	defer manager.mutex.Unlock()
+	state := manager.clients[binding.clientID]
+	if manager.closed || state == nil || !state.active || state.writer == nil ||
+		state.sessionID != binding.sessionID || manager.endpoints[binding.declaration.RemotePort] != endpoint ||
+		manager.endpointBindings[binding.declaration.RemotePort] != binding || state.tcpProxies[binding.declaration.Name] != binding {
+		return "", errInactiveTCPBinding
+	}
+	// Publish the pending link before a binding replacement can cancel its links.
+	// ServeStreamAsync reserves under the broker lock and sends outside this call.
+	return manager.linkBroker.ServeStreamAsync(link.Target{
+		ClientID: binding.clientID, SessionID: binding.sessionID,
+		BindingName: binding.declaration.Name, TrafficType: link.TrafficTypeTCP,
+		BindingID: binding.bindingID, Writer: state.writer,
+		Authentication: state.authentication, MaxActiveLinks: state.maxActiveLinks,
+	}, onCancel, forward)
 }
 
 func tcpLinkRequestFailureReason(err error) string {
@@ -139,4 +140,52 @@ func tcpLinkRequestFailureReason(err error) string {
 		return "capacity_exceeded"
 	}
 	return "link_request_failed"
+}
+
+// The endpoint's accept task calls this after closing the failed listener.
+// Registry shutdown may be joining that task while holding registrationMutex.
+func (manager *Registry) retireFailedTCPEndpoint(port uint16, endpoint *proxytcp.Endpoint) {
+	manager.mutex.Lock()
+	if manager.endpoints[port] != endpoint {
+		manager.mutex.Unlock()
+		return
+	}
+	// Close must also join cleanup after this endpoint leaves the registry.
+	manager.tcpRetirements.Add(1)
+	defer manager.tcpRetirements.Done()
+	delete(manager.endpoints, port)
+	var retired []*tcpProxyBinding
+	if binding := manager.endpointBindings[port]; binding != nil {
+		retired = append(retired, binding)
+		delete(manager.endpointBindings, port)
+	}
+	var sessions []*mirror.TCPSession
+	if group := manager.tcpMirrorGroups[port]; group != nil && group.tcpEndpoint == endpoint {
+		for _, binding := range group.tcpMembers {
+			retired = append(retired, binding)
+		}
+		for session := range group.tcpSessions {
+			sessions = append(sessions, session)
+		}
+		// A fresh group identity also fences delayed visitor and member callbacks.
+		manager.tcpMirrorGroups[port] = &mirrorGroup{
+			port: port, mode: group.mode, configuration: group.configuration,
+			tcpMembers:  make(map[string]*tcpProxyBinding),
+			tcpSessions: make(map[*mirror.TCPSession]struct{}),
+		}
+	}
+	for _, binding := range retired {
+		state := manager.clients[binding.clientID]
+		if state != nil && state.tcpProxies[binding.declaration.Name] == binding {
+			delete(state.tcpProxies, binding.declaration.Name)
+		}
+	}
+	manager.mutex.Unlock()
+
+	for _, session := range sessions {
+		session.Cancel()
+	}
+	for _, binding := range retired {
+		manager.linkBroker.CancelBinding(binding.bindingID)
+	}
 }

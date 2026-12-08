@@ -186,6 +186,7 @@ func (manager *Registry) Close() {
 	manager.mutex.Unlock()
 
 	closeTCPEndpoints(endpoints)
+	manager.tcpRetirements.Wait()
 	closeUDPEndpoints(udpEndpoints)
 	for _, binding := range udpBindings {
 		binding.close()

@@ -99,9 +99,6 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 			candidate.udpMembers[binding.clientID] = binding
 		}
 	}
-	manager.mutex.Unlock()
-
-	manager.mutex.Lock()
 	removedTCP := make(map[uint16]*proxytcp.Endpoint)
 	removedUDP := make(map[uint16]*proxyudp.Endpoint)
 	removedBindings := make([]string, 0)
@@ -192,9 +189,9 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 		}
 		manager.endpoints[port] = group.tcpEndpoint
 		delete(manager.endpointBindings, port)
-		groupSnapshot := group
-		group.tcpEndpoint.SetHandler(func(visitor net.Conn) {
-			go manager.openMirrorVisitor(groupSnapshot, visitor)
+		endpoint := group.tcpEndpoint
+		endpoint.SetHandler(func(visitor net.Conn) {
+			go manager.openMirrorVisitor(group, endpoint, visitor)
 		})
 	}
 	for port, group := range candidatesUDP {

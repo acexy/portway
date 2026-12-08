@@ -11,7 +11,11 @@ import (
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
+	forwardregistry "github.com/acexy/portway/internal/forward/registry"
+	"github.com/acexy/portway/internal/link"
+	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
+	proxyregistry "github.com/acexy/portway/internal/proxy/registry"
 )
 
 func TestConfigurationRejectsForwardBoundaryBeforeRegistryWork(t *testing.T) {
@@ -29,7 +33,7 @@ func TestConfigurationRejectsForwardBoundaryBeforeRegistryWork(t *testing.T) {
 		{"udp_limit", authentication.ModeGoverned, config.ForwardPermissionLimits{MaxUDP: 1}, false, protocol.ForwardErrorLimitExceeded},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			request := protocol.SyncConfiguration{Revision: 1, Forwards: []protocol.ForwardDeclaration{
+			request := protocol.SyncConfiguration{Revision: 1, Proxies: []protocol.ProxyDeclaration{}, Forwards: []protocol.ForwardDeclaration{
 				{Name: "tcp-one", Type: protocol.ForwardTypeTCP, TargetIP: "127.0.0.1", TargetPort: 80},
 				{Name: "tcp-two", Type: protocol.ForwardTypeTCP, TargetIP: "127.0.0.1", TargetPort: 80},
 				{Name: "udp-one", Type: protocol.ForwardTypeUDP, TargetIP: "127.0.0.1", TargetPort: 53},
@@ -48,7 +52,7 @@ func TestConfigurationRejectsForwardBoundaryBeforeRegistryWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			var output bytes.Buffer
-			_, err = service.synchronizeConfiguration(configurationSyncSession{
+			_, err = service.synchronizeConfiguration(&configurationSyncSession{
 				clientID: "client", sessionID: "session", mode: test.mode, writer: control.NewWriter(&output),
 				capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityTCPForward, protocol.CapabilityUDPForward},
 			}, protocol.Envelope{RequestID: "request", Payload: payload})
@@ -66,9 +70,6 @@ func TestConfigurationRejectsForwardBoundaryBeforeRegistryWork(t *testing.T) {
 			if envelope.RequestID != "request" || result.Revision != 1 || result.Status != protocol.ConfigurationSyncStatusRejected || result.Error == nil || result.Error.Code != protocol.ConfigurationErrorCode(test.code) || result.Error.ResourceKind != protocol.ConfigurationResourceForward || result.Error.Retryable {
 				t.Fatalf("unexpected rejection response: %+v", result)
 			}
-			if len(service.configurationSyncStates) != 0 {
-				t.Fatal("rejection published cache state")
-			}
 		})
 	}
 }
@@ -76,7 +77,7 @@ func TestConfigurationRejectsForwardBoundaryBeforeRegistryWork(t *testing.T) {
 func TestSynchronizeConfigurationReplaysCompleteResultBeforeRegistryWork(t *testing.T) {
 	service := &Service{}
 	request := protocol.SyncConfiguration{
-		Revision: 1,
+		Revision: 1, Proxies: []protocol.ProxyDeclaration{},
 		Forwards: []protocol.ForwardDeclaration{{
 			Name: "database", Type: protocol.ForwardTypeTCP,
 			TargetIP: "10.0.0.1", TargetPort: 5432,
@@ -86,13 +87,14 @@ func TestSynchronizeConfigurationReplaysCompleteResultBeforeRegistryWork(t *test
 		Revision: 1, Status: protocol.ConfigurationSyncStatusApplied,
 		Forwards: []protocol.ForwardResult{{Name: "database"}},
 	}
-	service.cacheConfigurationSync("client", "session", "request_one", request.Revision, configurationTestFingerprint(t, request), expected)
+	applied := &appliedConfiguration{fingerprint: configurationTestFingerprint(t, request), result: expected}
 	payload, err := json.ToBytesError(request)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	result, err := service.synchronizeConfiguration(configurationSyncSession{
+	result, err := service.synchronizeConfiguration(&configurationSyncSession{
+		applied: applied,
 		clientID: "client", sessionID: "session", mode: authentication.ModeShared,
 		writer: control.NewWriter(&output),
 	}, protocol.Envelope{RequestID: "request_two", Payload: payload})
@@ -106,7 +108,7 @@ func TestSynchronizeConfigurationReplaysCompleteResultBeforeRegistryWork(t *test
 
 func TestSynchronizeConfigurationRejectsUnnegotiatedForwardBeforeRegistryWork(t *testing.T) {
 	request := protocol.SyncConfiguration{
-		Revision: 1,
+		Revision: 1, Proxies: []protocol.ProxyDeclaration{},
 		Forwards: []protocol.ForwardDeclaration{{
 			Name: "database", Type: protocol.ForwardTypeTCP,
 			TargetIP: "10.0.0.1", TargetPort: 5432,
@@ -118,7 +120,7 @@ func TestSynchronizeConfigurationRejectsUnnegotiatedForwardBeforeRegistryWork(t 
 	}
 	var output bytes.Buffer
 	service := &Service{}
-	_, err = service.synchronizeConfiguration(configurationSyncSession{
+	_, err = service.synchronizeConfiguration(&configurationSyncSession{
 		clientID: "client", sessionID: "session", mode: authentication.ModeShared,
 		writer: control.NewWriter(&output),
 	}, protocol.Envelope{RequestID: "request_one", Payload: payload})
@@ -138,64 +140,6 @@ func TestSynchronizeConfigurationRejectsUnnegotiatedForwardBeforeRegistryWork(t 
 		result.Error.ResourceKind != protocol.ConfigurationResourceForward || result.Error.ResourceName != "database" {
 		t.Fatalf("unexpected correlated rejection: %+v", result)
 	}
-	if len(service.configurationSyncStates) != 0 {
-		t.Fatal("rejection published configuration cache state")
-	}
-}
-
-func TestConfigurationSyncCacheReplaysCompleteResult(t *testing.T) {
-	service := &Service{}
-	request := protocol.SyncConfiguration{
-		Revision: 1,
-		Proxies: []protocol.ProxyDeclaration{{
-			Name: "ssh", Type: protocol.ProxyTypeTCP, RemotePort: 22022,
-		}},
-		Forwards: []protocol.ForwardDeclaration{},
-	}
-	result := protocol.SyncConfigurationResult{
-		Revision: 1,
-		Status:   protocol.ConfigurationSyncStatusApplied,
-		Proxies: []protocol.ProxyResult{{
-			Name: "ssh", Status: protocol.ProxyStatusActive, RemotePort: 22022,
-		}},
-		Forwards: []protocol.ForwardResult{},
-	}
-	service.cacheConfigurationSync("client", "session", "request_one", request.Revision, configurationTestFingerprint(t, request), result)
-
-	replayed, _, rejection := service.checkConfigurationSync(
-		"client", "session", "request_two", request,
-	)
-	if rejection != nil || replayed == nil || replayed.Status != result.Status ||
-		len(replayed.Proxies) != 1 {
-		t.Fatalf("unexpected replay result: result=%+v rejection=%+v", replayed, rejection)
-	}
-}
-
-func TestConfigurationSyncCacheRejectsChangedRequestIDPayload(t *testing.T) {
-	service := &Service{}
-	request := protocol.SyncConfiguration{
-		Revision: 1, Proxies: []protocol.ProxyDeclaration{},
-		Forwards: []protocol.ForwardDeclaration{{
-			Name: "database", Type: protocol.ForwardTypeTCP,
-			TargetIP: "10.0.0.1", TargetPort: 5432,
-		}},
-	}
-	service.cacheConfigurationSync(
-		"client",
-		"session",
-		"request_one",
-		request.Revision,
-		configurationTestFingerprint(t, request),
-		protocol.SyncConfigurationResult{
-			Revision: 1, Status: protocol.ConfigurationSyncStatusApplied,
-		},
-	)
-	request.Forwards[0].TargetPort = 5433
-	if replayed, _, rejection := service.checkConfigurationSync(
-		"client", "session", "request_one", request,
-	); replayed != nil || rejection == nil || rejection.Code != "invalid_request" {
-		t.Fatalf("changed payload was not rejected: result=%+v rejection=%+v", replayed, rejection)
-	}
 }
 
 func configurationTestFingerprint(t *testing.T, request protocol.SyncConfiguration) [sha256.Size]byte {
@@ -207,23 +151,18 @@ func configurationTestFingerprint(t *testing.T, request protocol.SyncConfigurati
 	return sha256.Sum256(payload)
 }
 
-func TestConfigurationSyncFingerprintPreservesJSONRepresentation(t *testing.T) {
-	service := &Service{}
-	request := protocol.SyncConfiguration{Revision: 1}
-	_, fingerprint, rejection := service.checkConfigurationSync("client", "session", "request_one", request)
-	if rejection != nil || fingerprint != configurationTestFingerprint(t, request) {
-		t.Fatalf("unexpected fingerprint or rejection: %v", rejection)
-	}
-	service.cacheConfigurationSync("client", "session", "request_one", request.Revision, fingerprint,
-		protocol.SyncConfigurationResult{Revision: 1, Status: protocol.ConfigurationSyncStatusApplied})
-	request.Proxies = []protocol.ProxyDeclaration{}
-	_, changedFingerprint, rejection := service.checkConfigurationSync("client", "session", "request_two", request)
-	if changedFingerprint != configurationTestFingerprint(t, request) {
-		t.Fatal("fingerprint differs from JSON representation")
-	}
-	// Empty collections must retain the protocol's existing JSON encoding semantics.
-	if (changedFingerprint == fingerprint) != (rejection == nil) {
-		t.Fatalf("JSON equality and replay validation disagree: %v", rejection)
+func TestConfigurationSyncRejectsIncompleteDeclaration(t *testing.T) {
+	valid := protocol.ProxyDeclaration{Name: "ssh", Type: protocol.ProxyTypeTCP, RemotePort: 22022}
+	for _, request := range []protocol.SyncConfiguration{
+		{Revision: 1, Proxies: []protocol.ProxyDeclaration{valid}},
+		{Revision: 1, Forwards: []protocol.ForwardDeclaration{{Name: "db"}}},
+		{Revision: 1, Proxies: []protocol.ProxyDeclaration{}, Forwards: []protocol.ForwardDeclaration{}},
+		{Proxies: []protocol.ProxyDeclaration{valid}, Forwards: []protocol.ForwardDeclaration{}},
+	} {
+		var session configurationSyncSession
+		if _, rejection := session.checkDeclaration("request", request); rejection == nil || rejection.Code != "invalid_request" {
+			t.Fatalf("invalid declaration accepted: %+v", request)
+		}
 	}
 }
 
@@ -234,7 +173,7 @@ func (writer configurationRejectionFailWriter) Write([]byte) (int, error) { retu
 func TestConfigurationRejectionPreservesWriteFailure(t *testing.T) {
 	writeError := errors.New("response write failed")
 	service := &Service{}
-	_, err := service.rejectConfigurationSync(configurationSyncSession{
+	_, err := service.rejectConfigurationSync(&configurationSyncSession{
 		writer: control.NewWriter(configurationRejectionFailWriter{err: writeError}),
 	}, "request_one", 7, invalidConfigurationRequest("rejected"))
 	if !errors.Is(err, writeError) {
@@ -246,7 +185,7 @@ func TestConfigurationRejectionPreservesResponse(t *testing.T) {
 	var output bytes.Buffer
 	service := &Service{}
 	rejection := invalidConfigurationRequest("rejected")
-	_, err := service.rejectConfigurationSync(configurationSyncSession{
+	_, err := service.rejectConfigurationSync(&configurationSyncSession{
 		writer: control.NewWriter(&output),
 	}, "request_one", 7, rejection)
 	if !errors.Is(err, errProxyRegistrationRejected) {
@@ -263,5 +202,52 @@ func TestConfigurationRejectionPreservesResponse(t *testing.T) {
 	expected := protocol.SyncConfigurationResult{Revision: 7, Status: protocol.ConfigurationSyncStatusRejected, Error: rejection}
 	if envelope.Type != protocol.MessageSyncConfigurationResult || envelope.RequestID != "request_one" || !reflect.DeepEqual(result, expected) {
 		t.Fatalf("unexpected rejection response: %+v, %+v", envelope, result)
+	}
+}
+
+func TestClosedRegistryConfigurationRejectionsAreRetryable(t *testing.T) {
+	for _, kind := range []protocol.ConfigurationResourceKind{protocol.ConfigurationResourceProxy, protocol.ConfigurationResourceForward} {
+		t.Run(string(kind), func(t *testing.T) {
+			logger := logging.New("test")
+			broker := link.NewBroker(t.Context())
+			defer broker.Close()
+			service := &Service{
+				proxyRegistry:   proxyregistry.New(t.Context(), logger, "127.0.0.1", broker, false, config.HTTPConfig{}),
+				forwardRegistry: forwardregistry.New(broker, nil, config.DefaultUDPConfig, nil),
+			}
+			defer service.proxyRegistry.Close()
+			defer service.forwardRegistry.Close()
+			if kind == protocol.ConfigurationResourceProxy {
+				service.proxyRegistry.Close()
+			} else {
+				service.forwardRegistry.Close()
+			}
+			request := protocol.SyncConfiguration{
+				Revision: 1, Proxies: []protocol.ProxyDeclaration{{Name: "ssh", Type: protocol.ProxyTypeTCP, RemotePort: 22022}},
+				Forwards: []protocol.ForwardDeclaration{},
+			}
+			payload, err := json.ToBytesError(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var output bytes.Buffer
+			session := configurationSyncSession{
+				clientID: "client", sessionID: "session", mode: authentication.ModeShared,
+				writer: control.NewWriter(&output), capabilities: []protocol.Capability{protocol.CapabilityTCP},
+			}
+			_, err = service.synchronizeConfiguration(&session, protocol.Envelope{RequestID: "request", Payload: payload})
+			if !errors.Is(err, errProxyRegistrationRejected) {
+				t.Fatal(err)
+			}
+			frame, err := protocol.ReadControl(&output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result protocol.SyncConfigurationResult
+			if err := protocol.DecodePayload(frame, &result); err != nil || result.Error == nil ||
+				result.Error.Code != "session_inactive" || result.Error.ResourceKind != kind || !result.Error.Retryable {
+				t.Fatalf("unexpected %s rejection: %+v, %v", kind, result.Error, err)
+			}
+		})
 	}
 }

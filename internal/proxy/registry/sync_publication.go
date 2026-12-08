@@ -29,8 +29,8 @@ func (manager *Registry) commitSync(preparation syncCommitPreparation, coordinat
 	}
 	if retire != nil {
 		// Start ownership tasks before removal can close and join them.
-		for _, endpoint := range preparation.resources.newEndpoints {
-			endpoint.Start()
+		for port, endpoint := range preparation.resources.newEndpoints {
+			endpoint.Start(func() { manager.retireFailedTCPEndpoint(port, endpoint) })
 		}
 		for _, endpoint := range preparation.resources.newUDPEndpoints {
 			endpoint.Start()

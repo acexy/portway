@@ -50,8 +50,6 @@ type Service struct {
 	transportServer         transport.Server
 	authenticationStore     *authentication.Store
 	authenticationBarrier   sync.RWMutex
-	configurationSyncMutex  sync.Mutex
-	configurationSyncStates map[string]*configurationSyncState
 	managed                 *managedCoordinator
 	httpsCertificates       *httpsCertificateManager
 	inboundAdmission        chan struct{}
@@ -70,7 +68,6 @@ func NewService(logger *logging.Logger, configuration config.ServerConfig) *Serv
 		configuration:           newConfigurationManager(configuration),
 		clientRegistry:          session.NewRegistryWithLimit(maxClientSessions),
 		managed:                 newManagedCoordinator(),
-		configurationSyncStates: make(map[string]*configurationSyncState),
 		inboundAdmission: make(
 			chan struct{},
 			maxUnaffiliatedInboundConnections,

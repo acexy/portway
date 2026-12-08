@@ -2,15 +2,21 @@ package server
 
 import (
 	"errors"
+	"io"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
+	forwardregistry "github.com/acexy/portway/internal/forward/registry"
+	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
+	proxyregistry "github.com/acexy/portway/internal/proxy/registry"
 	"github.com/acexy/portway/internal/session"
 )
 
@@ -145,7 +151,7 @@ func TestServeControlMessagesRejectsTCPMessageWithoutCapability(t *testing.T) {
 			control.NewWriter(serverConnection),
 			[]protocol.Capability{protocol.CapabilityJSONControl},
 			authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-			false,
+			true,
 			nil,
 		)
 		results <- err
@@ -181,5 +187,127 @@ func TestServeControlMessagesRejectsTCPMessageWithoutCapability(t *testing.T) {
 	err = <-results
 	if !errors.Is(err, errProxyRegistrationRejected) {
 		t.Fatalf("unexpected capability validation error: %v", err)
+	}
+}
+
+func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
+	logger := logging.New("test")
+	service := NewService(logger, config.DefaultServer())
+	service.linkBroker = link.NewBroker(t.Context())
+	defer service.linkBroker.Close()
+	service.forwardRegistry = forwardregistry.New(service.linkBroker, nil, config.DefaultUDPConfig, nil)
+	defer service.forwardRegistry.Close()
+	service.proxyRegistry = proxyregistry.New(t.Context(), logger, "127.0.0.1", service.linkBroker, false, config.HTTPConfig{})
+	defer service.proxyRegistry.Close()
+
+	client, server := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	client.SetDeadline(deadline)
+	_, _, _, registrationError := service.clientRegistry.Register("client", "", "session", server, time.Now())
+	if registrationError != nil {
+		t.Fatal(registrationError)
+	}
+	writer := control.NewWriter(server)
+	auth := authentication.Context{Mode: authentication.ModeShared}
+	service.proxyRegistry.AttachAuthenticated("client", "session", writer, auth, 0)
+	var activations atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.serveControlMessages(server, "client", "session", logger, writer,
+			[]protocol.Capability{protocol.CapabilityTCP}, auth, true, func() { activations.Add(1) })
+		done <- err
+	}()
+	defer func() {
+		client.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("control loop did not exit")
+		}
+	}()
+
+	address := reserveTCPAddress(t)
+	request := protocol.SyncConfiguration{Revision: 1, Proxies: []protocol.ProxyDeclaration{{
+		Name: "echo", Type: protocol.ProxyTypeTCP, RemotePort: uint16(address.Port),
+	}}, Forwards: []protocol.ForwardDeclaration{}}
+	exchange := func(id string, request protocol.SyncConfiguration, status protocol.ConfigurationSyncStatus) {
+		t.Helper()
+		if err := protocol.WriteControlWithRequestID(client, protocol.MessageSyncConfiguration, id, request); err != nil {
+			t.Fatal(err)
+		}
+		frame, err := protocol.ReadControl(client)
+		if err != nil || frame.Type != protocol.MessageSyncConfigurationResult || frame.RequestID != id {
+			t.Fatalf("unexpected sync response: %s %s %v", frame.Type, frame.RequestID, err)
+		}
+		var result protocol.SyncConfigurationResult
+		if err := protocol.DecodePayload(frame, &result); err != nil || result.Status != status {
+			t.Fatalf("result = %+v, err = %v", result, err)
+		}
+		if status == protocol.ConfigurationSyncStatusRejected && (result.Error == nil || result.Error.Code != "invalid_request" || result.Error.Retryable) {
+			t.Fatalf("unexpected rejection: %+v", result.Error)
+		}
+	}
+	ping := func(sequence uint64) {
+		t.Helper()
+		if err := protocol.WriteControl(client, protocol.MessagePing, protocol.Heartbeat{Sequence: sequence}); err != nil {
+			t.Fatal(err)
+		}
+		frame, err := protocol.ReadControl(client)
+		if err != nil || frame.Type != protocol.MessagePong {
+			t.Fatalf("missing Pong: %v %v", frame.Type, err)
+		}
+	}
+
+	exchange("first", request, protocol.ConfigurationSyncStatusApplied)
+	ping(1)
+	visitor, err := net.DialTimeout("tcp", address.String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer visitor.Close()
+	visitor.SetDeadline(deadline)
+	frame, err := protocol.ReadControl(client)
+	if err != nil || frame.Type != protocol.MessageOpenLink {
+		t.Fatalf("missing TCP offer: %v %v", frame.Type, err)
+	}
+	var offer protocol.OpenLink
+	if err := protocol.DecodePayload(frame, &offer); err != nil {
+		t.Fatal(err)
+	}
+	data, backend := net.Pipe()
+	defer backend.Close()
+	backend.SetDeadline(deadline)
+	go func() {
+		defer data.Close()
+		_ = service.linkBroker.Bind(t.Context(), data, protocol.BindLink{
+			ClientID: "client", SessionID: "session", LinkID: offer.LinkID,
+			Ticket: offer.Ticket, BindingID: offer.BindingID, ProxyType: protocol.ProxyTypeTCP,
+		}, auth)
+	}()
+	if frame, err := protocol.ReadControl(backend); err != nil || frame.Type != protocol.MessageBindResult {
+		t.Fatalf("missing bind response: %s %v", frame.Type, err)
+	}
+	exchange("first", request, protocol.ConfigurationSyncStatusApplied)
+	exchange("other", request, protocol.ConfigurationSyncStatusApplied)
+	changed := request
+	changed.Revision++
+	exchange("higher", changed, protocol.ConfigurationSyncStatusRejected)
+	changed = request
+	changed.Proxies = []protocol.ProxyDeclaration{}
+	exchange("empty", changed, protocol.ConfigurationSyncStatusRejected)
+	changed.Proxies = []protocol.ProxyDeclaration{{Name: "other", Type: protocol.ProxyTypeTCP, RemotePort: uint16(address.Port)}}
+	exchange("first", changed, protocol.ConfigurationSyncStatusRejected)
+	ping(2)
+	if activations.Load() != 1 {
+		t.Fatalf("activation count = %d", activations.Load())
+	}
+	if _, err := visitor.Write([]byte("live")); err != nil {
+		t.Fatal(err)
+	}
+	var payload [4]byte
+	if _, err := io.ReadFull(backend, payload[:]); err != nil || string(payload[:]) != "live" {
+		t.Fatalf("original link lost: %q %v", payload, err)
 	}
 }
