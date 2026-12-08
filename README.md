@@ -5,75 +5,55 @@
 <h1 align="center">Portway</h1>
 
 <p align="center">
-A lightweight, secure way to publish private services, reach remote networks, and connect managed nodes.
+Publish a service behind NAT, reach a remote database, or connect your machines by private IP.
 </p>
 
-Portway is a lightweight reverse-tunneling and private-network system. It creates authenticated,
-encrypted connections between the `portway` client and the `portwayd` server, then uses those
-connections to publish services, provide controlled access to remote networks, or connect managed
-nodes. It is designed for homes, development environments, private clouds, and edge sites where
-services are behind NAT, lack a stable public address, or should not expose ports directly.
+<p align="center"><strong>English</strong> · <a href="README_ZH.md">简体中文</a></p>
 
-```text
-Private network / edge node  <-- authenticated tunnel -->  Public or central node
-           portway                                           portwayd
-```
+Portway is a lightweight tunneling tool. Run the client (`portway`) on a machine in your private
+network and the server (`portwayd`) on a host the client can reach. The client opens an
+authenticated, encrypted connection to the server, so it can operate behind NAT without a public IP.
 
 ## Connectivity modes
 
-### Publish a private service
+| Mode | Where does the application connect? | Example |
+| --- | --- | --- |
+| **Proxy** | A port or domain on the server | SSH into a home machine through a public server |
+| **Forward** | A local port opened by the client | Use a database reachable only from the server’s network |
+| **VNet** | The destination node’s private IPv4 address | SSH between managed machines on different networks |
 
-Make SSH, web applications, DNS, game servers, or other services on a home network,
-development machine, or edge node available through a reachable `portwayd` host.
+You can use all three modes in the same deployment.
 
-```text
-Visitor -> portwayd public port or domain -> portway -> private service
-```
+### Proxy · Publish a private service
 
-This is **Proxy** mode, with two distinct operating models:
+A visitor connects to the server. Portway carries the traffic through the tunnel to a service
+the client can reach. For example, the SSH setup below uses this path.
 
-- **Standard Proxy** maps one server TCP/UDP port or HTTP/HTTPS domain to one client-side service.
-- **Mirror Proxy** copies the same public TCP or UDP input to multiple governed or managed clients.
-  Only the configured Primary can reply; the other members observe or process the input without
-  affecting the visitor response.
+<img src="assets/diagrams/proxy.jpg" width="800" alt="An SSH client connects to the public server at 203.0.113.10:22022. Portway forwards the connection to 127.0.0.1:22 on the home machine, where successful login opens an SSH session.">
 
-Mirror Proxy is intended for production-traffic observation, auditing, protocol analysis, parallel
-processing, and shadow validation before a migration. It is deliberately not a load balancer:
-visitors are not distributed among members and member responses are not aggregated. See
-[TCP and UDP Proxy mirroring](assets/docs/proxy-mirroring/README.md).
+A standard Proxy publishes one service through a TCP/UDP port or an HTTP/HTTPS domain.
+A mirror Proxy copies the same incoming TCP/UDP traffic to multiple Governed or Managed clients.
+Only the designated Primary can reply to the visitor, so other members can inspect live traffic or
+validate a replacement service. [Proxy mirroring guide](assets/docs/proxy-mirroring/README.md)
 
-### Reach a remote private network
+### Forward · Reach a service on the server’s network
 
-Open a local port for a database, management endpoint, internal DNS server, or another service
-that only the `portwayd` network can reach, without exposing that service publicly.
+Your application connects to a local port. The client forwards TCP or UDP traffic through the
+tunnel, and the server connects to the target allowed by its IP, protocol, and port rules.
+For example, a database tool on your laptop can use a remote PostgreSQL instance through localhost.
 
-```text
-Local application -> portway local port -> portwayd -> approved private target
-```
+<img src="assets/diagrams/forward.jpg" width="800" alt="A SQL client sends a query through 127.0.0.1:15432. Portway forwards it to PostgreSQL at 10.20.1.15:5432 and carries the query result back.">
 
-This is **Forward** mode. It supports TCP and UDP. Server-side IP, protocol, and port rules
-limit which targets a client may access.
+### VNet · Connect nodes by private IP
 
-### Get a VPN-like private-network experience
+VNet gives the server and managed clients stable private IPv4 addresses. An application connects
+to the destination’s private IP and port. Each destination controls which TCP and UDP ports it accepts.
 
-Assign stable private IPv4 addresses to servers, workstations, and edge nodes across different
-networks so applications can reach managed nodes directly by private address, much like a VPN.
+<img src="assets/diagrams/vnet.jpg" width="800" alt="Client A (172.20.0.2) opens an SSH session on Client B at 172.20.0.3:22. Traffic initially uses the relay. New flows can use an authenticated direct QUIC path.">
 
-```text
-Managed node A -> private address -> portwayd relay / automatic QUIC P2P -> managed node B
-```
-
-This is **VNet** mode. It provides a VPN-like private-network experience: clients automatically
-try a QUIC Datagram direct path and continue through the server relay when direct connectivity
-is unavailable. Unlike an unrestricted layer 2 or layer 3 VPN, each destination node still
-controls inbound access with TCP and UDP port policies.
-
-| Your goal | Choose | Entry point | Target |
-| --- | --- | --- | --- |
-| Publish one client-side service | Standard Proxy | `portwayd` port or domain | One client service |
-| Copy public input to several controlled consumers | Mirror Proxy | `portwayd` TCP/UDP port | Multiple client services; one Primary replies |
-| Use a server-side private service locally | Forward | Local `portway` listener | Server-side network |
-| Connect managed nodes by private address | VNet | Node private IPv4 address | Server or managed client |
+Traffic between clients starts on the relay. Once the clients authenticate a direct QUIC path,
+new flows use it. If the direct path fails, traffic falls back to the relay. Traffic to or from
+the server always uses the relay.
 
 ## Why Portway
 
@@ -89,7 +69,9 @@ controls inbound access with TCP and UDP port policies.
 
 ## Try it in five minutes
 
-The following example publishes SSH from the client host at `SERVER_IP:22022`.
+By default, `portwayd` listens on `0.0.0.0:7000` over TCP and `portway` connects to
+`127.0.0.1:7000`. For a remote deployment, replace `SERVER_IP` below with the server’s address.
+This example publishes the client’s SSH service (port `22`) on server port `22022`.
 
 Create `server.yaml` on the server:
 
@@ -123,11 +105,11 @@ proxies:
 ```
 
 Replace the example token with the same cryptographically secure random value on both sides.
-Start the server, then the client:
+Run each command from the directory containing its configuration file. Start the server first.
 
 ```bash
-portwayd run server.yaml
-portway run client.yaml
+portwayd run  # reads ./server.yaml
+portway run   # reads ./client.yaml
 ```
 
 The client's SSH service is now available at `SERVER_IP:22022`.

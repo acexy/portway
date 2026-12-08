@@ -120,7 +120,8 @@ transport:
 ```
 
 `server_name` must match a DNS or IP SAN in the server certificate. Run
-`portwayd gen cert` for a private CA deployment and protect both private keys.
+`portwayd gen cert --server-name gateway.example.com` for this example. Copy only `root-ca.crt`
+to the client’s `./certs/` directory and protect both private keys.
 
 ### VNet policy
 

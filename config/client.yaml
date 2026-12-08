@@ -16,7 +16,7 @@ transport:
   # Optional. Server network endpoint used by both TCP and QUIC. It may contain
   # a DNS name or IP address and is independent from QUIC certificate identity.
   # Defaults to 127.0.0.1:7000. The effective value must not be empty.
-  server_address: gateway.example.com:7000
+  server_address: 127.0.0.1:7000
 
   # Optional. Underlying transport type. Defaults to tcp.
   # Allowed values: tcp, quic.
@@ -30,13 +30,13 @@ transport:
     # --server-name for a DNS identity or --ip for an IP identity. This value
     # may differ from the host in server_address when connecting to an IP while
     # verifying a DNS identity.
-    server_name: gateway.example.com
+    server_name: localhost
 
     # Optional when transport.type=quic.
     # CA bundle used exclusively to verify the server certificate.
     # Leave empty to use the operating system trust store instead.
-    # For "portwayd gen cert", configure ./certs/root-ca.crt here.
-    ca_file: ""
+    # Copy the root CA from "portwayd gen cert" to this path under the client working directory.
+    ca_file: ./certs/root-ca.crt
 
 # * Required. Portway application identity settings.
 authentication:

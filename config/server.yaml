@@ -31,11 +31,11 @@ transport:
     # certificate under ./certs for local or private deployments. Its DNS SAN
     # or IP SAN must match each client's transport.quic.server_name. Generate a
     # DNS identity with --server-name or an IP identity with --ip.
-    cert_file: /path/to/server.crt
+    cert_file: ./certs/server.crt
 
     # * Required when transport.type=quic.
     # Private key for cert_file. Keep this file readable only by Portway.
-    key_file: /path/to/server.key
+    key_file: ./certs/server.key
 
 # Optional authentication entries. TCP and QUIC use the same immutable
 # authentication snapshot. All configured Tokens and ClientIDs must be globally
