@@ -174,13 +174,13 @@ VNet 支持 Linux、macOS 和 Windows amd64，并需要相应的 TUN/Wintun 权�
 TCP 和 QUIC Transport 不改变 Proxy、Forward 或 VNet 的业务语义。QUIC 除了 Portway
 Token 认证，还要求客户端验证服务端 TLS 证书。
 
-私有部署可以生成内部 CA 和服务端证书：
+在服务端进程的工作目录运行 `portwayd gen cert`。默认输出目录为 `./certs/`，无参数生成的证书可用于 `localhost` 和 `127.0.0.1`。跨主机部署时，指定客户端要校验的域名或 IP，例如：
 
 ```bash
 portwayd gen cert --server-name gateway.example.com --ip 10.0.0.10
 ```
 
-服务端配置证书和私钥：
+完整配置模板使用下方的证书路径。即使 `run` 显式指定了 YAML 文件，QUIC 证书的相对路径也以各自进程的工作目录为基准。如果用 `gen cert --output-dir DIR` 指定了其他目录，请将 `cert_file` 和 `key_file` 指向该目录中的文件。
 
 ```yaml
 transport:
@@ -191,7 +191,7 @@ transport:
     key_file: ./certs/server.key
 ```
 
-客户端配置证书身份和根 CA：
+将 `root-ca.crt` 复制到客户端工作目录下的 `./certs/`，再填写客户端可达的服务端地址和证书中的身份。
 
 ```yaml
 transport:
@@ -202,8 +202,7 @@ transport:
     ca_file: ./certs/root-ca.crt
 ```
 
-`server_name` 必须匹配证书 SAN。妥善保护 `root-ca.key` 和 `server.key`，只向客户端
-分发 `root-ca.crt`。更多安全要求见[安全性](../security/README_ZH.md)。
+妥善保管 `root-ca.key` 和 `server.key`。如果客户端的系统信任库已信任服务端证书，可将 `ca_file` 设为 `""`。见[安全性](../security/README_ZH.md)。
 
 ## 下一步
 

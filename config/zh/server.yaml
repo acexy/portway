@@ -13,9 +13,9 @@ transport:
     # transport.type=quic 时必填。证书中的 DNS SAN 或 IP SAN 必须匹配每个
     # 客户端的 transport.quic.server_name；使用 "portwayd gen cert" 时，
     # 域名身份通过 --server-name 生成，IP 身份通过 --ip 生成。
-    cert_file: /path/to/server.crt
+    cert_file: ./certs/server.crt
     # transport.type=quic 时必填；私钥文件应仅允许 Portway 读取。
-    key_file: /path/to/server.key
+    key_file: ./certs/server.key
 
 # TCP 与 QUIC 共用同一不可变认证快照。所有 Token 以及 Governed/Managed ClientID
 # 必须在当前服务端全局唯一。Shared Token 与两个客户端目录作为一个原子快照

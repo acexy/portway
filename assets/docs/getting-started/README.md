@@ -182,13 +182,17 @@ P2P also requires `P+1/UDP`, where `P` is the transport port. See
 TCP and QUIC transport do not change Proxy, Forward, or VNet semantics. In addition to Portway
 token authentication, QUIC requires the client to validate the server TLS certificate.
 
-For a private deployment, generate an internal CA and server certificate:
+Run `portwayd gen cert` in the server’s working directory. By default it writes to `./certs/`
+and creates a certificate valid for `localhost` and `127.0.0.1`. For a remote deployment, supply
+the DNS name or IP address that the client will verify. For example:
 
 ```bash
 portwayd gen cert --server-name gateway.example.com --ip 10.0.0.10
 ```
 
-Configure the certificate and key on the server:
+The full configuration templates use the paths below. Relative QUIC certificate paths resolve
+from each process’s working directory, even when `run` receives an explicit YAML path. If you
+use `gen cert --output-dir DIR`, set `cert_file` and `key_file` to the files in that directory.
 
 ```yaml
 transport:
@@ -199,7 +203,8 @@ transport:
     key_file: ./certs/server.key
 ```
 
-Configure the matching identity and root CA on the client:
+Copy `root-ca.crt` to `./certs/` in the client’s working directory. Configure the server’s
+reachable address and the identity on its certificate.
 
 ```yaml
 transport:
@@ -210,8 +215,8 @@ transport:
     ca_file: ./certs/root-ca.crt
 ```
 
-`server_name` must match a certificate SAN. Protect `root-ca.key` and `server.key`, and distribute
-only `root-ca.crt` to clients. See [Security](../security/README.md) for additional requirements.
+Keep `root-ca.key` and `server.key` private. If the system trust store already trusts your server
+certificate, set `ca_file` to `""`. See [Security](../security/README.md).
 
 ## Next steps
 

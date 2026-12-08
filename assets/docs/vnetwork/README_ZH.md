@@ -103,7 +103,7 @@ transport:
 ```
 
 `server_name` 必须匹配服务端证书中的 DNS 或 IP SAN。私有 CA 部署可以运行
-`portwayd gen cert`，并应妥善保护两份私钥。
+`portwayd gen cert --server-name gateway.example.com` 生成与本例匹配的证书。仅将 `root-ca.crt` 复制到客户端的 `./certs/` 目录，妥善保管两份私钥。
 
 ### VNet 策略
 
