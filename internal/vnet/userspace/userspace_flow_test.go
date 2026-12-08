@@ -37,7 +37,7 @@ func TestUserspaceReturnsHostUDPRepliesToTUN(t *testing.T) {
 	if runtime.Handle(reply) {
 		t.Fatal("host UDP reply was captured by loopback")
 	}
-	if len(runtime.flows) != 0 {
+	if runtime.flows.Len() != 0 {
 		t.Fatal("host reply created a loopback association")
 	}
 }
@@ -50,7 +50,7 @@ func TestUserspaceCapacityRejectsWithoutTUNFallback(t *testing.T) {
 	defer runtime.Close()
 	runtime.mutex.Lock()
 	for index := range userspaceTCPMaximumFlows {
-		runtime.hostFlows[packetdata.Key{FirstPort: uint16(index)}] = time.Now().Add(time.Hour)
+		runtime.hostFlows.Set(packetdata.Key{FirstPort: uint16(index)}, time.Now().Add(time.Hour))
 	}
 	runtime.mutex.Unlock()
 	for _, protocol := range []uint8{packetdata.ProtocolUDP, packetdata.ProtocolTCP} {
@@ -59,7 +59,7 @@ func TestUserspaceCapacityRejectsWithoutTUNFallback(t *testing.T) {
 			t.Fatal("capacity rejection fell back to TUN")
 		}
 	}
-	if len(runtime.flows) != 0 {
+	if runtime.flows.Len() != 0 {
 		t.Fatal("capacity rejection allocated a loopback flow")
 	}
 }
@@ -150,7 +150,7 @@ func TestUserspaceExpiryCancelsOnlyCurrentOwner(t *testing.T) {
 	flow, _ := packetdata.ParseIPv4(packet)
 	key := packetdata.MakeKey(flow)
 	runtime.mutex.Lock()
-	runtime.flows[key] = time.Now().Add(time.Minute)
+	runtime.flows.Set(key, time.Now().Add(time.Minute))
 	runtime.mutex.Unlock()
 	ctx, owner := runtime.ownFlow(key)
 	if owner == nil {
@@ -163,7 +163,7 @@ func TestUserspaceExpiryCancelsOnlyCurrentOwner(t *testing.T) {
 		t.Fatal("expired flow did not cancel proxy")
 	}
 	runtime.mutex.Lock()
-	runtime.flows[key] = time.Now().Add(time.Minute)
+	runtime.flows.Set(key, time.Now().Add(time.Minute))
 	runtime.mutex.Unlock()
 	replacementContext, replacement := runtime.ownFlow(key)
 	runtime.releaseFlow(key, owner)
@@ -173,7 +173,7 @@ func TestUserspaceExpiryCancelsOnlyCurrentOwner(t *testing.T) {
 	default:
 	}
 	runtime.releaseFlow(key, replacement)
-	if len(runtime.flowCancels) != 0 || len(runtime.flows) != 0 {
+	if len(runtime.flowCancels) != 0 || runtime.flows.Len() != 0 {
 		t.Fatal("completed flow retained ownership")
 	}
 }
@@ -190,12 +190,12 @@ func TestUserspaceOutputRefreshesFlowAndExpiredACKCannotRevive(t *testing.T) {
 	key := packetdata.MakeKey(flow)
 	before := time.Now()
 	runtime.mutex.Lock()
-	runtime.flows[key] = before.Add(time.Second)
+	runtime.flows.Set(key, before.Add(time.Second))
 	runtime.mutex.Unlock()
 	runtime.observeOutput(packet)
 	runtime.mutex.Lock()
-	expires := runtime.flows[key]
-	runtime.flows[key] = before.Add(-time.Second)
+	expires, _ := runtime.flows.Get(key)
+	runtime.flows.Set(key, before.Add(-time.Second))
 	runtime.mutex.Unlock()
 	if expires.Before(before.Add(userspaceTCPFlowIdle)) {
 		t.Fatal("outgoing activity did not refresh flow")
@@ -206,7 +206,7 @@ func TestUserspaceOutputRefreshesFlowAndExpiredACKCannotRevive(t *testing.T) {
 		t.Fatal("expired ACK fell back to TUN")
 	}
 	runtime.mutex.Lock()
-	_, exists := runtime.flows[key]
+	_, exists := runtime.flows.Get(key)
 	runtime.mutex.Unlock()
 	if exists {
 		t.Fatal("expired ACK recreated flow")
@@ -284,5 +284,33 @@ func TestUDPAssociationCancelDuringReadDeadline(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("read deadline renewal delayed association shutdown")
+	}
+}
+
+func BenchmarkUserspaceEstablishedFlow(b *testing.B) {
+	runtime := &UserspaceTCP{context: b.Context(), localIP: netip.MustParseAddr("172.20.0.2")}
+	expires := time.Now().Add(time.Hour)
+	for i := range userspaceTCPMaximumFlows - 1 {
+		key := packetdata.Key{FirstPort: uint16(i)}
+		if i%2 == 0 {
+			runtime.flows.Set(key, expires)
+		} else {
+			runtime.hostFlows.Set(key, expires)
+		}
+	}
+	flow := packetdata.Flow{
+		Protocol: packetdata.ProtocolUDP, SourceIP: runtime.localIP, SourcePort: 1234,
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), DestinationPort: 5678,
+	}
+	if !runtime.ObserveHostFlow(flow) {
+		b.Fatal("could not register host flow")
+	}
+	runtime.waitGroup.Go(runtime.expireFlows)
+	b.Cleanup(runtime.waitGroup.Wait)
+	b.ReportAllocs()
+	for b.Loop() {
+		if !runtime.ObserveHostFlow(flow) {
+			b.Fatal("established host flow was rejected")
+		}
 	}
 }

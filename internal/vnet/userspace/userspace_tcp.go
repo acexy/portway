@@ -50,8 +50,8 @@ type UserspaceTCP struct {
 	mtu          uint16
 	output       func([]byte) error
 	mutex        sync.Mutex
-	flows        map[packetdata.Key]time.Time
-	hostFlows    map[packetdata.Key]time.Time
+	flows        flowcontrol.Table[packetdata.Key, time.Time]
+	hostFlows    flowcontrol.Table[packetdata.Key, time.Time]
 	flowCancels  map[packetdata.Key]*userspaceFlowOwner
 	connections  chan struct{}
 	associations chan struct{}
@@ -104,8 +104,7 @@ func NewUserspaceTCP(
 	}})
 	runtime := &UserspaceTCP{
 		context: ctx, cancel: cancel, stack: networkStack, link: linkEndpoint,
-		localIP: localIP, mtu: mtu, output: output, flows: make(map[packetdata.Key]time.Time),
-		hostFlows:    make(map[packetdata.Key]time.Time),
+		localIP: localIP, mtu: mtu, output: output,
 		flowCancels:  make(map[packetdata.Key]*userspaceFlowOwner),
 		connections:  make(chan struct{}, userspaceTCPMaximumConnections),
 		associations: make(chan struct{}, userspaceUDPMaximumAssociations),
@@ -136,20 +135,20 @@ func (runtime *UserspaceTCP) ObserveHostFlow(flow packetdata.Flow) bool {
 	now := time.Now()
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
-	if expires, exists := runtime.flows[key]; exists {
+	if expires, exists := runtime.flows.Get(key); exists {
 		if now.Before(expires) {
 			return false
 		}
 		runtime.removeFlowLocked(key)
 	}
-	expires, exists := runtime.hostFlows[key]
+	expires, exists := runtime.hostFlows.Get(key)
 	if !exists || !now.Before(expires) {
 		if (flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart()) ||
-			len(runtime.flows)+len(runtime.hostFlows) >= userspaceTCPMaximumFlows {
+			runtime.flows.Len()+runtime.hostFlows.Len() >= userspaceTCPMaximumFlows {
 			return false
 		}
 	}
-	runtime.hostFlows[key] = now.Add(userspaceFlowIdle(flow.Protocol))
+	runtime.hostFlows.Set(key, now.Add(userspaceFlowIdle(flow.Protocol)))
 	return true
 }
 
@@ -171,28 +170,28 @@ func (runtime *UserspaceTCP) Handle(packet []byte) bool {
 	key := packetdata.MakeKey(flow)
 	now := time.Now()
 	runtime.mutex.Lock()
-	if expires, exists := runtime.hostFlows[key]; exists {
+	if expires, exists := runtime.hostFlows.Get(key); exists {
 		if now.Before(expires) {
-			runtime.hostFlows[key] = now.Add(userspaceFlowIdle(flow.Protocol))
+			runtime.hostFlows.Set(key, now.Add(userspaceFlowIdle(flow.Protocol)))
 			runtime.mutex.Unlock()
 			return false
 		}
-		delete(runtime.hostFlows, key)
+		runtime.hostFlows.Delete(key)
 	}
-	expires, owned := runtime.flows[key]
+	expires, owned := runtime.flows.Get(key)
 	if owned && !now.Before(expires) {
 		runtime.removeFlowLocked(key)
 		owned = false
 	}
 	if !owned && (flow.Protocol == packetdata.ProtocolUDP || flow.IsTCPStart()) &&
-		len(runtime.flows)+len(runtime.hostFlows) < userspaceTCPMaximumFlows {
+		runtime.flows.Len()+runtime.hostFlows.Len() < userspaceTCPMaximumFlows {
 		owned = true
 	}
 	if owned {
 		if flow.IsTCPReset() {
 			runtime.removeFlowLocked(key)
 		} else {
-			runtime.flows[key] = now.Add(userspaceFlowIdle(flow.Protocol))
+			runtime.flows.Set(key, now.Add(userspaceFlowIdle(flow.Protocol)))
 		}
 	}
 	runtime.mutex.Unlock()
@@ -359,7 +358,7 @@ type userspaceFlowOwner struct{ cancel context.CancelFunc }
 func (runtime *UserspaceTCP) ownFlow(key packetdata.Key) (context.Context, *userspaceFlowOwner) {
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
-	expires, exists := runtime.flows[key]
+	expires, exists := runtime.flows.Get(key)
 	if !exists || !time.Now().Before(expires) || runtime.flowCancels[key] != nil || runtime.context.Err() != nil {
 		return nil, nil
 	}
@@ -370,7 +369,7 @@ func (runtime *UserspaceTCP) ownFlow(key packetdata.Key) (context.Context, *user
 }
 
 func (runtime *UserspaceTCP) removeFlowLocked(key packetdata.Key) {
-	delete(runtime.flows, key)
+	runtime.flows.Delete(key)
 	if owner := runtime.flowCancels[key]; owner != nil {
 		delete(runtime.flowCancels, key)
 		owner.cancel()
@@ -394,42 +393,31 @@ func (runtime *UserspaceTCP) observeOutput(packet []byte) {
 	key := packetdata.MakeKey(flow)
 	now := time.Now()
 	runtime.mutex.Lock()
-	if expires, exists := runtime.flows[key]; exists {
+	if expires, exists := runtime.flows.Get(key); exists {
 		if flow.IsTCPReset() || !now.Before(expires) {
 			runtime.removeFlowLocked(key)
 		} else {
-			runtime.flows[key] = now.Add(userspaceFlowIdle(flow.Protocol))
+			runtime.flows.Set(key, now.Add(userspaceFlowIdle(flow.Protocol)))
 		}
 	}
 	runtime.mutex.Unlock()
 }
 
 func (runtime *UserspaceTCP) expireFlowsAt(now time.Time) {
-	runtime.mutex.Lock()
-	defer runtime.mutex.Unlock()
-	for key, expiresAt := range runtime.flows {
+	runtime.flows.Sweep(&runtime.mutex, now, func(key packetdata.Key, expiresAt time.Time) {
 		if !now.Before(expiresAt) {
 			runtime.removeFlowLocked(key)
 		}
-	}
-	for key, expiresAt := range runtime.hostFlows {
+	})
+	runtime.hostFlows.Sweep(&runtime.mutex, now, func(key packetdata.Key, expiresAt time.Time) {
 		if !now.Before(expiresAt) {
-			delete(runtime.hostFlows, key)
+			runtime.hostFlows.Delete(key)
 		}
-	}
+	})
 }
 
 func (runtime *UserspaceTCP) expireFlows() {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-runtime.context.Done():
-			return
-		case now := <-ticker.C:
-			runtime.expireFlowsAt(now)
-		}
-	}
+	flowcontrol.RunSweep(runtime.context, runtime.expireFlowsAt)
 }
 
 // Close terminates the userspace stack and every forwarded connection.
@@ -437,10 +425,12 @@ func (runtime *UserspaceTCP) Close() error {
 	runtime.closeOnce.Do(func() {
 		runtime.mutex.Lock()
 		runtime.closing = true
-		for key := range runtime.flows {
-			runtime.removeFlowLocked(key)
+		for _, owner := range runtime.flowCancels {
+			owner.cancel()
 		}
-		clear(runtime.hostFlows)
+		clear(runtime.flowCancels)
+		runtime.flows.Clear()
+		runtime.hostFlows.Clear()
 		runtime.mutex.Unlock()
 		runtime.cancel()
 		runtime.link.Close()

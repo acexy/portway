@@ -99,10 +99,9 @@ type PeerEndpoint struct {
 	fallbacks        uint64
 	offers           map[uint64]*peerOfferState
 	activeByIP       map[netip.Addr]*peerOfferState
-	flows            map[[13]byte]peerFlowRoute
+	flows            flowcontrol.Table[[13]byte, peerFlowRoute]
 	waitGroup        sync.WaitGroup
 	closeOnce        sync.Once
-	nextCleanup      time.Time
 }
 
 // SetFlowOpener registers the control-plane fallback authorization callback.
@@ -155,7 +154,6 @@ func newPeerEndpoint(parent context.Context, socket *PeerSocket, clientID, sessi
 		virtualIP: parsedIP, mtu: mtu, connection: socket.connection, socket: socket, transport: socket.transport,
 		certificate: certificate, fingerprint: fingerprint, status: status, receive: receive,
 		offers: make(map[uint64]*peerOfferState), activeByIP: make(map[netip.Addr]*peerOfferState),
-		flows: make(map[[13]byte]peerFlowRoute),
 	}
 	listener, err := endpoint.transport.Listen(endpoint.baseServerTLS(), endpoint.quicConfig())
 	if err != nil {
@@ -409,6 +407,7 @@ func (endpoint *PeerEndpoint) readSignals() {
 		if err != nil {
 			if endpoint.context.Err() == nil {
 				endpoint.socket.broken.Store(true)
+				endpoint.cancel()
 			}
 			return
 		}
@@ -589,12 +588,12 @@ func (endpoint *PeerEndpoint) failPath(state *peerOfferState, code string) {
 }
 
 func (endpoint *PeerEndpoint) relayFlowsLocked(generation uint64) {
-	for key, route := range endpoint.flows {
+	for key, route := range endpoint.flows.All() {
 		if route.direct && route.generation == generation {
 			endpoint.admission.Release(netip.AddrFrom4([4]byte(key[1:5])), netip.AddrFrom4([4]byte(key[7:11])))
 			route.direct = false
 			route.generation = 0
-			endpoint.flows[key] = route
+			endpoint.flows.Set(key, route)
 		}
 	}
 }
@@ -662,7 +661,7 @@ func (endpoint *PeerEndpoint) closeSession() {
 		}
 		clear(endpoint.offers)
 		clear(endpoint.activeByIP)
-		clear(endpoint.flows)
+		endpoint.flows.Clear()
 		endpoint.admission = flowcontrol.Admission{}
 		endpoint.mutex.Unlock()
 		if endpoint.listener != nil {

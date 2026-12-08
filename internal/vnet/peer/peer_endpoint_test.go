@@ -56,7 +56,6 @@ func TestPeerEndpointRejectsInboundFlowOutsideActiveGeneration(t *testing.T) {
 	}}
 	endpoint := &PeerEndpoint{
 		offers: map[uint64]*peerOfferState{1: state},
-		flows:  make(map[[13]byte]peerFlowRoute),
 	}
 	flow := packetdata.Flow{
 		Protocol: packetdata.ProtocolTCP,

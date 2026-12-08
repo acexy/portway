@@ -18,5 +18,5 @@ type PeerStatistics struct {
 func (endpoint *PeerEndpoint) Statistics() PeerStatistics {
 	endpoint.mutex.Lock()
 	defer endpoint.mutex.Unlock()
-	return PeerStatistics{FlowStatistics: FlowStatistics{Active: len(endpoint.flows), CapacityRejected: endpoint.capacityRejected, RateRejected: endpoint.rateRejected}, ActivePeers: len(endpoint.activeByIP), Fallbacks: endpoint.fallbacks}
+	return PeerStatistics{FlowStatistics: FlowStatistics{Active: endpoint.flows.Len(), CapacityRejected: endpoint.capacityRejected, RateRejected: endpoint.rateRejected}, ActivePeers: len(endpoint.activeByIP), Fallbacks: endpoint.fallbacks}
 }
