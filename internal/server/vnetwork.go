@@ -92,6 +92,7 @@ type serverVNetRuntime struct {
 	peerConnection    *net.UDPConn
 	peerListenAddress string
 	peerPairs         map[string]*serverVNetPeerPair
+	peerCounts        map[string]int
 	peerSequence      atomic.Uint64
 }
 
@@ -111,6 +112,7 @@ func newServerVNetRuntime(
 		configuration: configuration, sessions: make(map[string]serverVNetSession),
 		router: router, broker: vnet.NewPoolBroker(), device: device,
 		peerPairs:      make(map[string]*serverVNetPeerPair),
+		peerCounts:     make(map[string]int),
 		prepareNetwork: system.PrepareNetworkContext,
 	}
 	runtime.configGeneration.Store(1)

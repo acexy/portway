@@ -147,6 +147,22 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		manager.mutex.Unlock()
 	}()
 	requestResult := binding.runtime.ServeHTTPResult(writer, request)
+	if requestResult.ErrorCode != "" {
+		if count, emit := manager.httpFailureLogs.Record(time.Now()); emit {
+			manager.logger.WithComponent("proxy_http").WarnWithFields(
+				"HTTP proxy request failed; additional failures are rate limited",
+				nil,
+				map[string]any{
+					"event":         "http_request_failure_summary",
+					"failure_count": count,
+					"scope":         "http_proxy",
+				},
+			)
+		}
+	}
+	if !manager.logger.DebugEnabled() {
+		return
+	}
 	result := "completed"
 	if requestResult.ErrorCode != "" {
 		result = "failed"
@@ -173,19 +189,7 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	if requestResult.Err != nil {
 		fields["error"] = requestResult.Err
 	}
-	if requestResult.ErrorCode != "" {
-		if count, emit := manager.httpFailureLogs.Record(time.Now()); emit {
-			manager.logger.WithComponent("proxy_http").WarnWithFields(
-				"HTTP proxy request failed; additional failures are rate limited",
-				nil,
-				map[string]any{
-					"event":         "http_request_failure_summary",
-					"failure_count": count,
-					"scope":         "http_proxy",
-				},
-			)
-		}
-	}
+
 	manager.logger.WithComponent("proxy_http").DebugWithFields(
 		"HTTP request completed",
 		fields,
@@ -198,6 +202,13 @@ func (manager *Registry) logHTTPRequest(
 	reason string,
 	domain string,
 ) {
+	if result == "accepted" {
+		if !manager.logger.TraceEnabled() {
+			return
+		}
+	} else if !manager.logger.DebugEnabled() {
+		return
+	}
 	fields := map[string]any{
 		"event":          "http_request_routed",
 		"scheme":         requestScheme(request),

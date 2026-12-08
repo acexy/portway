@@ -228,3 +228,75 @@ func testVNetConfiguration() config.VirtualNetworkConfig {
 		},
 	}
 }
+
+func TestRouterCapacityCleanupIsBoundedAndReleasesIndices(t *testing.T) {
+	const total = 3 * routerCleanupBatchSize
+	router, err := NewRouter(testVNetConfiguration(), total)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	packet := func(port uint16) []byte {
+		return testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, port, [4]byte{172, 20, 0, 3}, 8080)
+	}
+	for i := range total {
+		now = now.Add(10 * time.Millisecond)
+		if _, err := router.RouteClientPacket("client-a", packet(uint16(10000+i)), now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now = now.Add(router.tcpIdle + time.Second)
+	router.nextCleanup = now.Add(time.Second)
+	if _, err := router.RouteClientPacket("client-a", packet(50000), now); err != nil {
+		t.Fatal(err)
+	}
+	if len(router.flows) != total-routerCleanupBatchSize+1 {
+		t.Fatalf("one admission left %d flows", len(router.flows))
+	}
+	for range 4 {
+		router.removeExpiredLocked(now)
+		for i, key := range router.cleanupKeys {
+			if state, ok := router.flows[key]; !ok || state.cleanupIndex != i {
+				t.Fatalf("invalid cleanup index at %d", i)
+			}
+		}
+	}
+	if len(router.flows) != 1 || len(router.cleanupKeys) != 1 {
+		t.Fatal("cleanup lost the admitted flow or retained expired entries")
+	}
+	router.RemoveClient("client-a")
+	if len(router.cleanupKeys) != 0 || len(router.nodeFlows) != 0 {
+		t.Fatal("client removal retained flow indices or quota")
+	}
+}
+
+func TestRouterRefreshesChannelIndexWhenChannelCountChanges(t *testing.T) {
+	configuration := testVNetConfiguration()
+	configuration.PacketChannels = 1
+	router, err := NewRouter(configuration, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 8080)
+	flow, err := packetdata.ParseIPv4(packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if _, err := router.RouteClientPacket("client-a", packet, now); err != nil {
+		t.Fatal(err)
+	}
+	configuration.PacketChannels = 4
+	want, err := packetdata.ChannelIndex(flow, 4)
+	if err != nil || want == 0 {
+		t.Fatalf("fixture must switch away from channel zero: %d, %v", want, err)
+	}
+	if err := router.ApplyPolicy(configuration); err != nil {
+		t.Fatal(err)
+	}
+	packet[33] = 0x10
+	got, err := router.RouteClientPacket("client-a", packet, now)
+	if err != nil || got.ChannelIndex != want {
+		t.Fatalf("after channel change: index %d, want %d, error %v", got.ChannelIndex, want, err)
+	}
+}

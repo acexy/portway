@@ -11,5 +11,5 @@ type UserspaceStatistics struct {
 func (runtime *UserspaceTCP) Statistics() UserspaceStatistics {
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
-	return UserspaceStatistics{len(runtime.flows) + len(runtime.hostFlows), len(runtime.connections), len(runtime.associations)}
+	return UserspaceStatistics{runtime.flows.Len() + runtime.hostFlows.Len(), len(runtime.connections), len(runtime.associations)}
 }

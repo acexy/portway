@@ -24,12 +24,14 @@ func TestParseWindowsNetworkRoutes(t *testing.T) {
           0.0.0.0          0.0.0.0       192.0.2.1      192.0.2.10     25
        172.20.0.0      255.255.0.0         On-link       172.20.0.1    281
        192.0.2.10  255.255.255.255         On-link       192.0.2.10    281
+       192.0.3.0    255.255.255.0       192.0.2.1       1
 `)
 	routes, err := parseWindowsNetworkRoutes(data)
 	if err != nil {
 		t.Fatalf("parse Windows routes: %v", err)
 	}
-	if len(routes) != 3 || routes[1].String() != "172.20.0.0/16" || routes[2].Bits() != 32 {
+	if len(routes) != 4 || routes[1].String() != "172.20.0.0/16" || routes[2].Bits() != 32 ||
+		routes[1].interfaceIP.String() != "172.20.0.1" || routes[3].interfaceIP.IsValid() {
 		t.Fatalf("routes = %v", routes)
 	}
 }

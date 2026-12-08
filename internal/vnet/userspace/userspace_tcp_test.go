@@ -1,10 +1,12 @@
 package userspace
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 
@@ -181,89 +183,124 @@ func reserveClosedTCPPort(t *testing.T) uint16 {
 }
 
 func TestUserspaceTCPForwardsRemoteUDPFlowToLoopback(t *testing.T) {
-	backend, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	dial := userspaceUDPEcho(t, 1150)
+	conn := dial()
+	for _, size := range []int{1, 1150 - header.IPv4MinimumSize - header.UDPMinimumSize, 64} {
+		payload := bytes.Repeat([]byte{byte(size)}, size)
+		echoDatagram(t, conn, payload, make([]byte, len(payload)+1))
+	}
+}
+
+func BenchmarkUserspaceUDPSmallDatagrams(b *testing.B) {
+	const associations = 128
+	dial := userspaceUDPEcho(b, 1150)
+	conns := make([]*gonet.UDPConn, associations)
+	payload := bytes.Repeat([]byte{0x5a}, 64)
+	reply := make([]byte, len(payload)+1)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := range conns {
+		conns[i] = dial()
+		echoDatagram(b, conns[i], payload, reply)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	index := 0
+	for b.Loop() {
+		echoDatagram(b, conns[index], payload, reply)
+		index = (index + 1) % len(conns)
+	}
+	b.ReportMetric(float64(int64(after.HeapAlloc)-int64(before.HeapAlloc))/associations, "live-B/assoc")
+}
+
+func echoDatagram(t testing.TB, conn *gonet.UDPConn, payload, reply []byte) {
+	t.Helper()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	n, err := conn.Read(reply)
+	if err != nil || !bytes.Equal(payload, reply[:n]) {
+		t.Fatalf("echoed %d of %d UDP bytes: %v", n, len(payload), err)
+	}
+}
+
+func userspaceUDPEcho(t testing.TB, mtu uint16) func() *gonet.UDPConn {
+	t.Helper()
+	backend, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer backend.Close()
-	backendResult := make(chan error, 1)
+	echoDone := make(chan struct{})
 	go func() {
-		buffer := make([]byte, 64)
-		count, address, readError := backend.ReadFromUDP(buffer)
-		if readError == nil {
-			_, readError = backend.WriteToUDP(buffer[:count], address)
+		defer close(echoDone)
+		buffer := make([]byte, userspaceUDPMaximumPayload)
+		for {
+			n, addr, err := backend.ReadFromUDPAddrPort(buffer)
+			if err != nil {
+				return
+			}
+			if _, err := backend.WriteToUDPAddrPort(buffer[:n], addr); err != nil {
+				return
+			}
 		}
-		backendResult <- readError
 	}()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(func() {
+		backend.Close()
+		<-echoDone
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
 	peerStack, peerLink := newUserspaceTCPTestPeer(t, [4]byte{172, 20, 0, 2})
-	defer func() {
+	t.Cleanup(func() {
 		peerLink.Close()
 		peerStack.Close()
 		peerStack.Wait()
-	}()
-	var runtime *UserspaceTCP
-	runtime, err = NewUserspaceTCP(
-		ctx, netip.MustParseAddr("172.20.0.3"), 16, 1280,
-		func(packet []byte) error {
-			injectUserspaceTCPTestPacket(peerLink, packet)
-			return nil
-		},
-	)
+	})
+	proxy, err := NewUserspaceTCP(ctx, netip.MustParseAddr("172.20.0.3"), 16, mtu, func(packet []byte) error {
+		injectUserspaceTCPTestPacket(peerLink, packet)
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer runtime.Close()
+	bridgeDone := make(chan struct{})
 	go func() {
+		defer close(bridgeDone)
 		for {
 			packet := peerLink.ReadContext(ctx)
 			if packet == nil {
 				return
 			}
 			view := packet.ToView()
-			data := append([]byte(nil), view.AsSlice()...)
-			view.Release()
 			packet.DecRef()
-			runtime.Handle(data)
+			proxy.Handle(view.AsSlice())
+			view.Release()
 		}
 	}()
-
-	serverAddress := tcpip.AddrFrom4([4]byte{172, 20, 0, 3})
-	remote, err := gonet.DialUDP(peerStack, nil, &tcpip.FullAddress{
-		NIC: userspaceTCPNICID, Addr: serverAddress,
+	t.Cleanup(func() {
+		cancel()
+		<-bridgeDone
+		proxy.Close()
+	})
+	addr := tcpip.FullAddress{
+		NIC: userspaceTCPNICID, Addr: tcpip.AddrFrom4([4]byte{172, 20, 0, 3}),
 		Port: uint16(backend.LocalAddr().(*net.UDPAddr).Port),
-	}, ipv4.ProtocolNumber)
-	if err != nil {
-		t.Fatal(err)
 	}
-	defer remote.Close()
-	if err := remote.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := remote.Write([]byte("datagram")); err != nil {
-		t.Fatal(err)
-	}
-	response := make([]byte, 64)
-	count, err := remote.Read(response)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(response[:count]) != "datagram" {
-		t.Fatalf("unexpected userspace UDP response %q", response[:count])
-	}
-	select {
-	case err := <-backendResult:
+	return func() *gonet.UDPConn {
+		conn, err := gonet.DialUDP(peerStack, nil, &addr, ipv4.ProtocolNumber)
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("loopback UDP backend did not receive datagram")
+		t.Cleanup(func() { conn.Close() })
+		return conn
 	}
 }
 
-func newUserspaceTCPTestPeer(t *testing.T, address [4]byte) (*stack.Stack, *channel.Endpoint) {
+func newUserspaceTCPTestPeer(t testing.TB, address [4]byte) (*stack.Stack, *channel.Endpoint) {
 	t.Helper()
 	networkStack := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},

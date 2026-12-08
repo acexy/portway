@@ -231,3 +231,26 @@ func TestReverseProxyForwardsValidatedClientIPChain(t *testing.T) {
 		t.Fatalf("X-Forwarded-For = %q", forwardedFor)
 	}
 }
+
+func TestSharedResponseBufferOwnershipAndIdleLimit(t *testing.T) {
+	limiter := NewConnectionLimiter(2 * maxIdleResponseBuffers)
+	pool := limiter.responseBuffers
+	borrowed := make([][]byte, maxIdleResponseBuffers+1)
+	for i := range borrowed {
+		borrowed[i] = pool.Get()
+		borrowed[i][0] = byte(i + 1)
+	}
+	for i, buffer := range borrowed {
+		if buffer[0] != byte(i+1) || len(buffer) != responseBufferSize {
+			t.Fatal("responses did not receive independent full-size buffers")
+		}
+		pool.Put(buffer)
+	}
+	if len(pool) != maxIdleResponseBuffers {
+		t.Fatal("idle buffer count exceeded its limit")
+	}
+	reused := pool.Get()
+	if &reused[0] != &borrowed[0][0] || reused[0] != 0 {
+		t.Fatal("returned buffer was not cleared and reused")
+	}
+}

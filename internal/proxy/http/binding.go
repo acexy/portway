@@ -129,6 +129,7 @@ func NewBinding(
 		return newIdleTimeoutConnection(connection, configuration.UpgradeIdleTimeout), nil
 	}
 	binding.proxy = &httputil.ReverseProxy{
+		BufferPool: connectionLimiter.responseBuffers,
 		Transport: routingTransport{
 			regular: connectionLimiter.track(binding.transport),
 			upgrade: binding.upgradeTransport,

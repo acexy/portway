@@ -20,12 +20,11 @@ func (endpoint *PeerEndpoint) MarkRelay(flow packetdata.Flow, now time.Time) {
 		return
 	}
 	endpoint.mutex.Lock()
-	endpoint.expireFlowsLocked(now)
 	if route, exists := endpoint.flowLocked(key, now); exists {
 		route.expiresAt = peerFlowExpiry(flow, now)
-		endpoint.flows[key] = route
-	} else if len(endpoint.flows) < peerMaximumTrackedFlows {
-		endpoint.flows[key] = peerFlowRoute{expiresAt: peerFlowExpiry(flow, now)}
+		endpoint.flows.Set(key, route)
+	} else if endpoint.flows.Len() < peerMaximumTrackedFlows {
+		endpoint.flows.Set(key, peerFlowRoute{expiresAt: peerFlowExpiry(flow, now)})
 	}
 	endpoint.mutex.Unlock()
 }
@@ -37,12 +36,11 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 		return false, nil
 	}
 	endpoint.mutex.Lock()
-	endpoint.expireFlowsLocked(now)
 	route, exists := endpoint.flowLocked(key, now)
 	state := endpoint.activeByIP[flow.DestinationIP]
 	if exists && !route.direct {
 		route.expiresAt = peerFlowExpiry(flow, now)
-		endpoint.flows[key] = route
+		endpoint.flows.Set(key, route)
 		endpoint.mutex.Unlock()
 		return false, nil
 	}
@@ -51,7 +49,7 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 		return false, nil
 	}
 	if !exists {
-		if len(endpoint.flows) >= peerMaximumTrackedFlows {
+		if endpoint.flows.Len() >= peerMaximumTrackedFlows {
 			endpoint.capacityRejected++
 			endpoint.mutex.Unlock()
 			return true, nil
@@ -65,7 +63,7 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 			return true, nil
 		}
 		route = peerFlowRoute{direct: true, generation: state.offer.PeerGeneration, opener: flow, expiresAt: peerFlowExpiry(flow, now)}
-		endpoint.flows[key] = route
+		endpoint.flows.Set(key, route)
 	}
 	if !route.direct || route.generation != state.offer.PeerGeneration {
 		endpoint.mutex.Unlock()
@@ -86,7 +84,7 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 		return true, nil
 	}
 	route.expiresAt = peerFlowExpiry(flow, now)
-	endpoint.flows[key] = route
+	endpoint.flows.Set(key, route)
 	connection := state.connection
 	generation := state.offer.PeerGeneration
 	if flow.IsTCPReset() {
@@ -115,10 +113,9 @@ func (endpoint *PeerEndpoint) authorizeInbound(state *peerOfferState, flow packe
 	if endpoint.offers[state.offer.PeerGeneration] != state || !state.active {
 		return false
 	}
-	endpoint.expireFlowsLocked(now)
 	route, exists := endpoint.flowLocked(key, now)
 	if !exists {
-		if len(endpoint.flows) >= peerMaximumTrackedFlows {
+		if endpoint.flows.Len() >= peerMaximumTrackedFlows {
 			endpoint.capacityRejected++
 			return false
 		}
@@ -130,7 +127,7 @@ func (endpoint *PeerEndpoint) authorizeInbound(state *peerOfferState, flow packe
 			return false
 		}
 		route = peerFlowRoute{direct: true, generation: state.offer.PeerGeneration, expiresAt: peerFlowExpiry(flow, now)}
-		endpoint.flows[key] = route
+		endpoint.flows.Set(key, route)
 	}
 	if !route.direct || route.generation != state.offer.PeerGeneration {
 		return false
@@ -138,11 +135,11 @@ func (endpoint *PeerEndpoint) authorizeInbound(state *peerOfferState, flow packe
 	if endpoint.renewFlowLocked(state, &route, now) != nil {
 		return false
 	}
-	if current, present := endpoint.flows[key]; !present || !current.direct || current.generation != route.generation {
+	if current, present := endpoint.flows.Get(key); !present || !current.direct || current.generation != route.generation {
 		return false
 	}
 	route.expiresAt = peerFlowExpiry(flow, now)
-	endpoint.flows[key] = route
+	endpoint.flows.Set(key, route)
 	if flow.IsTCPReset() {
 		endpoint.removeFlowLocked(key)
 	}
@@ -184,7 +181,7 @@ func peerFlowExpiry(flow packetdata.Flow, now time.Time) time.Time {
 }
 
 func (endpoint *PeerEndpoint) flowLocked(key [13]byte, now time.Time) (peerFlowRoute, bool) {
-	route, exists := endpoint.flows[key]
+	route, exists := endpoint.flows.Get(key)
 	if exists && !now.Before(route.expiresAt) {
 		endpoint.removeFlowLocked(key)
 		return peerFlowRoute{}, false
@@ -212,16 +209,16 @@ func (endpoint *PeerEndpoint) renewFlowLocked(state *peerOfferState, route *peer
 	return nil
 }
 
-func (endpoint *PeerEndpoint) expireFlowsLocked(now time.Time) {
-	if now.Before(endpoint.nextCleanup) {
-		return
-	}
-	endpoint.nextCleanup = now.Add(time.Second)
-	for key, route := range endpoint.flows {
+func (endpoint *PeerEndpoint) expireFlowsAt(now time.Time) {
+	endpoint.flows.Sweep(&endpoint.mutex, now, func(key [13]byte, route peerFlowRoute) {
 		if !now.Before(route.expiresAt) {
 			endpoint.removeFlowLocked(key)
 		}
-	}
+	})
+}
+
+func (endpoint *PeerEndpoint) expireFlows() {
+	flowcontrol.RunSweep(endpoint.context, endpoint.expireFlowsAt)
 }
 
 func (endpoint *PeerEndpoint) admitFlowLocked(flow packetdata.Flow, now time.Time) bool {
@@ -235,8 +232,8 @@ func (endpoint *PeerEndpoint) admitFlowLocked(flow packetdata.Flow, now time.Tim
 }
 
 func (endpoint *PeerEndpoint) removeFlowLocked(key [13]byte) {
-	if route, exists := endpoint.flows[key]; exists && route.direct {
+	if route, exists := endpoint.flows.Get(key); exists && route.direct {
 		endpoint.admission.Release(netip.AddrFrom4([4]byte(key[1:5])), netip.AddrFrom4([4]byte(key[7:11])))
 	}
-	delete(endpoint.flows, key)
+	endpoint.flows.Delete(key)
 }

@@ -148,7 +148,7 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 	group := manager.tcpMirrorGroups[port]
 	manager.mutex.Unlock()
 	go func() {
-		manager.openMirrorVisitor(group, visitor)
+		manager.openMirrorVisitor(group, group.tcpEndpoint, visitor)
 		close(done)
 	}()
 	for attempt := 0; attempt < 2; attempt++ {

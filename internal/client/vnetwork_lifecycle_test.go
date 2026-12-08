@@ -337,10 +337,15 @@ func TestVNetDeviceReaderUsesReplacementPool(t *testing.T) {
 	binary.BigEndian.PutUint16(packet[20:22], 50000)
 	binary.BigEndian.PutUint16(packet[22:24], 53)
 	binary.BigEndian.PutUint16(packet[24:26], 8)
-	device.packets <- packet
 	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
-	if received, err := vnet.ReadPacket(peer, 1280); err != nil || !bytes.Equal(received, packet) {
-		t.Fatalf("replacement pool packet = %v, error = %v", received, err)
+	for _, size := range []int{64, 1200, 8} {
+		next := append(bytes.Clone(packet), bytes.Repeat([]byte{byte(size)}, size)...)
+		binary.BigEndian.PutUint16(next[2:4], uint16(len(next)))
+		binary.BigEndian.PutUint16(next[24:26], uint16(size+8))
+		device.packets <- next
+		if received, err := vnet.ReadPacket(peer, 1280); err != nil || !bytes.Equal(received, next) {
+			t.Fatalf("replacement pool received %d of %d bytes: %v", len(received), len(next), err)
+		}
 	}
 	manager.failPool(initial.PoolGeneration, vnetFailureChannelReadFailed)
 	manager.mutex.Lock()

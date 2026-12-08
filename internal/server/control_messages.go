@@ -31,7 +31,6 @@ func (s *Service) serveControlMessages(
 		capabilities: negotiatedCapabilities,
 	}
 	vnetNegotiated := coll.SliceContains(negotiatedCapabilities, protocol.CapabilityVNetIPv4)
-	defer s.clearConfigurationSync(clientID, sessionID)
 	finishConfiguration := func(requestID string, result protocol.SyncConfigurationResult) error {
 		if err := writer.WriteResponse(
 			protocol.MessageSyncConfigurationResult,
@@ -40,23 +39,19 @@ func (s *Service) serveControlMessages(
 		); err != nil {
 			return err
 		}
-		if initialConfigurationSynchronizationRequired {
-			if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
-				return errors.New("initialized client session is no longer current")
-			}
-			if err := connection.SetDeadline(time.Time{}); err != nil {
-				return fmt.Errorf("clear initial configuration deadline: %w", err)
-			}
-			initialConfigurationSynchronizationRequired = false
+		if !initialConfigurationSynchronizationRequired {
+			return nil
 		}
+		if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
+			return errors.New("initialized client session is no longer current")
+		}
+		if err := connection.SetDeadline(time.Time{}); err != nil {
+			return fmt.Errorf("clear initial configuration deadline: %w", err)
+		}
+		initialConfigurationSynchronizationRequired = false
 		s.proxyRegistry.Activate(clientID, sessionID)
 		if onConfigurationApplied != nil {
 			onConfigurationApplied()
-		}
-		if vnetNegotiated && s.vnetRuntime != nil {
-			if err := s.vnetRuntime.assign(clientID, sessionID); err != nil {
-				return fmt.Errorf("assign VNet session: %w", err)
-			}
 		}
 		return nil
 	}
@@ -175,7 +170,10 @@ func (s *Service) serveControlMessages(
 				s.vnetRuntime.failPeerPair(clientID, flow.PeerClientID, flow.PeerGeneration, "flow_rejected")
 			}
 		case protocol.MessageSyncConfiguration:
-			result, err := s.synchronizeConfiguration(configurationSession, envelope)
+			result, err := s.synchronizeConfiguration(&configurationSession, envelope)
+			if configurationSession.applied != nil && errors.Is(err, errProxyRegistrationRejected) {
+				continue // The rejection was delivered; keep serving the applied configuration.
+			}
 			if err != nil {
 				return false, err
 			}

@@ -64,6 +64,7 @@ func (socket *PeerSocket) NewEndpoint(parent context.Context, clientID, sessionI
 	socket.endpoint = endpoint
 	endpoint.waitGroup.Go(endpoint.acceptConnections)
 	endpoint.waitGroup.Go(endpoint.readSignals)
+	endpoint.waitGroup.Go(endpoint.expireFlows)
 	return endpoint, nil
 }
 

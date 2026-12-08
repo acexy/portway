@@ -239,11 +239,11 @@ func netipPrefixLength(cidr string) (int, error) {
 	return bits, nil
 }
 
-func linuxNetworkRoutes(ctx context.Context) ([]netip.Prefix, error) {
+func linuxNetworkRoutes(ctx context.Context) ([]networkEntry, error) {
 	return linuxNetworkRoutesExcluding(ctx, "")
 }
 
-func linuxNetworkRoutesExcluding(ctx context.Context, ownedInterface string) ([]netip.Prefix, error) {
+func linuxNetworkRoutesExcluding(ctx context.Context, ownedInterface string) ([]networkEntry, error) {
 	data, err := exec.CommandContext(ctx, "ip", "-j", "-4", "route", "show", "table", "all").Output()
 	if err != nil {
 		return nil, fmt.Errorf("inspect Linux VNet routes: %w", err)
@@ -251,20 +251,21 @@ func linuxNetworkRoutesExcluding(ctx context.Context, ownedInterface string) ([]
 	return parseLinuxNetworkRoutesExcluding(data, ownedInterface)
 }
 
-func parseLinuxNetworkRoutes(data []byte) ([]netip.Prefix, error) {
+func parseLinuxNetworkRoutes(data []byte) ([]networkEntry, error) {
 	return parseLinuxNetworkRoutesExcluding(data, "")
 }
 
-func parseLinuxNetworkRoutesExcluding(data []byte, ownedInterface string) ([]netip.Prefix, error) {
+func parseLinuxNetworkRoutesExcluding(data []byte, ownedInterface string) ([]networkEntry, error) {
 	var entries []struct {
 		Destination string `json:"dst"`
 		Device      string `json:"dev"`
-		Protocol    string `json:"protocol"`
+		Protocol    any    `json:"protocol"`
+		Table       any    `json:"table"`
 	}
 	if err := json.ParseBytesError(data, &entries); err != nil {
 		return nil, err
 	}
-	var routes []netip.Prefix
+	var routes []networkEntry
 	for _, entry := range entries {
 		if ownedInterface != "" && entry.Device == ownedInterface {
 			continue
@@ -280,7 +281,14 @@ func parseLinuxNetworkRoutesExcluding(data []byte, ownedInterface string) ([]net
 			}
 			prefix = netip.PrefixFrom(address, 32)
 		}
-		routes = append(routes, prefix)
+		route := networkEntry{Prefix: prefix, interfaceName: entry.Device}
+		if entry.Table != nil {
+			route.routeTable = fmt.Sprint(entry.Table)
+		}
+		if entry.Protocol != nil {
+			route.routeProtocol = fmt.Sprint(entry.Protocol)
+		}
+		routes = append(routes, route)
 	}
 	return routes, nil
 }

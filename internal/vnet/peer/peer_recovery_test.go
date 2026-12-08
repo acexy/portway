@@ -3,6 +3,7 @@ package peer
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"net"
 	"net/netip"
 	"testing"
@@ -115,14 +116,14 @@ func TestPeerRevokePreservesRelayFlowAndRejectsOldGeneration(t *testing.T) {
 	}}
 	endpoint := &PeerEndpoint{offers: map[uint64]*peerOfferState{1: state},
 		activeByIP: map[netip.Addr]*peerOfferState{flow.SourceIP: state},
-		flows:      map[[13]byte]peerFlowRoute{key: {direct: true, generation: 1, expiresAt: now.Add(time.Minute)}},
 	}
+	endpoint.flows.Set(key, peerFlowRoute{direct: true, generation: 1, expiresAt: now.Add(time.Minute)})
 	endpoint.Revoke(protocol.VNetPeerRevoke{PeerGeneration: 1, PeerClientID: "other"})
 	if !state.active {
 		t.Fatal("unrelated revocation disabled the peer")
 	}
 	endpoint.Revoke(protocol.VNetPeerRevoke{PeerGeneration: 1, PeerClientID: "client-a"})
-	if endpoint.flows[key].direct || endpoint.flows[key].generation != 0 || state.active {
+	if route, _ := endpoint.flows.Get(key); route.direct || route.generation != 0 || state.active {
 		t.Fatal("revocation did not atomically return the flow to relay")
 	}
 	if endpoint.authorizeInbound(state, flow, now) {
@@ -144,8 +145,8 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 	key, _ := peerFlowKey(opener)
 	state := &peerOfferState{active: true, offer: protocol.VNetPeerOffer{PeerGeneration: 1, PeerClientID: "client-b"}}
 	endpoint := &PeerEndpoint{virtualIP: opener.SourceIP, offers: map[uint64]*peerOfferState{1: state},
-		flows: map[[13]byte]peerFlowRoute{key: {direct: true, generation: 1, opener: opener, expiresAt: now.Add(peerTCPFlowIdle)}},
 	}
+	endpoint.flows.Set(key, peerFlowRoute{direct: true, generation: 1, opener: opener, expiresAt: now.Add(peerTCPFlowIdle)})
 	renewals := 0
 	endpoint.SetFlowOpener(func(generation uint64, peerID string, flow packetdata.Flow) error {
 		if generation != 1 || peerID != "client-b" || flow != opener {
@@ -187,13 +188,8 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 func TestPeerFlowExpiryIsCheckedBetweenCleanupTicks(t *testing.T) {
 	now := time.Unix(100, 0)
 	key := [13]byte{1}
-	endpoint := &PeerEndpoint{nextCleanup: now.Add(time.Second),
-		flows: map[[13]byte]peerFlowRoute{key: {direct: true, expiresAt: now}},
-	}
-	endpoint.expireFlowsLocked(now)
-	if len(endpoint.flows) != 1 {
-		t.Fatal("cleanup ran again before its next tick")
-	}
+	endpoint := &PeerEndpoint{}
+	endpoint.flows.Set(key, peerFlowRoute{direct: true, expiresAt: now})
 	if _, exists := endpoint.flowLocked(key, now); exists {
 		t.Fatal("expired flow was authorized between cleanup ticks")
 	}
@@ -218,5 +214,26 @@ func testVNetConfiguration() config.VirtualNetworkConfig {
 				}},
 			},
 		},
+	}
+}
+
+func BenchmarkPeerEstablishedFlow(b *testing.B) {
+	endpoint := &PeerEndpoint{context: b.Context()}
+	expires := time.Now().Add(time.Hour)
+	for i := range peerMaximumTrackedFlows - 1 {
+		var key [13]byte
+		binary.BigEndian.PutUint32(key[:4], uint32(i))
+		endpoint.flows.Set(key, peerFlowRoute{expiresAt: expires})
+	}
+	flow := packetdata.Flow{
+		Protocol: packetdata.ProtocolUDP, SourceIP: netip.MustParseAddr("172.20.0.2"), SourcePort: 1234,
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), DestinationPort: 5678,
+	}
+	endpoint.MarkRelay(flow, time.Now())
+	endpoint.waitGroup.Go(endpoint.expireFlows)
+	b.Cleanup(endpoint.waitGroup.Wait)
+	b.ReportAllocs()
+	for b.Loop() {
+		endpoint.MarkRelay(flow, time.Now())
 	}
 }

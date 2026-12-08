@@ -44,7 +44,7 @@ func TestPeerSocketReusesBindingWithFreshSessionAuthority(t *testing.T) {
 	if second.connection != connection || second.transport != transport {
 		t.Fatal("reconnect replaced socket or transport")
 	}
-	if second.Fingerprint() == fingerprint || second.sessionID != "new-session" || len(second.offers) != 0 || len(second.flows) != 0 {
+	if second.Fingerprint() == fingerprint || second.sessionID != "new-session" || len(second.offers) != 0 || second.flows.Len() != 0 {
 		t.Fatal("session inherited old identity or state")
 	}
 	if err := first.Close(); err != nil {

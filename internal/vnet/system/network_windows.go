@@ -72,6 +72,13 @@ func prepareWindowsNetwork(ctx context.Context, spec NetworkSpec, dllPath string
 		}
 		return checkNetworkConflicts(spec, routes)
 	}); err != nil {
+		var conflict *networkConflict
+		if errors.As(err, &conflict) && conflict.entry.interfaceIndex > 0 {
+			row := windows.MibIfRow2{InterfaceIndex: uint32(conflict.entry.interfaceIndex)}
+			if windows.GetIfEntry2Ex(0, &row) == nil && windows.UTF16ToString(row.Alias[:]) == conflict.entry.interfaceName {
+				conflict.adapterDescription = windows.UTF16ToString(row.Description[:])
+			}
+		}
 		return nil, err
 	}
 	device, err := createWindowsDeviceWithLock(dllPath, networkLock)
@@ -235,7 +242,7 @@ func validateWindowsNetworkConfiguration(ctx context.Context, spec NetworkSpec) 
 				return routeError
 			}
 			for _, route := range routes {
-				if route == prefix.Masked() {
+				if route.Prefix == prefix.Masked() {
 					listener, listenError := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(spec.LocalIP)})
 					if listenError != nil {
 						return fmt.Errorf("address %s is not ready: %w", spec.LocalIP, listenError)
@@ -267,7 +274,7 @@ func windowsInterfaceMTU(ctx context.Context, interfaceName string) (int, error)
 	return 0, fmt.Errorf("Windows IPv4 interface %s is absent", interfaceName)
 }
 
-func windowsNetworkRoutes(ctx context.Context) ([]netip.Prefix, error) {
+func windowsNetworkRoutes(ctx context.Context) ([]networkEntry, error) {
 	data, err := exec.CommandContext(ctx, "route", "print", "-4").Output()
 	if err != nil {
 		return nil, fmt.Errorf("inspect Windows IPv4 routes: %w", err)
@@ -275,8 +282,8 @@ func windowsNetworkRoutes(ctx context.Context) ([]netip.Prefix, error) {
 	return parseWindowsNetworkRoutes(data)
 }
 
-func parseWindowsNetworkRoutes(data []byte) ([]netip.Prefix, error) {
-	var routes []netip.Prefix
+func parseWindowsNetworkRoutes(data []byte) ([]networkEntry, error) {
+	var routes []networkEntry
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 2 {
@@ -292,7 +299,14 @@ func parseWindowsNetworkRoutes(data []byte) ([]netip.Prefix, error) {
 		if size != 32 {
 			return nil, errors.New("invalid Windows IPv4 route mask")
 		}
-		routes = append(routes, netip.PrefixFrom(destination, bits).Masked())
+		entry := networkEntry{Prefix: netip.PrefixFrom(destination, bits).Masked()}
+		// Active routes end in interface IPv4 and metric, including localized on-link rows.
+		if len(fields) >= 5 {
+			if ip, err := netip.ParseAddr(fields[len(fields)-2]); err == nil && ip.Is4() {
+				entry.interfaceIP = ip
+			}
+		}
+		routes = append(routes, entry)
 	}
 	return routes, nil
 }

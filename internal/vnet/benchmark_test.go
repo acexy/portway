@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 
@@ -148,5 +150,73 @@ func BenchmarkVNetFlowAdmissionChurn(b *testing.B) {
 			b.Fatal(err)
 		}
 		admission.Release(flow.SourceIP, flow.DestinationIP)
+	}
+}
+
+// Measure established-flow latency while a second reader continuously requests
+// admission against a full table. Setup uses the normal per-pair quota path.
+func BenchmarkVNetFullRouterEstablished(b *testing.B) {
+	const pairs = 64
+	configuration := testVNetConfiguration()
+	ports := configuration.Nodes[1].Ports
+	configuration.Nodes = nil
+	for i := range 2 * pairs {
+		address := netip.AddrFrom4([4]byte{172, 20, 0, byte(i + 2)})
+		configuration.Nodes = append(configuration.Nodes, config.VNetNodeConfig{
+			ClientID: strconv.Itoa(i), IP: address.String(), Ports: ports,
+		})
+	}
+	router, err := NewRouter(configuration, pairs*flowcontrol.MaximumPairFlows)
+	if err != nil {
+		b.Fatal(err)
+	}
+	start := time.Now().Add(-15 * time.Second)
+	for index := range flowcontrol.MaximumPairFlows {
+		now := start.Add(time.Duration(index) * 10 * time.Millisecond)
+		for pair := range pairs {
+			packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, byte(2 + 2*pair)}, uint16(10000+index),
+				[4]byte{172, 20, 0, byte(3 + 2*pair)}, 8080)
+			if _, err := router.RouteClientPacket(configuration.Nodes[2*pair].ClientID, packet, now); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	established := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 10000, [4]byte{172, 20, 0, 3}, 8080)
+	established[33] = 0x10
+	candidate := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 55000, [4]byte{172, 20, 0, 3}, 8080)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if _, err := router.RouteClientPacket("0", candidate, time.Now()); err != ErrFlowCapacity {
+				b.Errorf("full table admission: %v", err)
+				return
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	// Histogram buckets are 10 ns wide; the final bucket includes all samples above 100 us.
+	var latency [10001]int
+	for b.Loop() {
+		now := time.Now()
+		if _, err := router.RouteClientPacket("0", established, now); err != nil {
+			b.Fatal(err)
+		}
+		bucket := min(int(time.Since(now).Nanoseconds()/10), len(latency)-1)
+		latency[bucket]++
+	}
+	count := 0
+	for bucket, n := range latency {
+		count += n
+		if count >= b.N-b.N/100 {
+			b.ReportMetric(float64(bucket*10), "ns/p99")
+			break
+		}
 	}
 }

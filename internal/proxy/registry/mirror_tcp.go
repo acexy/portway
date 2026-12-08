@@ -5,6 +5,7 @@ import (
 
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/proxy/mirror"
+	proxytcp "github.com/acexy/portway/internal/proxy/tcp"
 )
 
 const (
@@ -37,10 +38,10 @@ func (guard mirrorTargetGuard) IsCurrent(target link.Target) bool {
 		state.tcpProxies[target.BindingName] == binding
 }
 
-func (manager *Registry) openMirrorVisitor(group *mirrorGroup, visitor net.Conn) {
+func (manager *Registry) openMirrorVisitor(group *mirrorGroup, endpoint *proxytcp.Endpoint, visitor net.Conn) {
 	session := mirror.NewTCPSession(manager.context, visitor,
 		mirrorTargetGuard{manager: manager, group: group}, manager.linkBroker.OpenStream)
-	if !manager.addMirrorTCPSession(group, session) {
+	if !manager.addMirrorTCPSession(group, endpoint, session) {
 		session.Cancel()
 		_ = visitor.Close()
 		return
@@ -51,10 +52,10 @@ func (manager *Registry) openMirrorVisitor(group *mirrorGroup, visitor net.Conn)
 	session.Serve(manager.snapshotMirrorTCPTargets(group))
 }
 
-func (manager *Registry) addMirrorTCPSession(group *mirrorGroup, session *mirror.TCPSession) bool {
+func (manager *Registry) addMirrorTCPSession(group *mirrorGroup, endpoint *proxytcp.Endpoint, session *mirror.TCPSession) bool {
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
-	if manager.closed || manager.tcpMirrorGroups[group.port] != group ||
+	if manager.closed || manager.tcpMirrorGroups[group.port] != group || group.tcpEndpoint != endpoint ||
 		len(group.tcpSessions) >= mirrorTCPMaxSessionsPerGroup {
 		return false
 	}

@@ -58,7 +58,14 @@ func TestMirrorReloadPreservesLiveSessionsAndSwitchesResponder(t *testing.T) {
 		session := mirror.NewTCPSession(ctx, visitor, mirrorTargetGuard{manager: manager, group: group},
 			func(_ context.Context, target link.Target) (net.Conn, error) { return streams[target.ClientID], nil })
 		run.session = session
-		if !manager.addMirrorTCPSession(group, session) {
+		otherEndpoint := manager.tcpMirrorGroups[port].tcpEndpoint
+		if p == port {
+			otherEndpoint = manager.tcpMirrorGroups[otherPort].tcpEndpoint
+		}
+		if manager.addMirrorTCPSession(group, otherEndpoint, session) {
+			t.Fatal("accepted a mirror visitor from a different listener")
+		}
+		if !manager.addMirrorTCPSession(group, group.tcpEndpoint, session) {
 			t.Fatal("session rejected")
 		}
 		targets := manager.snapshotMirrorTCPTargets(group)

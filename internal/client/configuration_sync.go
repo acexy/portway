@@ -51,12 +51,24 @@ func (s *Service) syncConfiguration(
 	if err := protocol.DecodePayload(envelope, &result); err != nil {
 		return protocol.SyncConfigurationResult{}, classifyControlProtocolError(err)
 	}
-	if result.Status != protocol.ConfigurationSyncStatusApplied {
+	if result.Revision != 1 {
+		return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: unexpected configuration revision", transport.ErrProtocol)
+	}
+	switch result.Status {
+	case protocol.ConfigurationSyncStatusApplied:
+		if result.Error != nil {
+			return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: applied configuration contains an error", transport.ErrProtocol)
+		}
+		return result, nil
+	case protocol.ConfigurationSyncStatusRejected:
 		if result.Error == nil {
 			return protocol.SyncConfigurationResult{}, fmt.Errorf(
 				"%w: configuration rejected without an error",
 				transport.ErrProtocol,
 			)
+		}
+		if expected, known := result.Error.Code.RetryPolicy(); known && expected != result.Error.Retryable {
+			return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: configuration error %q has invalid retryable value", transport.ErrProtocol, result.Error.Code)
 		}
 		return protocol.SyncConfigurationResult{}, &configurationRegistrationError{
 			code:         result.Error.Code,
@@ -65,6 +77,7 @@ func (s *Service) syncConfiguration(
 			message:      result.Error.Message,
 			retryable:    result.Error.Retryable,
 		}
+	default:
+		return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: unknown configuration status %q", transport.ErrProtocol, result.Status)
 	}
-	return result, nil
 }

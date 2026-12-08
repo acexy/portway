@@ -328,3 +328,53 @@ func TestBrokerParentContextReleasesPendingLinks(t *testing.T) {
 		t.Fatal("parent context cancellation retained pending Link state")
 	}
 }
+
+func TestBrokerRevokesPendingBeforeOwnerCleanup(t *testing.T) {
+	target := Target{ClientID: "client", SessionID: "session", BindingID: "binding"}
+	for _, test := range []struct {
+		name      string
+		revoke    func(*Broker)
+		remaining int
+		reason    error
+	}{
+		{"binding", func(b *Broker) { b.CancelBinding(target.BindingID) }, 1, context.Canceled},
+		{"session", func(b *Broker) { b.CancelSession(target.ClientID, target.SessionID) }, 1, context.Canceled},
+		{"shutdown", (*Broker).Close, 0, net.ErrClosed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			broker := NewBroker(t.Context())
+			defer broker.Close()
+			other := Target{ClientID: target.ClientID, SessionID: "other", BindingID: "other"}
+			if _, err := broker.createPending(other, nil, nil, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			owner := target
+			reservation := &testReservation{}
+			owner.Reservation = reservation
+			cancelled := make(map[string]bool)
+			onCancel := func(id string) {
+				if n := broker.SnapshotStats().Pending; n != test.remaining {
+					t.Errorf("pending at cleanup = %d, want %d", n, test.remaining)
+				}
+				cancelled[id] = true
+			}
+			const count = 3
+			results := make(chan linkOpenResult, count)
+			for range count {
+				if _, err := broker.createPending(owner, onCancel, results, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			test.revoke(broker)
+			if len(cancelled) != count || reservation.closed.Load() != count || len(results) != count {
+				t.Fatalf("callbacks = %d, releases = %d, results = %d", len(cancelled), reservation.closed.Load(), len(results))
+			}
+			for range count {
+				if err := (<-results).err; !errors.Is(err, test.reason) {
+					t.Fatalf("pending result = %v, want %v", err, test.reason)
+				}
+			}
+		})
+	}
+}

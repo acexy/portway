@@ -132,14 +132,13 @@ func (manager *Registry) publishSync(preparation syncCommitPreparation) (SyncRes
 	})
 	nextEndpoints := make(map[uint16]*proxytcp.Endpoint, len(request.Proxies))
 	for _, binding := range nextProxies {
-		binding.sessionID = sessionID
 		if group := manager.tcpMirrorGroups[binding.declaration.RemotePort]; group != nil &&
 			group.allows(clientID, state) {
 			if group.tcpEndpoint == nil {
 				group.tcpEndpoint = binding.endpoint
-				groupSnapshot := group
-				group.tcpEndpoint.SetHandler(func(visitor net.Conn) {
-					go manager.openMirrorVisitor(groupSnapshot, visitor)
+				endpoint := group.tcpEndpoint
+				endpoint.SetHandler(func(visitor net.Conn) {
+					go manager.openMirrorVisitor(group, endpoint, visitor)
 				})
 			}
 			group.tcpMembers[clientID] = binding

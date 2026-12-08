@@ -24,6 +24,22 @@ const (
 	ConfigurationErrorForwardTypeNotAllowed ConfigurationErrorCode = "forward_type_not_allowed"
 )
 
+// RetryPolicy reports the retry flag for known combined registration errors.
+func (code ConfigurationErrorCode) RetryPolicy() (retryable, known bool) {
+	switch code {
+	case "session_inactive":
+		return true, true
+	case "invalid_request", "invalid_proxy", "invalid_forward", "port_conflict", "domain_conflict",
+		"capacity_exceeded", "public_scheme_unavailable", "public_scheme_not_allowed",
+		ConfigurationErrorProxyTypeNotAllowed, ConfigurationErrorForwardTypeNotAllowed,
+		"remote_port_not_allowed", "domain_not_allowed", "client_limit_exceeded",
+		"mirror_member_not_allowed", "forward_target_not_allowed", "forward_limit_exceeded":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 // ConfigurationError describes an atomic Proxy/Forward configuration rejection.
 type ConfigurationError struct {
 	Code         ConfigurationErrorCode    `json:"code"`

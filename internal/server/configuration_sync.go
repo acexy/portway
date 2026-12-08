@@ -18,12 +18,13 @@ type configurationSyncSession struct {
 	writer         *control.Writer
 	mode           authentication.Mode
 	authentication authentication.Context
+	applied        *appliedConfiguration
 	capabilities   []protocol.Capability
 }
 
 // synchronizeConfiguration applies one complete declaration before session activation.
 func (s *Service) synchronizeConfiguration(
-	session configurationSyncSession,
+	session *configurationSyncSession,
 	envelope protocol.Envelope,
 ) (protocol.SyncConfigurationResult, error) {
 	if session.mode == authentication.ModeManaged {
@@ -33,21 +34,13 @@ func (s *Service) synchronizeConfiguration(
 	if err := protocol.DecodePayload(envelope, &request); err != nil {
 		return protocol.SyncConfigurationResult{}, err
 	}
-	if len(request.Proxies) == 0 && len(request.Forwards) == 0 {
-		return protocol.SyncConfigurationResult{}, errors.New("complete configuration must not be empty")
-	}
-	cachedResult, fingerprint, synchronizationError := s.checkConfigurationSync(
-		session.clientID,
-		session.sessionID,
-		envelope.RequestID,
-		request,
-	)
+	fingerprint, synchronizationError := session.checkDeclaration(envelope.RequestID, request)
 	if synchronizationError != nil {
 		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, synchronizationError)
 	}
-	if cachedResult != nil {
-		s.logConfigurationSyncApplied(session, request, *cachedResult, true)
-		return *cachedResult, nil
+	if session.applied != nil {
+		s.logConfigurationSyncApplied(session, request, session.applied.result, true)
+		return session.applied.result, nil
 	}
 	if rejection := validateConfigurationNames(request); rejection != nil {
 		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
@@ -111,13 +104,13 @@ func (s *Service) synchronizeConfiguration(
 		Proxies:  proxyResult.Proxies,
 		Forwards: append([]protocol.ForwardResult(nil), forwardTransaction.Results()...),
 	}
-	s.cacheConfigurationSync(session.clientID, session.sessionID, envelope.RequestID, request.Revision, fingerprint, result)
+	session.applied = &appliedConfiguration{fingerprint: fingerprint, result: result}
 	s.logConfigurationSyncApplied(session, request, result, false)
 	return result, nil
 }
 
 func (s *Service) logConfigurationSyncRejected(
-	session configurationSyncSession,
+	session *configurationSyncSession,
 	revision uint64,
 	rejection *protocol.ConfigurationError,
 ) {
@@ -142,7 +135,7 @@ func (s *Service) logConfigurationSyncRejected(
 }
 
 func (s *Service) logConfigurationSyncApplied(
-	session configurationSyncSession,
+	session *configurationSyncSession,
 	request protocol.SyncConfiguration,
 	result protocol.SyncConfigurationResult,
 	replayed bool,
@@ -235,11 +228,14 @@ func validateConfigurationCapabilities(
 }
 
 func (s *Service) rejectConfigurationSync(
-	session configurationSyncSession,
+	session *configurationSyncSession,
 	requestID string,
 	revision uint64,
 	rejection *protocol.ConfigurationError,
 ) (protocol.SyncConfigurationResult, error) {
+	if retryable, known := rejection.Code.RetryPolicy(); known {
+		rejection.Retryable = retryable
+	}
 	s.logConfigurationSyncRejected(session, revision, rejection)
 	if err := session.writer.WriteResponse(
 		protocol.MessageSyncConfigurationResult,

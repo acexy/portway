@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"sort"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -137,41 +136,36 @@ func normalizePeerCandidates(values []string) []protocol.VNetPeerCandidate {
 	return result
 }
 
+// Common relay traffic only needs a read lock. Recheck before publishing an
+// offer so concurrent packets cannot consume the same pair quota twice.
+func (runtime *serverVNetRuntime) canOfferPeerLocked(sourceID, targetID string) bool {
+	if runtime.sessions[sourceID].peerFingerprint == "" || runtime.sessions[targetID].peerFingerprint == "" {
+		return false
+	}
+	key, _, _ := peerPairKey(sourceID, targetID)
+	if pair := runtime.peerPairs[key]; pair != nil {
+		return !pair.retryAfter.IsZero() && !time.Now().Before(pair.retryAfter)
+	}
+	return len(runtime.peerPairs) < vnetMaximumPeerPairs &&
+		runtime.peerCounts[sourceID] < vnetMaximumNodePeers && runtime.peerCounts[targetID] < vnetMaximumNodePeers
+}
+
 func (runtime *serverVNetRuntime) offerPeer(sourceID string, targetID string) {
-	key, firstID, secondID := peerPairKey(sourceID, targetID)
+	runtime.mutex.RLock()
+	eligible := runtime.canOfferPeerLocked(sourceID, targetID)
+	runtime.mutex.RUnlock()
+	if !eligible {
+		return
+	}
 	runtime.mutex.Lock()
-	if existing := runtime.peerPairs[key]; existing != nil &&
-		(existing.retryAfter.IsZero() || time.Now().Before(existing.retryAfter)) {
-		runtime.mutex.Unlock()
-		return
-	}
-	if runtime.peerPairs[key] == nil && len(runtime.peerPairs) >= vnetMaximumPeerPairs {
-		runtime.mutex.Unlock()
-		return
-	}
-	if runtime.peerPairs[key] == nil {
-		sourceCount, targetCount := 0, 0
-		for _, existing := range runtime.peerPairs {
-			if existing.firstID == sourceID || existing.secondID == sourceID {
-				sourceCount++
-			}
-			if existing.firstID == targetID || existing.secondID == targetID {
-				targetCount++
-			}
-		}
-		if sourceCount >= vnetMaximumNodePeers || targetCount >= vnetMaximumNodePeers {
-			runtime.mutex.Unlock()
-			return
-		}
-	}
-	source, sourceExists := runtime.sessions[sourceID]
-	target, targetExists := runtime.sessions[targetID]
-	configuration := runtime.configuration
-	if !sourceExists || !targetExists || source.peerFingerprint == "" || target.peerFingerprint == "" ||
+	if !runtime.canOfferPeerLocked(sourceID, targetID) ||
 		runtime.brokerActiveMissing(sourceID) || runtime.brokerActiveMissing(targetID) {
 		runtime.mutex.Unlock()
 		return
 	}
+	key, firstID, secondID := peerPairKey(sourceID, targetID)
+	source, target := runtime.sessions[sourceID], runtime.sessions[targetID]
+	configuration := runtime.configuration
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
 		runtime.mutex.Unlock()
@@ -182,7 +176,7 @@ func (runtime *serverVNetRuntime) offerPeer(sourceID string, targetID string) {
 		generation: generation, firstID: firstID, secondID: secondID,
 		ready: make(map[string]bool), expiresAt: time.Now().Add(vnetPeerOfferLifetime),
 	}
-	runtime.peerPairs[key] = pair
+	runtime.storePeerPairLocked(key, pair)
 
 	expires := pair.expiresAt.UnixMilli()
 	secretText := base64.RawURLEncoding.EncodeToString(secret)
@@ -207,6 +201,25 @@ func (runtime *serverVNetRuntime) offerPeer(sourceID string, targetID string) {
 	runtime.mutex.Unlock()
 	if !sourceQueued || !targetQueued {
 		runtime.failPeerPair(sourceID, targetID, generation, "offer_failed")
+	}
+}
+
+func (runtime *serverVNetRuntime) storePeerPairLocked(key string, pair *serverVNetPeerPair) {
+	if runtime.peerPairs[key] == nil {
+		runtime.peerCounts[pair.firstID]++
+		runtime.peerCounts[pair.secondID]++
+	}
+	runtime.peerPairs[key] = pair
+}
+
+func (runtime *serverVNetRuntime) removePeerPairLocked(key string, pair *serverVNetPeerPair) {
+	delete(runtime.peerPairs, key)
+	for _, id := range [...]string{pair.firstID, pair.secondID} {
+		if runtime.peerCounts[id] <= 1 {
+			delete(runtime.peerCounts, id)
+		} else {
+			runtime.peerCounts[id]--
+		}
 	}
 }
 
@@ -358,7 +371,7 @@ func (runtime *serverVNetRuntime) revokePeers(clientID, reason string) {
 	for key, pair := range runtime.peerPairs {
 		if clientID == "" || pair.firstID == clientID || pair.secondID == clientID {
 			pair.active = false
-			delete(runtime.peerPairs, key)
+			runtime.removePeerPairLocked(key, pair)
 			pairs = append(pairs, pair)
 		}
 	}
@@ -374,7 +387,7 @@ func (runtime *serverVNetRuntime) expirePeerPairs(now time.Time) {
 	for key, pair := range runtime.peerPairs {
 		if !pair.retryAfter.IsZero() {
 			if !now.Before(pair.retryAfter) {
-				delete(runtime.peerPairs, key)
+				runtime.removePeerPairLocked(key, pair)
 			}
 		} else if !pair.active && !pair.expiresAt.IsZero() && !now.Before(pair.expiresAt) {
 			runtime.failPeerPairLocked(pair, "offer_expired", now)
@@ -401,7 +414,8 @@ func (runtime *serverVNetRuntime) maintainPeers() {
 }
 
 func peerPairKey(left string, right string) (string, string, string) {
-	values := []string{left, right}
-	sort.Strings(values)
-	return values[0] + "\x00" + values[1], values[0], values[1]
+	if right < left {
+		left, right = right, left
+	}
+	return left + "\x00" + right, left, right
 }
