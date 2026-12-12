@@ -185,18 +185,19 @@ func TestManagedForwardWaitsForMatchingCommit(t *testing.T) {
 			configuration := config.DefaultClient()
 			configuration.Authentication.ClientID = "client"
 			service := NewService(logger, configuration)
-			result := make(chan error, 1)
-			go func() {
+			runSession := func() error {
 				session := &controlSession{logger: logger, writer: writer, hello: protocol.ServerHello{SessionID: "session", ClientID: "client", ManagementMode: protocol.ManagementModeManaged}}
 				defer session.closeForwards()
 				if scenario == "initial" {
 					if err := session.receiveManagedConfiguration(t.Context(), client); err != nil {
-						result <- err
-						return
+						return err
 					}
 				}
-				result <- service.runControlLoop(t.Context(), client, session, newHeartbeatState(time.Now()))
-			}()
+				return service.runControlLoop(t.Context(), client, session, newHeartbeatState(time.Now()))
+			}
+			// Publish the result only after deferred cleanup has released the listener.
+			result := make(chan error, 1)
+			go func() { result <- runSession() }()
 			expect := func(kind protocol.MessageType) {
 				t.Helper()
 				frame, err := protocol.ReadControl(server)
