@@ -183,23 +183,50 @@ func TestManagedConfigurationDigestIsStableAndSensitive(t *testing.T) {
 		LocalPort:  22,
 		RemotePort: 22022,
 	}}
-	first, err := ManagedConfigurationDigest(proxies)
+	first, err := ManagedConfigurationDigest(proxies, []ManagedForward{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := ManagedConfigurationDigest(append([]ManagedProxy(nil), proxies...))
+	second, err := ManagedConfigurationDigest(append([]ManagedProxy(nil), proxies...), []ManagedForward{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first != second {
 		t.Fatal("equivalent managed configurations produced different digests")
 	}
+	withForward, err := ManagedConfigurationDigest(proxies, []ManagedForward{{Name: "database", Type: ForwardTypeTCP}})
+	if err != nil || withForward == first {
+		t.Fatalf("Forward declaration did not affect digest: %v", err)
+	}
 	proxies[0].RemotePort++
-	changed, err := ManagedConfigurationDigest(proxies)
+	changed, err := ManagedConfigurationDigest(proxies, []ManagedForward{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if changed == first {
 		t.Fatal("changed managed configuration retained the previous digest")
+	}
+}
+
+type frameWriteFunc func([]byte) (int, error)
+
+func (write frameWriteFunc) Write(data []byte) (int, error) { return write(data) }
+
+func TestWriteFullHandlesShortAndStalledWriters(t *testing.T) {
+	var buffer bytes.Buffer
+	partial := frameWriteFunc(func(data []byte) (int, error) { return buffer.Write(data[:1]) })
+	if err := WriteFull(partial, []byte("frame"), io.ErrShortWrite); err != nil || buffer.String() != "frame" {
+		t.Fatalf("partial writes: %q, %v", buffer.String(), err)
+	}
+	stalled := frameWriteFunc(func([]byte) (int, error) { return 0, nil })
+	for _, want := range []error{io.ErrShortWrite, io.ErrUnexpectedEOF, io.ErrNoProgress} {
+		if err := WriteFull(stalled, []byte{1}, want); err != want {
+			t.Fatalf("stalled writer: %v, want %v", err, want)
+		}
+	}
+	calls := 0
+	failed := frameWriteFunc(func([]byte) (int, error) { calls++; return 1, io.ErrClosedPipe })
+	if err := WriteFull(failed, []byte{1, 2}, io.ErrShortWrite); err != io.ErrClosedPipe || calls != 1 {
+		t.Fatalf("failed writer: %v after %d calls", err, calls)
 	}
 }

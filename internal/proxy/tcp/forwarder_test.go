@@ -1,11 +1,38 @@
 package tcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"syscall"
 	"testing"
 )
+
+func TestCopyStreamPreservesPrefixAndTail(t *testing.T) {
+	for _, size := range []int{0, 1, initialCopySize - 1, initialCopySize, initialCopySize + 1, 1 << 20} {
+		payload := bytes.Repeat([]byte{0x57}, size)
+		var output bytes.Buffer
+		written, err := copyStream(&output, bytes.NewReader(payload))
+		if err != nil || written != int64(size) || !bytes.Equal(output.Bytes(), payload) {
+			t.Fatalf("size %d: copied %d bytes, error %v", size, written, err)
+		}
+	}
+}
+
+func TestCopyStreamPreservesFailureAcrossBufferSwitch(t *testing.T) {
+	for _, size := range []int{1, initialCopySize, initialCopySize + 1} {
+		source := io.MultiReader(bytes.NewReader(make([]byte, size)), failingReader{})
+		written, err := copyStream(io.Discard, source)
+		if written != int64(size) || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("size %d: copied %d bytes, error %v", size, written, err)
+		}
+	}
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 func TestForwardResultPreservesDirection(t *testing.T) {
 	result := forwardResult(

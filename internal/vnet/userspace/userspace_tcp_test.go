@@ -75,7 +75,7 @@ func TestUserspaceTCPForwardsRemoteFlowToLoopback(t *testing.T) {
 
 	dialContext, dialCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer dialCancel()
-	serverAddress := tcpip.AddrFrom4([4]byte{172, 20, 0, 3})
+	serverAddress := netip.AddrFrom4([4]byte{172, 20, 0, 3})
 	remote, err := gonet.DialContextTCP(dialContext, peerStack, tcpip.FullAddress{
 		NIC: userspaceTCPNICID, Addr: serverAddress,
 		Port: uint16(backend.Addr().(*net.TCPAddr).Port),
@@ -155,7 +155,7 @@ func TestUserspaceTCPRejectsRemoteFlowWhenLoopbackPortIsClosed(t *testing.T) {
 	defer dialCancel()
 	startedAt := time.Now()
 	remote, err := gonet.DialContextTCP(dialContext, peerStack, tcpip.FullAddress{
-		NIC: userspaceTCPNICID, Addr: tcpip.AddrFrom4([4]byte{172, 20, 0, 3}),
+		NIC: userspaceTCPNICID, Addr: netip.AddrFrom4([4]byte{172, 20, 0, 3}),
 		Port: closedPort,
 	}, ipv4.ProtocolNumber)
 	if remote != nil {
@@ -287,7 +287,7 @@ func userspaceUDPEcho(t testing.TB, mtu uint16) func() *gonet.UDPConn {
 		proxy.Close()
 	})
 	addr := tcpip.FullAddress{
-		NIC: userspaceTCPNICID, Addr: tcpip.AddrFrom4([4]byte{172, 20, 0, 3}),
+		NIC: userspaceTCPNICID, Addr: netip.AddrFrom4([4]byte{172, 20, 0, 3}),
 		Port: uint16(backend.LocalAddr().(*net.UDPAddr).Port),
 	}
 	return func() *gonet.UDPConn {
@@ -311,10 +311,8 @@ func newUserspaceTCPTestPeer(t testing.TB, address [4]byte) (*stack.Stack, *chan
 		t.Fatalf("create peer NIC: %s", err)
 	}
 	if err := networkStack.AddProtocolAddress(userspaceTCPNICID, tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address: tcpip.AddrFrom4(address), PrefixLen: 16,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4(address), 16),
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("assign peer address: %s", err)
 	}

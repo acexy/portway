@@ -36,65 +36,34 @@ Binding 和代理行为均保持不变。
 如果服务端因为 `shared_token` 为空，或未配置独立认证目录且省略该字段，而在启动时
 自动生成了 Shared Token，后续扫描会复用同一个有效 Token，不会静默生成新凭据。
 
-该规则避免只发布部分凭证、Token/ClientID 所有权不明确，以及 Managed
-端口和域名预留落在不同代际。
+## 哪些修改需要重启
 
-## 支持热加载的配置
+| 生效方式 | 服务端配置 |
+|---|---|
+| 在线更新 | `log_level`、显式 Shared Token、认证目录路径和内容、客户端权限与配额、Managed 声明、[镜像组](../proxy-mirroring/README_ZH.md)、[Forward](../forward/README_ZH.md) 规则、开关和 UDP 参数 |
+| 有条件更新 | [VNet](../vnetwork/README_ZH.md) 可在线更新，但切换有效 `virtual_network.network_mode` 需要重启。已启用 HTTPS 时，可整体替换 `proxies.https.certificates` 的条目、路径和证书内容。校验失败会保留旧证书集合。 |
+| 重启 | `transport.*`（含 QUIC 证书）、`proxies.bind_ip`、`proxies.http.*`、`proxies.https.listen_address`、`proxies.udp.*`、`security.*`、`operations.*`。将显式 Shared Token 改为空值以重新生成也需要重启。 |
 
-当前实现支持：
+出现 `restart_required` 时，整批修改均未生效。拒绝列表文件的内容可[独立更新](../security/README_ZH.md)。
+修改 `portway` 本地 YAML 后需要重启客户端，重连不会重读文件。
 
-- `log_level`；
-- 显式配置的 Shared Token；
-- Governed/Managed 目录路径及内容；
-- Governed 权限和配额；
-- Managed 客户端完整配置。
-- `forwards.enabled`、全局 Forward 规则和客户端 Forward 权限。
+## 哪些连接会中断
 
-认证变化会立即影响运行时：
-
-- Shared Token 变化会断开全部 Shared Session；Governed/Managed Token 变化只
-  断开对应 ClientID，包括恢复窗口状态；
-- 无关认证记录保持原代际，其 Session 继续在线；
-- 修改 Governed 权限会关闭该客户端的 Session 和资源，使其按新策略重连；
-- 仅修改 Managed 配置仍使用在线切换，不会下线无关客户端。
-
-关闭 `forwards.enabled` 时，客户端声明和权限作为休眠状态保留。在线及关闭期间
-启动的客户端均保持连接，只关闭 Forward 监听和连接，并记录 `forward_disabled`；
-重新开启后在同一 Session 内按最新规则自动恢复仍获授权的监听。
-
-## 必须重启的配置
-
-以下字段会被校验，但不能在线应用：
-
-- `transport.type`、`transport.listen_address`；
-- QUIC 证书和私钥；
-- `proxies.bind_ip`、`proxies.http.listen_address`、
-  `proxies.https.listen_address`；
-- HTTP、UDP、安全限制及其他运行时组件参数。
-
-其中任意字段发生变化时，整个候选以 `restart_required` 拒绝。同一候选里的
-其他可热加载字段也不会被部分应用。
-
-公网 HTTPS 证书内容、路径和 `proxies.https.certificates` 条目属于例外：完整有效的 SNI
-证书集合会原子发布而不替换 HTTPS Listener；无效候选继续使用上一代集合。
+- 更换 Shared Token 会吊销全部 Shared 会话。独立 Token 或 Governed 权限变化只吊销对应客户端，包括恢复状态、绑定、待用票据和活动链路。
+- 关闭 `forwards.enabled` 会断开 Forward 流量并停止监听，保留声明、权限、控制会话和 Proxy。关闭期间连接的客户端也保持在线，并记录 `forward_disabled`。重新开启时在原会话中恢复仍获授权的监听。
+- 仅修改 Managed 声明时，各客户端独立切换。离线客户端下次连接时获取最新配置。
 
 ## Managed 在线切换
 
-Managed 记录变化后成为新的期望状态。客户端在线时执行：
+修改 Proxy 或 Forward 时递增 `configuration.revision`，即使恢复以前的内容也须使用更大的值。同版本不同内容会被拒绝。
 
-```text
-managed_config_prepare
-→ managed_config_prepared
-→ managed_config_activate
-→ managed_config_applied
-```
+1. 客户端校验并暂存完整配置。服务端准备 Forward 授权结果并暂停新 Proxy 访问。
+2. 客户端释放旧监听，绑定新地址，切换本地 Proxy 目标并报告已应用。此时 Forward 还不处理流量。
+3. 服务端准备公网入口，统一提交 Proxy 和 Forward，发出 `managed_config_committed`。客户端核对版本和摘要后才开始处理 Forward 流量。
 
-客户端先校验并暂存完整配置，服务端在 Prepare 与 Activate 之间同步公网
-Binding。切换失败或未完成时不会把新配置标记为有效；对应 Session 会被关闭或
-保持不可用，并通过重连向最新期望 revision 收敛，其他客户端不受阻塞。
-
-每次修改 Managed 配置内容都必须递增 `configuration.revision`；相同 revision
-对应不同内容会被拒绝。
+切换期间可能短暂中断。地址已释放后切换失败会关闭该会话，旧监听不会自动恢复。
+合法配置遇到本地端口占用时，客户端会清理候选并退避重连，直到成功或进程停止。仅完成 Hello 不会重置退避。
+配置或协议非法时客户端退出。
 
 ## 校验失败与日志
 
@@ -105,7 +74,7 @@ Binding。切换失败或未完成时不会把新配置标记为有效；对应 
 - ClientID 非法或重复；
 - Governed 规则或配额非法；
 - Managed 本地目标、域名、端口或代理数量非法；
-- Managed TCP 端口、UDP 端口或 HTTP 域名跨文件重复；
+- Managed HTTP 域名重复，或同协议端口冲突且不符合镜像组规则；
 - 新增 Managed 预留资源与活动 Binding 冲突；
 - 修改了必须重启的字段。
 
@@ -122,16 +91,10 @@ Binding。切换失败或未完成时不会把新配置标记为有效；对应 
 3. 设置所有者和权限；
 4. 使用 rename 覆盖目标文件。
 
-不要缓慢地直接编辑多个线上文件。Watcher 可能看到中间组合并产生临时校验
-失败。原子候选会保护当前有效配置，原子文件替换则能让发布意图和日志更清晰。
+逐个替换多个文件时，每个中间组合都可能被扫描并发布。确保每一步都能安全生效。
 
 中文完整示例见
 [`config/zh/server.yaml`](../../../config/zh/server.yaml)、
 [`config/zh/governed/governed-client.yaml`](../../../config/zh/governed/governed-client.yaml)
 和
 [`config/zh/managed/managed-client.yaml`](../../../config/zh/managed/managed-client.yaml)。
-
-配置文件按稳定候选统一校验和发布，但分批替换多个文件不是跨文件事务；应确保
-中间配置也可安全发布。合法 Managed Forward 配置无法绑定本地端口时，客户端
-关闭候选运行时并在现有 8 小时重连预算内重试；仅 Hello 成功不会重置预算。
-非法配置或协议消息仍会使客户端退出。

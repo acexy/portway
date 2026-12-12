@@ -3,8 +3,6 @@ package registry
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -350,14 +348,6 @@ func (registry *Registry) bindingLocked(clientID, sessionID, name string) *bindi
 		return session.bindings[name]
 	}
 	return nil
-}
-
-func newBindingID() (string, error) {
-	randomBytes := make([]byte, 16)
-	if _, err := rand.Read(randomBytes); err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(randomBytes), nil
 }
 
 func forwardError(code protocol.ForwardErrorCode, name string, message string) *protocol.ForwardError {

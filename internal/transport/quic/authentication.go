@@ -14,6 +14,7 @@ import (
 	quicgo "github.com/quic-go/quic-go"
 
 	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
 )
 
@@ -37,9 +38,10 @@ func authenticateClient(
 		return fmt.Errorf("generate QUIC client nonce: %w", err)
 	}
 	selector := authentication.Selector(token)
-	if err := writeFull(
+	if err := protocol.WriteFull(
 		stream,
 		joinBytes([]byte(authenticationMagic), selector[:], clientNonce),
+		io.ErrUnexpectedEOF,
 	); err != nil {
 		return fmt.Errorf("write QUIC client nonce: %w", err)
 	}
@@ -58,7 +60,7 @@ func authenticateClient(
 	if subtle.ConstantTimeCompare(serverProof, expectedProof) != 1 {
 		return transport.ErrAuthentication
 	}
-	if err := writeFull(stream, authenticationProof(token, "client", transcript)); err != nil {
+	if err := protocol.WriteFull(stream, authenticationProof(token, "client", transcript), io.ErrUnexpectedEOF); err != nil {
 		return fmt.Errorf("write QUIC client proof: %w", err)
 	}
 
@@ -122,7 +124,7 @@ func authenticateServer(
 		serverNonce,
 		authenticationProof(token, "server", transcript),
 	)
-	if err := writeFull(stream, serverResponse); err != nil {
+	if err := protocol.WriteFull(stream, serverResponse, io.ErrUnexpectedEOF); err != nil {
 		return authentication.Context{}, fmt.Errorf("write QUIC server proof: %w", err)
 	}
 
@@ -135,7 +137,7 @@ func authenticateServer(
 	if !exists || !proofValid {
 		return authentication.Context{}, transport.ErrAuthentication
 	}
-	if err := writeFull(stream, joinBytes([]byte(authenticationMagic), []byte{1})); err != nil {
+	if err := protocol.WriteFull(stream, joinBytes([]byte(authenticationMagic), []byte{1}), io.ErrUnexpectedEOF); err != nil {
 		return authentication.Context{}, fmt.Errorf("write QUIC authentication result: %w", err)
 	}
 	return record.Context, nil
@@ -169,20 +171,6 @@ func cancelStreamOnContext(ctx context.Context, stream *quicgo.Stream) func() bo
 		stream.CancelRead(streamErrorClosed)
 		stream.CancelWrite(streamErrorClosed)
 	})
-}
-
-func writeFull(writer io.Writer, data []byte) error {
-	for len(data) > 0 {
-		written, err := writer.Write(data)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrUnexpectedEOF
-		}
-		data = data[written:]
-	}
-	return nil
 }
 
 func joinBytes(parts ...[]byte) []byte {

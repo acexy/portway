@@ -43,7 +43,6 @@ func TestMirrorReloadPreservesLiveSessionsAndSwitchesResponder(t *testing.T) {
 	sessions := make([]running, 0, 2)
 	for _, p := range []uint16{port, otherPort} {
 		visitor, peer := net.Pipe()
-		ctx, cancel := context.WithCancel(manager.context)
 		manager.mutex.Lock()
 		group := manager.tcpMirrorGroups[p]
 		manager.mutex.Unlock()
@@ -55,23 +54,23 @@ func TestMirrorReloadPreservesLiveSessionsAndSwitchesResponder(t *testing.T) {
 			run.backends[client] = backend
 			t.Cleanup(func() { stream.Close(); backend.Close() })
 		}
-		session := mirror.NewTCPSession(ctx, visitor, mirrorTargetGuard{manager: manager, group: group},
-			func(_ context.Context, target link.Target) (net.Conn, error) { return streams[target.ClientID], nil })
-		run.session = session
+		open := func(_ context.Context, target link.Target) (net.Conn, error) { return streams[target.ClientID], nil }
 		otherEndpoint := manager.tcpMirrorGroups[port].tcpEndpoint
 		if p == port {
 			otherEndpoint = manager.tcpMirrorGroups[otherPort].tcpEndpoint
 		}
-		if manager.addMirrorTCPSession(group, otherEndpoint, session) {
+		if manager.admitMirrorVisitor(group, otherEndpoint, visitor, open) != nil {
 			t.Fatal("accepted a mirror visitor from a different listener")
 		}
-		if !manager.addMirrorTCPSession(group, group.tcpEndpoint, session) {
+		session := manager.admitMirrorVisitor(group, group.tcpEndpoint, visitor, open)
+		if session == nil {
 			t.Fatal("session rejected")
 		}
+		run.session = session
 		targets := manager.snapshotMirrorTCPTargets(group)
 		go func() { defer close(run.done); session.Serve(targets) }()
 		t.Cleanup(func() {
-			cancel()
+			session.Cancel()
 			peer.Close()
 			select {
 			case <-run.done:

@@ -6,28 +6,16 @@ import (
 	"github.com/acexy/golang-toolkit/util/coll"
 
 	"github.com/acexy/portway/internal/authentication"
-	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/protocol"
 	proxyregistry "github.com/acexy/portway/internal/proxy/registry"
 )
 
-// configurationSyncSession carries the authenticated scope of one control reader.
-type configurationSyncSession struct {
-	clientID       string
-	sessionID      string
-	writer         *control.Writer
-	mode           authentication.Mode
-	authentication authentication.Context
-	applied        *appliedConfiguration
-	capabilities   []protocol.Capability
-}
-
 // synchronizeConfiguration applies one complete declaration before session activation.
 func (s *Service) synchronizeConfiguration(
-	session *configurationSyncSession,
+	session *controlSession,
 	envelope protocol.Envelope,
 ) (protocol.SyncConfigurationResult, error) {
-	if session.mode == authentication.ModeManaged {
+	if session.authentication.Mode == authentication.ModeManaged {
 		return protocol.SyncConfigurationResult{}, errors.New("managed clients cannot declare configuration")
 	}
 	var request protocol.SyncConfiguration
@@ -55,7 +43,8 @@ func (s *Service) synchronizeConfiguration(
 		Revision: request.Revision,
 		Proxies:  request.Proxies,
 	}
-	if session.mode == authentication.ModeGoverned {
+	maxActiveForwardLinks := 0
+	if session.authentication.Mode == authentication.ModeGoverned {
 		if rejection := s.validateGovernedForwardLimits(session.clientID, request.Forwards); rejection != nil {
 			return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
 		}
@@ -63,14 +52,11 @@ func (s *Service) synchronizeConfiguration(
 			rejection := configurationProxyError(result.Error)
 			return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
 		}
+		governed, _ := s.configuration.governedClient(session.clientID)
+		maxActiveForwardLinks = governed.Permissions.Forwards.Limits.MaxActiveLinks
 	}
 	if s.forwardRegistry == nil {
 		return protocol.SyncConfigurationResult{}, errors.New("Forward Registry is unavailable")
-	}
-	maxActiveForwardLinks := 0
-	if session.mode == authentication.ModeGoverned {
-		governed, _ := s.configuration.governedClient(session.clientID)
-		maxActiveForwardLinks = governed.Permissions.Forwards.Limits.MaxActiveLinks
 	}
 	forwardTransaction, forwardError := s.forwardRegistry.BeginSync(
 		session.clientID,
@@ -110,7 +96,7 @@ func (s *Service) synchronizeConfiguration(
 }
 
 func (s *Service) logConfigurationSyncRejected(
-	session *configurationSyncSession,
+	session *controlSession,
 	revision uint64,
 	rejection *protocol.ConfigurationError,
 ) {
@@ -135,7 +121,7 @@ func (s *Service) logConfigurationSyncRejected(
 }
 
 func (s *Service) logConfigurationSyncApplied(
-	session *configurationSyncSession,
+	session *controlSession,
 	request protocol.SyncConfiguration,
 	result protocol.SyncConfigurationResult,
 	replayed bool,
@@ -228,7 +214,7 @@ func validateConfigurationCapabilities(
 }
 
 func (s *Service) rejectConfigurationSync(
-	session *configurationSyncSession,
+	session *controlSession,
 	requestID string,
 	revision uint64,
 	rejection *protocol.ConfigurationError,

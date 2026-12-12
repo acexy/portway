@@ -8,8 +8,6 @@ import (
 	"github.com/acexy/golang-toolkit/util/coll"
 
 	"github.com/acexy/portway/internal/config"
-	"github.com/acexy/portway/internal/control"
-	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
 )
@@ -22,63 +20,48 @@ type pendingManagedConfiguration struct {
 	status   protocol.ManagedConfigStatus
 }
 
-func (s *Service) prepareManagedConfiguration(
+func (session *controlSession) prepareManagedConfiguration(
 	ctx context.Context,
-	logger *logging.Logger,
-	sessionID string,
-	writer *control.Writer,
-	transportSession transport.ClientSession,
 	preparation protocol.ManagedConfigPrepare,
-	pending *pendingManagedConfiguration,
 ) (*pendingManagedConfiguration, error) {
-	proxies, status, err := validateManagedPreparation(preparation)
+	configuration, status, err := validateManagedPreparation(preparation)
 	if err != nil {
 		return nil, err
 	}
-	forwards, err := managedForwardConfigurations(preparation.Forwards)
-	if err != nil {
-		return nil, err
-	}
+	pending := session.pending
 	if pending != nil {
 		if status != pending.status {
 			return nil, fmt.Errorf("%w: conflicting managed configuration rollout is pending", transport.ErrProtocol)
 		}
 		return pending, nil
 	}
-	s.managedMutex.RLock()
-	currentStatus := s.managedStatus
-	s.managedMutex.RUnlock()
+	currentStatus := session.managedStatus
 	if status.Revision < currentStatus.Revision ||
 		(status.Revision == currentStatus.Revision && status.Digest != currentStatus.Digest) {
 		return nil, fmt.Errorf("%w: stale or conflicting managed configuration revision", transport.ErrProtocol)
 	}
 	return &pendingManagedConfiguration{
-		proxies: proxies,
+		proxies: configuration.Proxies,
 		forwards: newForwardManager(
-			ctx, logger, s.runtimeIdentity(), sessionID, writer, transportSession, forwards,
+			ctx, session.logger, session.hello.ClientID, session.hello.SessionID,
+			session.writer, session.transport, configuration.Forwards,
 		),
 		status: status,
 	}, nil
 }
 
 func (pending *pendingManagedConfiguration) activate(
-	service *Service,
-	current *forwardManager,
-	links *linkManager,
+	session *controlSession,
 	activation protocol.ManagedConfigActivate,
 ) (*forwardManager, error) {
 	if activation.Revision != pending.status.Revision || activation.Digest != pending.status.Digest {
-		return current, fmt.Errorf("%w: managed configuration activation mismatch", transport.ErrProtocol)
+		return session.forwards, fmt.Errorf("%w: managed configuration activation mismatch", transport.ErrProtocol)
 	}
-	next, err := replaceManagedForwardRuntime(current, pending.forwards, activation.Forwards)
+	next, err := replaceManagedForwardRuntime(session.forwards, pending.forwards, activation.Forwards)
 	if err != nil {
 		return next, err
 	}
-	service.setRuntimeProxies(pending.proxies)
-	links.updateProxies(pending.proxies)
-	service.managedMutex.Lock()
-	service.managedStatus = pending.status
-	service.managedMutex.Unlock()
+	session.publishManagedProxies(pending.proxies, pending.status)
 	// The caller now owns the active manager, including acknowledgment failures.
 	pending.forwards = nil
 	return next, nil
@@ -105,115 +88,113 @@ func replaceManagedForwardRuntime(
 	if current != nil {
 		current.close()
 	}
-	if err := candidate.start(); err != nil {
+	if err := candidate.bind(); err != nil {
 		candidate.close()
 		return nil, err
 	}
 	return candidate, nil
 }
 
-func (s *Service) receiveManagedConfiguration(
-	ctx context.Context,
-	connection net.Conn,
-	writer *control.Writer,
-	clientID string,
-	sessionID string,
-	transportSession transport.ClientSession,
-) (*forwardManager, error) {
-	envelope, err := protocol.ReadControl(connection)
-	if err != nil {
-		return nil, classifyControlProtocolError(err)
-	}
-	if envelope.Type != protocol.MessageManagedConfigPrepare {
-		return nil, fmt.Errorf(
-			"%w: expected %s, got %s",
-			transport.ErrProtocol,
-			protocol.MessageManagedConfigPrepare,
-			envelope.Type,
-		)
-	}
-	var preparation protocol.ManagedConfigPrepare
-	if err := protocol.DecodePayload(envelope, &preparation); err != nil {
-		return nil, classifyControlProtocolError(err)
-	}
-	proxies, status, err := validateManagedPreparation(preparation)
-	if err != nil {
-		return nil, err
-	}
-	forwards, err := managedForwardConfigurations(preparation.Forwards)
-	if err != nil {
-		return nil, err
-	}
-	forwardRuntime := newForwardManager(ctx, s.logger, clientID, sessionID, writer, transportSession, forwards)
-	preparedRuntime := false
-	defer func() {
-		if !preparedRuntime {
-			forwardRuntime.close()
+// Initial synchronization shares the handshake deadline. A new preparation
+// may supersede an applied generation before the first commit.
+func (session *controlSession) receiveManagedConfiguration(ctx context.Context, connection net.Conn) error {
+	for {
+		envelope, err := protocol.ReadControl(connection)
+		if err != nil {
+			return classifyControlProtocolError(err)
 		}
-	}()
-	if err := writer.Write(protocol.MessageManagedConfigPrepared, status); err != nil {
-		return nil, err
+		switch {
+		case session.pending != nil:
+			if envelope.Type != protocol.MessageManagedConfigActivate {
+				return fmt.Errorf("%w: expected managed activation, got %s", transport.ErrProtocol, envelope.Type)
+			}
+		case envelope.Type == protocol.MessageManagedConfigCommitted && session.forwards != nil:
+			return session.commitManaged(envelope)
+		case envelope.Type != protocol.MessageManagedConfigPrepare:
+			return fmt.Errorf("%w: unexpected managed initialization message %s", transport.ErrProtocol, envelope.Type)
+		}
+		if err := session.handleManaged(ctx, envelope); err != nil {
+			return err
+		}
 	}
-	envelope, err = protocol.ReadControl(connection)
-	if err != nil {
-		return nil, classifyControlProtocolError(err)
-	}
-	if envelope.Type != protocol.MessageManagedConfigActivate {
-		return nil, fmt.Errorf(
-			"%w: expected %s, got %s",
-			transport.ErrProtocol,
-			protocol.MessageManagedConfigActivate,
-			envelope.Type,
-		)
-	}
-	var activation protocol.ManagedConfigActivate
-	if err := protocol.DecodePayload(envelope, &activation); err != nil {
-		return nil, classifyControlProtocolError(err)
-	}
-	if activation.Revision != status.Revision || activation.Digest != status.Digest {
-		return nil, fmt.Errorf("%w: managed configuration activation mismatch", transport.ErrProtocol)
-	}
-	if err := forwardRuntime.applyBindings(activation.Forwards); err != nil {
-		return nil, fmt.Errorf("%w: %v", transport.ErrProtocol, err)
-	}
-	if err := forwardRuntime.start(); err != nil {
-		return nil, err
-	}
-	s.setRuntimeProxies(proxies)
-	s.managedMutex.Lock()
-	s.managedStatus = status
-	s.managedMutex.Unlock()
-	if err := writer.Write(protocol.MessageManagedConfigApplied, status); err != nil {
-		return nil, err
-	}
-	s.logger.InfoWithField("managed configuration applied", "revision", status.Revision)
-	preparedRuntime = true
-	return forwardRuntime, nil
 }
+
+func (session *controlSession) handleManaged(ctx context.Context, envelope protocol.Envelope) error {
+	if session.hello.ManagementMode != protocol.ManagementModeManaged {
+		return fmt.Errorf("%w: unmanaged session received managed configuration", transport.ErrProtocol)
+	}
+	switch envelope.Type {
+	case protocol.MessageManagedConfigPrepare:
+		var preparation protocol.ManagedConfigPrepare
+		if err := protocol.DecodePayload(envelope, &preparation); err != nil {
+			return classifyControlProtocolError(err)
+		}
+		candidate, err := session.prepareManagedConfiguration(ctx, preparation)
+		if err != nil {
+			return err
+		}
+		session.pending = candidate
+		return session.writer.Write(protocol.MessageManagedConfigPrepared, candidate.status)
+	case protocol.MessageManagedConfigActivate:
+		var activation protocol.ManagedConfigActivate
+		if err := protocol.DecodePayload(envelope, &activation); err != nil {
+			return classifyControlProtocolError(err)
+		}
+		if session.pending == nil {
+			status := protocol.ManagedConfigStatus{Revision: activation.Revision, Digest: activation.Digest}
+			if status.Revision == 0 || status != session.managedStatus {
+				return fmt.Errorf("%w: managed configuration activation has no preparation", transport.ErrProtocol)
+			}
+			return session.writer.Write(protocol.MessageManagedConfigApplied, session.managedStatus)
+		}
+		var err error
+		session.forwards, err = session.pending.activate(session, activation)
+		if err != nil {
+			return err
+		}
+		session.pending = nil
+		session.logger.InfoWithField("managed configuration applied", "revision", activation.Revision)
+		return session.writer.Write(protocol.MessageManagedConfigApplied, session.managedStatus)
+	default:
+		return fmt.Errorf("%w: unexpected managed message %s", transport.ErrProtocol, envelope.Type)
+	}
+}
+
+func (session *controlSession) commitManaged(envelope protocol.Envelope) error {
+	if err := validateManagedCommit(envelope, session.managedStatus); err != nil {
+		return err
+	}
+	session.forwards.serve()
+	session.logger.InfoWithField("managed configuration committed", "revision", session.managedStatus.Revision)
+	return nil
+}
+
+func validateManagedCommit(envelope protocol.Envelope, expected protocol.ManagedConfigStatus) error {
+	var status protocol.ManagedConfigStatus
+	if err := protocol.DecodePayload(envelope, &status); err != nil {
+		return classifyControlProtocolError(err)
+	}
+	if status != expected {
+		return fmt.Errorf("%w: managed configuration commit mismatch", transport.ErrProtocol)
+	}
+	return nil
+}
+
 func validateManagedPreparation(
 	preparation protocol.ManagedConfigPrepare,
-) ([]config.ProxyConfig, protocol.ManagedConfigStatus, error) {
+) (config.ManagedConfiguration, protocol.ManagedConfigStatus, error) {
 	if preparation.Revision == 0 || preparation.Digest == "" {
-		return nil, protocol.ManagedConfigStatus{}, fmt.Errorf(
+		return config.ManagedConfiguration{}, protocol.ManagedConfigStatus{}, fmt.Errorf(
 			"%w: invalid managed configuration generation",
 			transport.ErrProtocol,
 		)
 	}
-	var digest string
-	var err error
-	if preparation.Forwards == nil {
-		digest, err = protocol.ManagedConfigurationDigest(preparation.Proxies)
-	} else {
-		digest, err = protocol.ManagedConfigurationDigest(preparation.Proxies, preparation.Forwards)
-	}
+	digest, err := protocol.ManagedConfigurationDigest(preparation.Proxies, preparation.Forwards)
 	if err != nil {
-		return nil, protocol.ManagedConfigStatus{}, fmt.Errorf(
-			"encode managed configuration: %w",
-			err,
-		)
+		return config.ManagedConfiguration{}, protocol.ManagedConfigStatus{}, fmt.Errorf("%w: %v", transport.ErrProtocol, err)
 	}
 	if digest != preparation.Digest {
-		return nil, protocol.ManagedConfigStatus{}, fmt.Errorf(
+		return config.ManagedConfiguration{}, protocol.ManagedConfigStatus{}, fmt.Errorf(
 			"%w: managed configuration digest mismatch",
 			transport.ErrProtocol,
 		)
@@ -229,36 +210,18 @@ func validateManagedPreparation(
 			},
 		}
 	})
-	if proxies == nil {
-		proxies = []config.ProxyConfig{}
-	}
-	if err := config.ValidateManagedProxies(proxies); err != nil {
-		return nil, protocol.ManagedConfigStatus{}, fmt.Errorf(
-			"%w: validate managed configuration: %v",
-			transport.ErrProtocol,
-			err,
-		)
-	}
-	status := protocol.ManagedConfigStatus{
-		Revision: preparation.Revision,
-		Digest:   preparation.Digest,
-	}
-	return proxies, status, nil
-}
-
-func managedForwardConfigurations(forwards []protocol.ManagedForward) ([]config.ForwardConfig, error) {
-	configurations := coll.SliceCollect(forwards, func(forward protocol.ManagedForward) config.ForwardConfig {
+	forwards := coll.SliceCollect(preparation.Forwards, func(forward protocol.ManagedForward) config.ForwardConfig {
 		return config.ForwardConfig{
 			Name: forward.Name, Type: forward.Type,
 			Listen: config.EndpointConfig{IP: forward.ListenIP, Port: forward.ListenPort},
 			Target: config.EndpointConfig{IP: forward.TargetIP, Port: forward.TargetPort},
 		}
 	})
-	if configurations == nil {
-		configurations = []config.ForwardConfig{}
+	configuration := config.ManagedConfiguration{Revision: preparation.Revision, Proxies: proxies, Forwards: forwards}
+	if err := config.ValidateManagedConfiguration(configuration); err != nil {
+		return config.ManagedConfiguration{}, protocol.ManagedConfigStatus{}, fmt.Errorf(
+			"%w: validate managed configuration: %v", transport.ErrProtocol, err,
+		)
 	}
-	if err := config.ValidateManagedForwards(configurations); err != nil {
-		return nil, fmt.Errorf("%w: validate managed Forward configuration: %v", transport.ErrProtocol, err)
-	}
-	return configurations, nil
+	return configuration, protocol.ManagedConfigStatus{Revision: preparation.Revision, Digest: preparation.Digest}, nil
 }

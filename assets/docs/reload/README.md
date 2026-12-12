@@ -41,74 +41,34 @@ If startup generated the Shared Token because `shared_token` was empty or was
 omitted without independent authentication directories, later scans reuse that
 same effective Token. They do not silently generate a new credential.
 
-This prevents partially published credentials, ambiguous Token or ClientID
-ownership, and inconsistent Managed port/domain reservations.
+## Which changes require a restart?
 
-## Reloadable settings
+| When changes take effect | Server settings |
+|---|---|
+| Online | `log_level`, explicit Shared Token, authentication directories and records, client permissions and quotas, Managed declarations, [mirror groups](../proxy-mirroring/README.md), [Forward](../forward/README.md) rules, switch and UDP parameters |
+| Conditional | [VNet](../vnetwork/README.md) reloads online except for changes to the effective `virtual_network.network_mode`. With HTTPS running, `proxies.https.certificates` entries, paths and contents can change together. Invalid certificates leave the previous set in use. |
+| Restart | `transport.*` (including QUIC certificates), `proxies.bind_ip`, `proxies.http.*`, `proxies.https.listen_address`, `proxies.udp.*`, `security.*` and `operations.*`. Clearing an explicit Shared Token to generate a replacement also requires a restart. |
 
-The current implementation reloads:
+A `restart_required` error rejects the entire update. Deny-list contents [refresh separately](../security/README.md).
+Restart `portway` after editing its local YAML. Reconnecting does not reread the file.
 
-- `log_level`;
-- an explicitly configured Shared Token;
-- Governed and Managed directory paths and contents;
-- Governed permissions and quotas;
-- complete Managed client configurations.
-- `forwards.enabled`, global Forward rules, and client Forward permissions.
+## Which connections are interrupted?
 
-Changing authentication state has immediate runtime effects:
+- Rotating the Shared Token revokes all Shared sessions. Changing an individual Token or Governed permissions revokes only that client's sessions, including recovery state, bindings, pending tickets and active links.
+- Turning off `forwards.enabled` stops Forward listeners and connections. Declarations, permissions, control sessions and proxies remain in place. Clients connecting while disabled also stay online and log `forward_disabled`. Re-enabling restores authorized listeners in the same session.
+- Managed declaration changes roll out independently to each client. Offline clients get the latest configuration when they connect.
 
-- changing Shared Token disconnects all Shared sessions; changing a Governed or
-  Managed Token disconnects only that ClientID, including recovery state;
-- unrelated authentication records retain their generation and Sessions;
-- changing Governed permissions closes that client's session and resources so
-  it reconnects under the new policy;
-- a Managed configuration-only change still uses online rollout and does not
-  disconnect unrelated clients.
+## Managed rollout
 
-Disabling `forwards.enabled` keeps all client declarations and permissions as
-dormant state. Online and newly started clients remain connected, close only
-Forward listeners and links, and log `forward_disabled`. Re-enabling restores
-still-authorized listeners in the same Session from the latest rules.
+Increase `configuration.revision` whenever proxies or forwards change, even when restoring previous content. Reusing a revision with different content is rejected.
 
-## Settings that require restart
+1. The client validates and stages the whole configuration. The server prepares Forward authorization results and pauses new Proxy traffic.
+2. The client releases old listeners, binds new addresses, switches local Proxy targets and reports the configuration applied. Forward traffic still waits.
+3. The server prepares public endpoints, commits proxies and forwards together and sends `managed_config_committed`. The client checks the revision and digest before processing Forward traffic.
 
-The following are validated but not applied online:
-
-- `transport.type` and `transport.listen_address`;
-- QUIC certificate and private-key settings;
-- `proxies.bind_ip`, `proxies.http.listen_address`, and
-  `proxies.https.listen_address`;
-- HTTP, UDP, security, and other runtime-component limits.
-
-If any of these fields changes, Portway rejects the complete candidate with
-`restart_required`. Reloadable fields included in the same candidate are not
-partially applied.
-
-Public HTTPS certificate contents, paths, and `proxies.https.certificates` entries are
-exceptions: a complete valid SNI certificate set is published atomically without
-replacing the HTTPS listener. Invalid candidates keep the previous set active.
-
-## Managed online rollout
-
-A changed Managed record becomes the new desired state. For an online client,
-the server performs:
-
-```text
-managed_config_prepare
-→ managed_config_prepared
-→ managed_config_activate
-→ managed_config_applied
-```
-
-The client validates and stages the complete configuration before activation.
-The server synchronizes public bindings between Prepare and Activate. A failed
-or incomplete switch is never marked effective; the affected session is closed
-or kept inactive and reconnects toward the latest desired revision. Other
-clients are not blocked by that rollout.
-
-Every Managed configuration content change must increase
-`configuration.revision`. Reusing a revision with different content is
-rejected.
+Expect a possible brief interruption. A failure after releasing an address closes the session without restoring old listeners.
+If a valid configuration hits a busy local port, the client releases candidate resources and reconnects with backoff until it succeeds or stops. Hello alone does not reset backoff.
+Invalid configuration or protocol messages stop the client.
 
 ## Validation and logs
 
@@ -119,7 +79,7 @@ Common reasons for rejecting a candidate include:
 - duplicate or invalid ClientIDs;
 - invalid Governed rules or quotas;
 - invalid Managed local targets, domains, ports, or proxy counts;
-- duplicate Managed TCP ports, UDP ports, or HTTP domains;
+- duplicate Managed HTTP domains or same-protocol port conflicts outside a valid mirror group;
 - a new Managed reservation conflicting with an active binding;
 - changes to restart-required fields.
 
@@ -137,19 +97,9 @@ Update configuration files atomically:
 3. set its ownership and permissions;
 4. rename it over the destination.
 
-Do not edit several live files slowly in place. Intermediate combinations are
-valid candidates from the watcher's perspective and may produce temporary
-validation failures. Atomic candidate semantics protect the running generation,
-but atomic file replacement keeps operational logs and rollout intent clear.
+Replacing several files individually can publish an intermediate combination. Make sure each step is safe to apply.
 
 For field examples, see [`config/server.yaml`](../../../config/server.yaml),
 [`config/governed/governed-client.yaml`](../../../config/governed/governed-client.yaml),
 and
 [`config/managed/managed-client.yaml`](../../../config/managed/managed-client.yaml).
-
-Configuration files are scanned as a stable candidate and published together, but
-separate file replacements are not a multi-file transaction. Keep intermediate
-configurations safe to publish. A valid Managed Forward configuration that cannot
-bind a local port closes the candidate runtime and retries within the existing
-eight-hour reconnect budget; Hello alone does not reset that budget. Invalid
-configuration or protocol messages still stop the client.

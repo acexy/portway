@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"net"
 	"time"
 
 	"github.com/acexy/portway/internal/vnet"
@@ -10,8 +11,16 @@ import (
 	"github.com/acexy/portway/internal/vnet/userspace"
 )
 
-func (runtime *serverVNetRuntime) routeClientPacket(clientID string, packet []byte) error {
+func (runtime *serverVNetRuntime) routeClientPacket(clientID, sessionID string, generation uint64, packet []byte) error {
+	// Keep the session check and flow admission atomic with RemoveClient.
+	runtime.mutex.RLock()
+	session, exists := runtime.sessions[clientID]
+	if !exists || session.sessionID != sessionID || session.poolGeneration != generation {
+		runtime.mutex.RUnlock()
+		return net.ErrClosed
+	}
 	destination, err := runtime.router.RouteClientPacket(clientID, packet, time.Now())
+	runtime.mutex.RUnlock()
 	if err != nil {
 		if errors.Is(err, packetdata.ErrInvalidPacket) {
 			return err

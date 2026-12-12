@@ -13,6 +13,7 @@ import (
 
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/link"
+	"github.com/acexy/portway/internal/netretry"
 	proxyudp "github.com/acexy/portway/internal/proxy/udp"
 )
 
@@ -100,12 +101,17 @@ func Listen(
 
 // Serve routes local datagrams into source-address associations.
 func (endpoint *Endpoint) Serve(handler func(*Association)) error {
+	var delay netretry.Backoff
 	buffer := make([]byte, endpoint.maxDatagram+1)
 	for {
 		length, address, err := endpoint.packet.ReadFromUDPAddrPort(buffer)
 		if err != nil {
+			if netretry.Temporary(err) && delay.Wait(endpoint.context) {
+				continue
+			}
 			return err
 		}
+		delay = 0
 		if length > endpoint.maxDatagram {
 			continue
 		}

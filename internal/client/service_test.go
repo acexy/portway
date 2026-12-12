@@ -136,6 +136,8 @@ func TestLocalProxyRequirementsFollowAuthenticatedManagementMode(t *testing.T) {
 		forwardCount int
 		wantError    error
 	}{
+		{name: "missing mode", proxyCount: 1, wantError: transport.ErrProtocol},
+		{name: "unknown mode", mode: "unknown", proxyCount: 1, wantError: transport.ErrProtocol},
 		{name: "shared empty", mode: "shared_token", wantError: errClientDeclaredProxiesRequired},
 		{name: "governed empty", mode: "governed", wantError: errClientDeclaredProxiesRequired},
 		{name: "shared configured", mode: "shared_token", proxyCount: 1},
@@ -203,16 +205,25 @@ func TestKnownSessionErrorsRejectContradictoryRetryableValue(t *testing.T) {
 
 func TestValidateManagedPreparationVerifiesDigest(t *testing.T) {
 	proxies := []protocol.ManagedProxy{}
-	digest := sha256.Sum256([]byte("[]"))
+	digest := sha256.Sum256([]byte(`{"proxies":[],"forwards":[]}`))
 	preparation := protocol.ManagedConfigPrepare{
 		Revision: 1,
 		Digest:   hex.EncodeToString(digest[:]),
-		Proxies:  proxies,
+		Proxies:  proxies, Forwards: []protocol.ManagedForward{},
 	}
 	if _, _, err := validateManagedPreparation(preparation); err != nil {
 		t.Fatalf("valid managed preparation was rejected: %v", err)
 	}
-	preparation.Digest = hex.EncodeToString(make([]byte, sha256.Size))
+	for _, incomplete := range []protocol.ManagedConfigPrepare{
+		{Revision: 1, Proxies: proxies, Digest: preparation.Digest},
+		{Revision: 1, Forwards: []protocol.ManagedForward{}, Digest: preparation.Digest},
+	} {
+		if _, _, err := validateManagedPreparation(incomplete); !errors.Is(err, transport.ErrProtocol) {
+			t.Fatalf("incomplete managed payload: %v", err)
+		}
+	}
+	legacy := sha256.Sum256([]byte("[]"))
+	preparation.Digest = hex.EncodeToString(legacy[:])
 	if _, _, err := validateManagedPreparation(preparation); err == nil {
 		t.Fatal("managed preparation with invalid digest was accepted")
 	}
@@ -225,14 +236,14 @@ func TestValidateManagedPreparationRejectsInvalidProxyPermanently(t *testing.T) 
 		LocalIP:   "127.0.0.1",
 		LocalPort: 0,
 	}}
-	digest, err := protocol.ManagedConfigurationDigest(proxies)
+	digest, err := protocol.ManagedConfigurationDigest(proxies, []protocol.ManagedForward{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _, err = validateManagedPreparation(protocol.ManagedConfigPrepare{
 		Revision: 1,
 		Digest:   digest,
-		Proxies:  proxies,
+		Proxies:  proxies, Forwards: []protocol.ManagedForward{},
 	})
 	if !errors.Is(err, transport.ErrProtocol) {
 		t.Fatalf("invalid managed configuration was not permanent: %v", err)
@@ -248,21 +259,21 @@ func TestRuntimeIdentityAndProxiesDoNotMutateStartupConfiguration(t *testing.T) 
 		Local: config.EndpointConfig{IP: "127.0.0.1", Port: 1},
 	}}
 	service := NewService(logging.New("test"), configuration)
-	service.setRuntimeClientID("authenticated-client")
-	service.setRuntimeProxies([]config.ProxyConfig{{
+	session := &controlSession{proxies: service.configuration.Proxies}
+	session.publishManagedProxies([]config.ProxyConfig{{
 		Name:  "managed",
 		Type:  "tcp",
 		Local: config.EndpointConfig{IP: "127.0.0.1", Port: 2},
-	}})
+	}}, protocol.ManagedConfigStatus{Revision: 1})
 
 	if service.configuration.Authentication.ClientID != "startup-client" ||
 		len(service.configuration.Proxies) != 1 ||
 		service.configuration.Proxies[0].Name != "startup" {
 		t.Fatalf("runtime state mutated startup configuration: %+v", service.configuration)
 	}
-	if service.runtimeIdentity() != "authenticated-client" ||
-		service.runtimeProxySnapshot()[0].Name != "managed" {
-		t.Fatal("runtime identity or proxy snapshot was not updated")
+	if session.managedStatus.Revision != 1 ||
+		session.proxies[0].Name != "managed" {
+		t.Fatal("runtime revision or proxy snapshot was not updated")
 	}
 }
 

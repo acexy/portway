@@ -1,38 +1,46 @@
 package client
 
-import "github.com/acexy/portway/internal/config"
+import (
+	"time"
 
-func (s *Service) runtimeIdentity() string {
-	s.runtimeMutex.RLock()
-	defer s.runtimeMutex.RUnlock()
-	return s.runtimeClientID
-}
-func (s *Service) setRuntimeClientID(clientID string) {
-	s.runtimeMutex.Lock()
-	s.runtimeClientID = clientID
-	s.runtimeMutex.Unlock()
-}
+	"github.com/acexy/portway/internal/config"
+	"github.com/acexy/portway/internal/control"
+	"github.com/acexy/portway/internal/logging"
+	"github.com/acexy/portway/internal/protocol"
+	"github.com/acexy/portway/internal/transport"
+)
 
-func (s *Service) runtimeProxySnapshot() []config.ProxyConfig {
-	s.runtimeMutex.RLock()
-	defer s.runtimeMutex.RUnlock()
-	return append([]config.ProxyConfig(nil), s.runtimeProxies...)
-}
-
-func (s *Service) setRuntimeProxies(proxies []config.ProxyConfig) {
-	s.runtimeMutex.Lock()
-	s.runtimeProxies = append([]config.ProxyConfig(nil), proxies...)
-	s.runtimeMutex.Unlock()
-}
-
-func (s *Service) runtimeForwardSnapshot() []config.ForwardConfig {
-	s.runtimeMutex.RLock()
-	defer s.runtimeMutex.RUnlock()
-	return append([]config.ForwardConfig(nil), s.runtimeForwards...)
+// A new authenticated session starts with no Managed revision, even after reconnect.
+type controlSession struct {
+	hello          protocol.ServerHello
+	logger         *logging.Logger
+	writer         *control.Writer
+	transport      transport.ClientSession
+	proxies        []config.ProxyConfig
+	managedStatus  protocol.ManagedConfigStatus
+	pending        *pendingManagedConfiguration
+	forwards       *forwardManager
+	links          *linkManager
+	vnet           *clientVNetManager
+	peerNegotiated bool
+	commitTimeout  <-chan time.Time
 }
 
-func (s *Service) setRuntimeForwards(forwards []config.ForwardConfig) {
-	s.runtimeMutex.Lock()
-	s.runtimeForwards = append([]config.ForwardConfig(nil), forwards...)
-	s.runtimeMutex.Unlock()
+// Only the control loop mutates the session snapshot. Link workers consult
+// the link manager's synchronized index instead of reading this slice.
+func (session *controlSession) publishManagedProxies(proxies []config.ProxyConfig, status protocol.ManagedConfigStatus) {
+	session.proxies = proxies
+	session.managedStatus = status
+	if session.links != nil {
+		session.links.updateProxies(proxies)
+	}
+}
+
+func (session *controlSession) closeForwards() {
+	if session.pending != nil {
+		session.pending.close()
+	}
+	if session.forwards != nil {
+		session.forwards.close()
+	}
 }

@@ -94,7 +94,7 @@ func (s *Service) initializeManagedSession(
 
 		// Prepare and Activate perform network I/O and must never hold the
 		// authentication publication barrier.
-		if err := s.applyManagedConfiguration(
+		status, err := s.applyManagedConfiguration(
 			ctx,
 			connection,
 			clientID,
@@ -102,7 +102,8 @@ func (s *Service) initializeManagedSession(
 			writer,
 			clientConfiguration,
 			authenticationContext,
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
 
@@ -120,14 +121,22 @@ func (s *Service) initializeManagedSession(
 			s.authenticationBarrier.RUnlock()
 			return errors.New("managed client session is no longer current")
 		}
-		s.proxyRegistry.Activate(clientID, sessionID)
-		s.registerManagedSession(clientID, sessionID, connection, writer, authenticationContext)
+		// Serialize the initial commit with any online rollout that sees this session.
+		current := newManagedSession(sessionID, connection, writer, authenticationContext)
+		current.mutex.Lock()
+		defer current.mutex.Unlock()
+		s.managed.register(clientID, current)
 		s.authenticationBarrier.RUnlock()
 
+		if err := writer.Write(protocol.MessageManagedConfigCommitted, status); err != nil {
+			s.unregisterManagedSession(clientID, sessionID)
+			return err
+		}
 		if err := connection.SetDeadline(time.Time{}); err != nil {
 			s.unregisterManagedSession(clientID, sessionID)
 			return fmt.Errorf("clear managed configuration deadline: %w", err)
 		}
+		s.proxyRegistry.Activate(clientID, sessionID)
 		return nil
 	}
 }
@@ -211,24 +220,29 @@ func (s *Service) applyManagedGeneration(
 	if err := exchange.activate(ctx, protocol.ManagedConfigActivate{
 		Revision: status.Revision, Digest: status.Digest, Forwards: forwardResults,
 	}); err != nil {
-		if deactivate {
-			s.proxyRegistry.Activate(clientID, sessionID)
-		}
+		// The client may have already switched, even when its reply was lost.
 		return err
 	}
 	var coordinate func(func() bool) bool
 	if forwardTransaction != nil {
 		coordinate = forwardTransaction.CommitWith
 	}
-	result := s.proxyRegistry.SyncCoordinated(clientID, sessionID, "managed-"+preparation.Digest,
-		proxyregistry.SyncRequest{Revision: declarations.Revision, Proxies: declarations.Proxies}, coordinate)
+	request := proxyregistry.SyncRequest{Revision: declarations.Revision, Proxies: declarations.Proxies}
+	for _, proxy := range preparation.Proxies {
+		if proxy.Type == protocol.ProxyTypeHTTP {
+			if request.ManagedHTTPTargets == nil {
+				request.ManagedHTTPTargets = make(map[string]config.EndpointConfig)
+			}
+			request.ManagedHTTPTargets[proxy.Name] = config.EndpointConfig{IP: proxy.LocalIP, Port: proxy.LocalPort}
+		}
+	}
+	// A newer revision may intentionally restore a previously committed payload.
+	requestID := fmt.Sprintf("managed-%d-%s", status.Revision, status.Digest)
+	result := s.proxyRegistry.SyncCoordinated(clientID, sessionID, requestID, request, coordinate)
 	committed := result.Status == proxyregistry.SyncStatusApplied
 	if !committed {
 		if forwardTransaction != nil {
 			forwardTransaction.Rollback()
-		}
-		if deactivate {
-			s.proxyRegistry.Activate(clientID, sessionID)
 		}
 		if result.Error != nil {
 			return fmt.Errorf(
@@ -240,7 +254,10 @@ func (s *Service) applyManagedGeneration(
 		return errors.New("apply managed proxy configuration: rejected")
 	}
 	if deactivate {
-		s.proxyRegistry.Activate(clientID, sessionID)
+		if err := exchange.controlWriter().Write(protocol.MessageManagedConfigCommitted, status); err != nil {
+			return err
+		}
+		s.proxyRegistry.CompleteRollout(clientID, sessionID)
 	}
 	return nil
 }

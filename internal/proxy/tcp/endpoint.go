@@ -2,13 +2,11 @@ package tcp
 
 import (
 	"context"
-	"errors"
 	"net"
 	"sync"
-	"syscall"
-	"time"
 
 	"github.com/acexy/portway/internal/logging"
+	"github.com/acexy/portway/internal/netretry"
 	"github.com/acexy/portway/internal/security/ipfilter"
 )
 
@@ -63,29 +61,14 @@ func (endpoint *Endpoint) Start(onFailure func()) {
 }
 
 func (endpoint *Endpoint) acceptVisitors() error {
-	const minimumDelay = 5 * time.Millisecond
-	const maximumDelay = time.Second
-	delay := minimumDelay
 	for {
-		connection, err := endpoint.listener.Accept()
+		connection, err := netretry.Accept(endpoint.context, endpoint.listener)
 		if err != nil {
 			if endpoint.context.Err() != nil {
 				return nil
 			}
-			if !retryableAcceptError(err) {
-				return err
-			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-endpoint.context.Done():
-				timer.Stop()
-				return nil
-			case <-timer.C:
-			}
-			delay = min(delay*2, maximumDelay)
-			continue
+			return err
 		}
-		delay = minimumDelay
 		endpoint.mutex.RLock()
 		handler := endpoint.handler
 		endpoint.mutex.RUnlock()
@@ -95,13 +78,6 @@ func (endpoint *Endpoint) acceptVisitors() error {
 		}
 		handler(connection)
 	}
-}
-
-func retryableAcceptError(err error) bool {
-	return errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EMFILE) ||
-		errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOBUFS) ||
-		errors.Is(err, syscall.ENOMEM)
 }
 
 func (endpoint *Endpoint) stopListening() {

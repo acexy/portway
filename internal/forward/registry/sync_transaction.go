@@ -54,7 +54,7 @@ func (registry *Registry) BeginSync(
 		results:  make([]protocol.ForwardResult, 0, len(declarations)),
 	}
 	for _, declaration := range declarations {
-		bindingID, err := newBindingID()
+		bindingID, err := control.NewID()
 		if err != nil {
 			registry.mutex.Unlock()
 			transaction.registry = nil

@@ -45,6 +45,38 @@ func TestRouterPairQuotaAndRevocationRelease(t *testing.T) {
 	}
 }
 
+func TestQueuedPacketRevocationIsScopedToBothEndpoints(t *testing.T) {
+	configuration := testVNetConfiguration()
+	configuration.Nodes = append(configuration.Nodes, config.VNetNodeConfig{ClientID: "client-c", IP: "172.20.0.4"})
+	router, err := NewRouter(configuration, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 8080)
+	route := func() Destination {
+		destination, err := router.RouteClientPacket("client-a", packet, time.Now())
+		if err != nil || !router.IsCurrent(destination) {
+			t.Fatalf("unable to route packet: %v", err)
+		}
+		return destination
+	}
+	destination := route()
+	router.RemoveClient("client-c")
+	if !router.IsCurrent(destination) {
+		t.Fatal("unrelated client revoked a queued packet")
+	}
+	for _, client := range []string{"client-a", "client-b"} {
+		router.RemoveClient(client)
+		if router.IsCurrent(destination) {
+			t.Fatalf("packet survived disconnect of %s", client)
+		}
+		destination = route()
+	}
+	if err := router.ApplyPolicy(configuration); err != nil || router.IsCurrent(destination) {
+		t.Fatalf("old packet survived policy publication: %v", err)
+	}
+}
+
 func TestRouterAuthorizesRequestAndReply(t *testing.T) {
 	router := testRouter(t)
 	now := time.Unix(1, 0)

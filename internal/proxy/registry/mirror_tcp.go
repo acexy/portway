@@ -39,42 +39,43 @@ func (guard mirrorTargetGuard) IsCurrent(target link.Target) bool {
 }
 
 func (manager *Registry) openMirrorVisitor(group *mirrorGroup, endpoint *proxytcp.Endpoint, visitor net.Conn) {
-	session := mirror.NewTCPSession(manager.context, visitor,
-		mirrorTargetGuard{manager: manager, group: group}, manager.linkBroker.OpenStream)
-	if !manager.addMirrorTCPSession(group, endpoint, session) {
-		session.Cancel()
+	session := manager.admitMirrorVisitor(group, endpoint, visitor, manager.linkBroker.OpenStream)
+	if session == nil {
 		_ = visitor.Close()
 		return
 	}
-	defer manager.removeMirrorTCPSession(group, session)
-	// Register before taking the snapshot so concurrent activation cannot fall
-	// between the snapshot and notification of existing visitor sessions.
-	session.Serve(manager.snapshotMirrorTCPTargets(group))
+	go func() {
+		defer manager.removeMirrorTCPSession(group, session)
+		// Registration precedes the snapshot so concurrent joins cannot be lost.
+		session.Serve(manager.snapshotMirrorTCPTargets(group))
+	}()
 }
 
-func (manager *Registry) addMirrorTCPSession(group *mirrorGroup, endpoint *proxytcp.Endpoint, session *mirror.TCPSession) bool {
+func (manager *Registry) admitMirrorVisitor(
+	group *mirrorGroup, endpoint *proxytcp.Endpoint, visitor net.Conn, open mirror.OpenStream,
+) *mirror.TCPSession {
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
 	if manager.closed || manager.tcpMirrorGroups[group.port] != group || group.tcpEndpoint != endpoint ||
-		len(group.tcpSessions) >= mirrorTCPMaxSessionsPerGroup {
-		return false
+		len(group.tcpSessions) >= mirrorTCPMaxSessionsPerGroup || manager.mirrorSessionCount >= mirrorTCPMaxSessions {
+		return nil
 	}
-	count := 0
-	for _, current := range manager.tcpMirrorGroups {
-		count += len(current.tcpSessions)
-	}
-	if count >= mirrorTCPMaxSessions {
-		return false
-	}
+	session := mirror.NewTCPSession(manager.context, visitor,
+		mirrorTargetGuard{manager: manager, group: group}, open)
 	session.SetPrimary(group.configuration.PrimaryClientID)
 	group.tcpSessions[session] = struct{}{}
-	return true
+	// Retired groups remain charged until their workers have actually stopped.
+	manager.mirrorSessionCount++
+	manager.mirrorVisitors.Add(1)
+	return session
 }
 
 func (manager *Registry) removeMirrorTCPSession(group *mirrorGroup, session *mirror.TCPSession) {
 	manager.mutex.Lock()
 	delete(group.tcpSessions, session)
+	manager.mirrorSessionCount--
 	manager.mutex.Unlock()
+	manager.mirrorVisitors.Done()
 }
 
 func (manager *Registry) mirrorTCPJoinsLocked(clientID string, state *clientState) []mirrorTCPJoin {

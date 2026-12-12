@@ -8,11 +8,13 @@ import (
 	"time"
 
 	"github.com/acexy/portway/internal/link"
+	"github.com/acexy/portway/internal/netretry"
 	proxytcp "github.com/acexy/portway/internal/proxy/tcp"
 )
 
 // Listener owns one client-side TCP Forward listener.
 type Listener struct {
+	context  context.Context
 	listener net.Listener
 }
 
@@ -22,13 +24,13 @@ func Listen(ctx context.Context, address string) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Listener{listener: listener}, nil
+	return &Listener{context: ctx, listener: listener}, nil
 }
 
 // Serve accepts visitors until the listener closes.
 func (listener *Listener) Serve(handler func(net.Conn)) error {
 	for {
-		visitor, err := listener.listener.Accept()
+		visitor, err := netretry.Accept(listener.context, listener.listener)
 		if err != nil {
 			return err
 		}

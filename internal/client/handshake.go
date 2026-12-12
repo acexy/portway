@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"time"
@@ -45,12 +46,69 @@ func (s *Service) runControlSession(
 	if err := connection.SetDeadline(minDeadline(time.Now().Add(controlHelloTimeout), setupDeadline)); err != nil {
 		return "", false, false, fmt.Errorf("set control hello deadline: %w", err)
 	}
+	serverIdentification, err := s.exchangeIdentification(connection)
+	if err != nil {
+		return "", false, false, err
+	}
+	serverHello, err := s.exchangeHello(connection, resumeSessionID)
+	if err != nil {
+		return "", false, false, err
+	}
+	// The server has already replaced a resumed identity. Every later failure
+	// must retain that identity without claiming completed initialization.
+	if serverHello.Resumed {
+		defer func() {
+			if sessionID == "" {
+				sessionID = serverHello.SessionID
+			}
+		}()
+	}
+	writer := control.NewWriter(connection)
+	if err := connection.SetDeadline(minDeadline(time.Now().Add(controlHelloTimeout), setupDeadline)); err != nil {
+		return "", false, false, fmt.Errorf("set proxy registration deadline: %w", err)
+	}
+	sessionLogger := s.logger.WithFields(map[string]any{
+		"client_id":  serverHello.ClientID,
+		"session_id": serverHello.SessionID,
+	})
+
+	session := &controlSession{
+		hello:     serverHello,
+		logger:    sessionLogger,
+		writer:    writer,
+		transport: transportSession,
+		proxies:   s.configuration.Proxies,
+	}
+	defer session.closeForwards()
+	if err := s.initializeConfiguration(ctx, connection, session); err != nil {
+		return "", false, false, err
+	}
+	if err := connection.SetDeadline(time.Time{}); err != nil {
+		return "", false, false, fmt.Errorf("clear control hello deadline: %w", err)
+	}
+	if !stopHelloContextClose() {
+		return "", false, false, setupContext.Err()
+	}
+	cancelSetup()
+
+	sessionLogger.TraceWithField("server hello received", "resumed", serverHello.Resumed)
+	sessionLogger.InfoWithFields("control session established", map[string]any{
+		"event":   "control_session_established",
+		"resumed": serverHello.Resumed,
+	})
+	s.logServerVersion(serverIdentification.Version)
+	heartbeat := newHeartbeatState(time.Now())
+	loopError := s.runControlLoop(ctx, connection, session, heartbeat)
+	return serverHello.SessionID, true, heartbeat.stable(), loopError
+}
+
+func (s *Service) exchangeIdentification(connection net.Conn) (protocol.ServerIdentification, error) {
 	envelope, err := protocol.ReadControl(connection)
 	if err != nil {
-		return "", false, false, classifyControlProtocolError(err)
+		return protocol.ServerIdentification{}, classifyControlProtocolError(err)
 	}
 	if envelope.Type != protocol.MessageServerIdentification {
-		return "", false, false, fmt.Errorf(
+		return protocol.ServerIdentification{}, fmt.Errorf(
 			"%w: expected %s, got %s",
 			transport.ErrProtocol,
 			protocol.MessageServerIdentification,
@@ -59,17 +117,17 @@ func (s *Service) runControlSession(
 	}
 	var serverIdentification protocol.ServerIdentification
 	if err := protocol.DecodePayload(envelope, &serverIdentification); err != nil {
-		return "", false, false, fmt.Errorf("%w: %w", transport.ErrProtocol, err)
+		return protocol.ServerIdentification{}, fmt.Errorf("%w: %w", transport.ErrProtocol, err)
 	}
 	if err := protocol.ValidateServerIdentification(serverIdentification); err != nil {
-		return "", false, false, fmt.Errorf("%w: %w", transport.ErrProtocol, err)
+		return protocol.ServerIdentification{}, fmt.Errorf("%w: %w", transport.ErrProtocol, err)
 	}
 	if err := protocol.WriteControl(
 		connection,
 		protocol.MessageClientIdentification,
 		s.identification,
 	); err != nil {
-		return "", false, false, err
+		return protocol.ServerIdentification{}, err
 	}
 	s.logger.TraceWithField(
 		"server identification accepted",
@@ -77,6 +135,10 @@ func (s *Service) runControlSession(
 		serverIdentification.Version,
 	)
 
+	return serverIdentification, nil
+}
+
+func (s *Service) exchangeHello(connection net.Conn, resumeSessionID string) (protocol.ServerHello, error) {
 	capabilities := []protocol.Capability{
 		protocol.CapabilityTCP,
 		protocol.CapabilityUDP,
@@ -97,7 +159,7 @@ func (s *Service) runControlSession(
 		ResumeSessionID: resumeSessionID,
 		Capabilities:    capabilities,
 	}); err != nil {
-		return "", false, false, err
+		return protocol.ServerHello{}, err
 	}
 	s.logger.TraceWithField(
 		"client hello sent",
@@ -105,15 +167,15 @@ func (s *Service) runControlSession(
 		resumeSessionID != "",
 	)
 
-	envelope, err = protocol.ReadControl(connection)
+	envelope, err := protocol.ReadControl(connection)
 	if err != nil {
-		return "", false, false, classifyControlProtocolError(err)
+		return protocol.ServerHello{}, classifyControlProtocolError(err)
 	}
 	if envelope.Type == protocol.MessageSessionError {
-		return "", false, false, decodeRemoteSessionError(envelope)
+		return protocol.ServerHello{}, decodeRemoteSessionError(envelope)
 	}
 	if envelope.Type != protocol.MessageServerHello {
-		return "", false, false, fmt.Errorf(
+		return protocol.ServerHello{}, fmt.Errorf(
 			"%w: expected %s, got %s",
 			transport.ErrProtocol,
 			protocol.MessageServerHello,
@@ -122,159 +184,83 @@ func (s *Service) runControlSession(
 	}
 	var serverHello protocol.ServerHello
 	if err := protocol.DecodePayload(envelope, &serverHello); err != nil {
-		return "", false, false, fmt.Errorf("%w: %w", transport.ErrProtocol, err)
+		return protocol.ServerHello{}, fmt.Errorf("%w: %w", transport.ErrProtocol, err)
 	}
-	if serverHello.ManagementMode == "" ||
-		serverHello.ManagementMode == protocol.ManagementModeShared {
-		if serverHello.ClientID != s.configuration.Authentication.ClientID {
-			return "", false, false, fmt.Errorf(
-				"%w: server returned unexpected client ID: expected %q, got %q",
-				transport.ErrProtocol,
-				s.configuration.Authentication.ClientID,
-				serverHello.ClientID,
-			)
-		}
-	} else {
-		if err := config.ValidateClientID(serverHello.ClientID); err != nil {
-			return "", false, false, fmt.Errorf(
-				"%w: server returned invalid authenticated client ID",
-				transport.ErrProtocol,
-			)
-		}
-		if serverHello.ClientID != s.configuration.Authentication.ClientID {
-			return "", false, false, fmt.Errorf(
-				"%w: server returned a client ID that does not match the configured identity",
-				transport.ErrProtocol,
-			)
-		}
-		s.setRuntimeClientID(serverHello.ClientID)
+	if config.ValidateClientID(serverHello.ClientID) != nil || serverHello.ClientID != s.configuration.Authentication.ClientID {
+		return protocol.ServerHello{}, fmt.Errorf("%w: server returned an invalid or unexpected client ID", transport.ErrProtocol)
 	}
 	if serverHello.SessionID == "" {
-		return "", false, false, fmt.Errorf(
+		return protocol.ServerHello{}, fmt.Errorf(
 			"%w: server returned an empty session ID",
 			transport.ErrProtocol,
 		)
 	}
 	if !coll.SliceContains(serverHello.Capabilities, protocol.CapabilityJSONControl) {
-		return "", false, false, fmt.Errorf(
+		return protocol.ServerHello{}, fmt.Errorf(
 			"%w: server did not negotiate json-control capability",
 			transport.ErrProtocol,
 		)
 	}
-	// The server has already replaced a resumed identity. Every later failure
-	// must retain that identity without claiming completed initialization.
-	if serverHello.Resumed {
-		defer func() {
-			if sessionID == "" {
-				sessionID = serverHello.SessionID
-			}
-		}()
-	}
-	writer := control.NewWriter(connection)
-	if err := connection.SetDeadline(minDeadline(time.Now().Add(controlHelloTimeout), setupDeadline)); err != nil {
-		return "", false, false, fmt.Errorf("set proxy registration deadline: %w", err)
-	}
-	var forwardRuntime *forwardManager
-	switch serverHello.ManagementMode {
-	case "", protocol.ManagementModeShared, protocol.ManagementModeGoverned:
-		if err := validateLocalProxiesForManagementMode(
-			serverHello.ManagementMode,
-			len(s.configuration.Proxies),
-			len(s.configuration.Forwards),
-		); err != nil {
-			return "", false, false, err
-		}
-		if err := validateForwardCapabilities(
-			s.configuration.Forwards,
-			serverHello.Capabilities,
-		); err != nil {
-			return "", false, false, err
-		}
-		result, err := s.syncConfiguration(connection, writer)
-		if err != nil {
-			return "", false, false, err
-		}
-		if len(s.configuration.Forwards) != 0 {
-			forwardRuntime = newForwardManager(
-				ctx,
-				s.logger,
-				s.runtimeIdentity(),
-				serverHello.SessionID,
-				writer,
-				transportSession,
-				s.runtimeForwardSnapshot(),
-			)
-			defer func() { forwardRuntime.close() }()
-			if err := forwardRuntime.applyBindings(result.Forwards); err != nil {
-				return "", false, false, fmt.Errorf("%w: %v", transport.ErrProtocol, err)
-			}
-			if err := forwardRuntime.start(); err != nil {
-				forwardRuntime.close()
-				// Registration succeeded, but this process cannot serve its configuration.
-				// Notify the server before closing the transport; expiry remains the fallback.
-				if deadlineError := connection.SetDeadline(time.Now().Add(gracefulCloseTimeout)); deadlineError == nil {
-					_ = writer.Write(protocol.MessageCloseSession, protocol.CloseSession{
-						SessionID: serverHello.SessionID, Reason: protocol.CloseReasonClientShutdown,
-					})
-				}
-				return "", false, false, transport.Permanent(err)
-			}
-		}
-	case protocol.ManagementModeManaged:
-		if err := validateLocalProxiesForManagementMode(
-			serverHello.ManagementMode,
-			len(s.configuration.Proxies),
-			len(s.configuration.Forwards),
-		); err != nil {
-			return "", false, false, err
-		}
-		forwardRuntime, err = s.receiveManagedConfiguration(
-			ctx, connection, writer, serverHello.ClientID, serverHello.SessionID, transportSession,
-		)
-		if err != nil {
-			return "", false, false, err
-		}
-		defer func() { forwardRuntime.close() }()
-	default:
-		return "", false, false, fmt.Errorf(
-			"%w: server returned unsupported management mode %q",
-			transport.ErrProtocol,
-			serverHello.ManagementMode,
-		)
-	}
-	if err := connection.SetDeadline(time.Time{}); err != nil {
-		return "", false, false, fmt.Errorf("clear control hello deadline: %w", err)
-	}
-	if !stopHelloContextClose() {
-		return "", false, false, setupContext.Err()
-	}
-	cancelSetup()
 
-	sessionLogger := s.logger.WithFields(map[string]any{
-		"client_id":  serverHello.ClientID,
-		"session_id": serverHello.SessionID,
-	})
-	sessionLogger.TraceWithField("server hello received", "resumed", serverHello.Resumed)
-	sessionLogger.InfoWithFields("control session established", map[string]any{
-		"event":   "control_session_established",
-		"resumed": serverHello.Resumed,
-	})
-	s.logServerVersion(serverIdentification.Version)
-	heartbeat := newHeartbeatState(time.Now())
-	loopError := s.runControlLoop(
-		ctx,
-		connection,
-		serverHello.SessionID,
-		sessionLogger,
-		writer,
-		transportSession,
+	return serverHello, nil
+}
+
+func (s *Service) initializeConfiguration(ctx context.Context, connection net.Conn, session *controlSession) error {
+	serverHello, writer := session.hello, session.writer
+	if err := validateLocalProxiesForManagementMode(
 		serverHello.ManagementMode,
-		coll.SliceContains(serverHello.Capabilities, protocol.CapabilityVNetIPv4),
-		coll.SliceContains(serverHello.Capabilities, protocol.CapabilityVNetP2PQUIC),
-		forwardRuntime,
-		heartbeat,
+		len(s.configuration.Proxies),
+		len(s.configuration.Forwards),
+	); err != nil {
+		return err
+	}
+
+	if serverHello.ManagementMode == protocol.ManagementModeManaged {
+		return session.receiveManagedConfiguration(ctx, connection)
+	}
+	if err := validateForwardCapabilities(
+		s.configuration.Forwards,
+		serverHello.Capabilities,
+	); err != nil {
+		return err
+	}
+	result, err := s.syncConfiguration(connection, writer)
+	if err != nil {
+		return err
+	}
+	if len(s.configuration.Forwards) == 0 {
+		if len(result.Forwards) != 0 {
+			return fmt.Errorf("%w: unexpected Forward bindings", transport.ErrProtocol)
+		}
+		return nil
+	}
+	session.forwards = newForwardManager(
+		ctx,
+		s.logger,
+		serverHello.ClientID,
+		serverHello.SessionID,
+		writer,
+		session.transport,
+		s.configuration.Forwards,
 	)
-	return serverHello.SessionID, true, heartbeat.stable(), loopError
+
+	if err := session.forwards.applyBindings(result.Forwards); err != nil {
+		return fmt.Errorf("%w: %v", transport.ErrProtocol, err)
+	}
+	if err := session.forwards.start(); err != nil {
+		session.forwards.close()
+		session.forwards = nil
+		// Registration succeeded, but this process cannot serve its configuration.
+		// Notify the server before closing the transport; expiry remains the fallback.
+		if deadlineError := connection.SetDeadline(time.Now().Add(gracefulCloseTimeout)); deadlineError == nil {
+			_ = writer.Write(protocol.MessageCloseSession, protocol.CloseSession{
+				SessionID: serverHello.SessionID, Reason: protocol.CloseReasonClientShutdown,
+			})
+		}
+		return transport.Permanent(err)
+	}
+
+	return nil
 }
 
 func validateLocalProxiesForManagementMode(
@@ -283,7 +269,7 @@ func validateLocalProxiesForManagementMode(
 	forwardCount int,
 ) error {
 	switch mode {
-	case "", protocol.ManagementModeShared, protocol.ManagementModeGoverned:
+	case protocol.ManagementModeShared, protocol.ManagementModeGoverned:
 		if proxyCount == 0 && forwardCount == 0 {
 			return transport.Permanent(errClientDeclaredProxiesRequired)
 		}
@@ -291,6 +277,8 @@ func validateLocalProxiesForManagementMode(
 		if proxyCount != 0 || forwardCount != 0 {
 			return transport.Permanent(errManagedLocalProxies)
 		}
+	default:
+		return fmt.Errorf("%w: server returned unsupported management mode %q", transport.ErrProtocol, mode)
 	}
 	return nil
 }

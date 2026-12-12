@@ -12,7 +12,49 @@ import (
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/protocol"
+	"github.com/acexy/portway/internal/proxy/mirror"
+	proxytcp "github.com/acexy/portway/internal/proxy/tcp"
 )
+
+func TestMirrorAdmissionAndShutdownOwnVisitorTasks(t *testing.T) {
+	manager := newTestTCPProxyManager(t)
+	group := &mirrorGroup{
+		port: 9000, tcpEndpoint: &proxytcp.Endpoint{},
+		tcpSessions: make(map[*mirror.TCPSession]struct{}),
+	}
+	manager.tcpMirrorGroups[group.port] = group
+	checkRejected := func() {
+		t.Helper()
+		visitor, peer := net.Pipe()
+		defer peer.Close()
+		manager.openMirrorVisitor(group, group.tcpEndpoint, visitor)
+		if err := visitor.SetDeadline(time.Now()); err == nil {
+			t.Fatal("rejection did not synchronously close visitor")
+		}
+	}
+	manager.mirrorSessionCount = mirrorTCPMaxSessions
+	checkRejected()
+	manager.mirrorSessionCount = 0
+	for range mirrorTCPMaxSessionsPerGroup {
+		group.tcpSessions[&mirror.TCPSession{}] = struct{}{}
+	}
+	checkRejected()
+	clear(group.tcpSessions)
+	visitor, peer := net.Pipe()
+	defer peer.Close()
+	manager.openMirrorVisitor(group, group.tcpEndpoint, visitor)
+	manager.mutex.Lock()
+	count := manager.mirrorSessionCount
+	manager.mutex.Unlock()
+	if count != 1 {
+		t.Fatalf("admitted sessions = %d", count)
+	}
+	manager.Close()
+	if manager.mirrorSessionCount != 0 || len(group.tcpSessions) != 0 {
+		t.Fatal("registry returned before joining visitors")
+	}
+	checkRejected()
+}
 
 func TestMirrorTargetGuardRejectsStaleGenerations(t *testing.T) {
 	cases := []struct {
@@ -147,8 +189,9 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 	manager.mutex.Lock()
 	group := manager.tcpMirrorGroups[port]
 	manager.mutex.Unlock()
+	manager.openMirrorVisitor(group, group.tcpEndpoint, visitor)
 	go func() {
-		manager.openMirrorVisitor(group, group.tcpEndpoint, visitor)
+		manager.mirrorVisitors.Wait()
 		close(done)
 	}()
 	for attempt := 0; attempt < 2; attempt++ {
@@ -194,7 +237,7 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 		t.Fatal("visitor closure left a retry task running")
 	}
 	manager.mutex.Lock()
-	remaining := len(group.tcpSessions)
+	remaining := len(group.tcpSessions) + manager.mirrorSessionCount
 	manager.mutex.Unlock()
 	if remaining != 0 {
 		t.Fatalf("closed visitor retained %d mirror sessions", remaining)

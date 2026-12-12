@@ -32,7 +32,7 @@ func (manager *clientVNetManager) offer(offer protocol.OpenVNetChannel) error {
 	}
 	if offer.PoolGeneration != assignment.PoolGeneration ||
 		offer.ChannelCount != assignment.PacketChannels ||
-		offer.ChannelIndex >= offer.ChannelCount || offer.ExpiresAtUnixMS <= time.Now().UnixMilli() {
+		offer.ChannelIndex >= offer.ChannelCount {
 		manager.mutex.Unlock()
 		return fmt.Errorf("%w: invalid VNet channel offer", transport.ErrProtocol)
 	}
@@ -40,30 +40,74 @@ func (manager *clientVNetManager) offer(offer protocol.OpenVNetChannel) error {
 		manager.mutex.Unlock()
 		return fmt.Errorf("%w: duplicate VNet channel offer", transport.ErrProtocol)
 	}
+	if offer.ExpiresAtUnixMS <= time.Now().UnixMilli() {
+		manager.retryPoolLocked(assignment)
+		manager.mutex.Unlock()
+		return nil
+	}
 	manager.offers[offer.ChannelIndex] = offer
 	complete := len(manager.offers) == int(assignment.PacketChannels)
+	sessionID := manager.sessionID
 	manager.mutex.Unlock()
 	if complete {
-		manager.waitGroup.Go(func() { manager.openPool(assignment) })
+		manager.waitGroup.Go(func() { manager.openPool(sessionID, assignment) })
 	}
 	return nil
 }
 
-func (manager *clientVNetManager) openPool(assignment protocol.VNetAssignment) {
+// Retire the entire candidate, including offers still in flight. Reporting
+// asynchronously keeps heartbeat and unrelated control dispatch responsive.
+func (manager *clientVNetManager) retryPoolLocked(assignment protocol.VNetAssignment) {
+	manager.activated = false
+	manager.poolFailures++
+	if manager.recoveryStarted.IsZero() {
+		manager.recoveryStarted = time.Now()
+	}
+	parent := manager.sessionContext
+	if parent == nil {
+		parent = manager.context
+	}
+	if parent == nil || manager.writer == nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	manager.poolCancel = cancel
+	manager.bindRetryDelay = min(max(2*manager.bindRetryDelay, 100*time.Millisecond), 5*time.Second)
+	delay := manager.bindRetryDelay
+	writer := manager.writer
+	manager.waitGroup.Go(func() {
+		defer cancel()
+		if !waitForRetry(ctx, delay) {
+			return
+		}
+		manager.mutex.Lock()
+		current := ctx.Err() == nil && manager.writer == writer &&
+			manager.assignment.PoolGeneration == assignment.PoolGeneration
+		manager.mutex.Unlock()
+		if current {
+			_ = writer.Write(protocol.MessageVNetStatus, protocol.VNetStatus{
+				State: protocol.VNetStateFailed, Code: "channel_bind_failed",
+				PoolGeneration: assignment.PoolGeneration, ConfigGeneration: assignment.ConfigGeneration,
+			})
+		}
+	})
+}
+
+func (manager *clientVNetManager) openPool(sessionID string, assignment protocol.VNetAssignment) {
 	manager.mutex.Lock()
 	sessionContext := manager.sessionContext
 	if sessionContext == nil && manager.writer != nil {
 		sessionContext = manager.context
 	}
 	if manager.assignment.PoolGeneration != assignment.PoolGeneration || !manager.activated ||
-		sessionContext == nil || manager.transport == nil {
+		sessionContext == nil || manager.transport == nil || manager.sessionID != sessionID {
 		manager.mutex.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(sessionContext)
 	manager.poolCancel = cancel
 	transportSession := manager.transport
-	sessionID := manager.sessionID
+	clientID := manager.clientID
 	offers := make(map[uint8]protocol.OpenVNetChannel, len(manager.offers))
 	for index, offer := range manager.offers {
 		offers[index] = offer
@@ -72,48 +116,22 @@ func (manager *clientVNetManager) openPool(assignment protocol.VNetAssignment) {
 	channels := make([]clientVNetChannel, int(assignment.PacketChannels))
 	for index := range channels {
 		offer := offers[uint8(index)]
-		stream, err := transportSession.OpenDataStream(ctx)
-		var stopCancel func() bool
-		if err == nil {
-			stopCancel = context.AfterFunc(ctx, func() { _ = stream.Close() })
-			err = stream.SetDeadline(time.UnixMilli(offer.ExpiresAtUnixMS))
-		}
-		if err == nil {
-			err = protocol.WriteControl(stream, protocol.MessageBindVNetChannel, protocol.BindVNetChannel{
-				ClientID: manager.clientID, SessionID: sessionID,
-				TransportGeneration: assignment.TransportGeneration, VirtualIP: assignment.ClientIP,
-				PoolGeneration: offer.PoolGeneration, ChannelIndex: offer.ChannelIndex,
-				ChannelCount: offer.ChannelCount, Ticket: offer.Ticket,
-			})
-		}
-		if err == nil {
-			var envelope protocol.Envelope
-			envelope, err = protocol.ReadControl(stream)
-			if err == nil && envelope.Type != protocol.MessageVNetBindResult {
-				err = errors.New("unexpected VNet bind response")
-			}
-			if err == nil {
-				var result protocol.VNetBindResult
-				err = protocol.DecodePayload(envelope, &result)
-				if err == nil && (result.Status != protocol.LinkStatusAccepted ||
-					result.PoolGeneration != offer.PoolGeneration || result.ChannelIndex != offer.ChannelIndex) {
-					err = errors.New("VNet channel binding was rejected")
-				}
-			}
-		}
-		if stopCancel != nil {
-			stopCancel()
-		}
+		stream, err := bindVNetChannel(ctx, transportSession, protocol.BindVNetChannel{
+			ClientID: clientID, SessionID: sessionID,
+			TransportGeneration: assignment.TransportGeneration, VirtualIP: assignment.ClientIP,
+			PoolGeneration: offer.PoolGeneration, ChannelIndex: offer.ChannelIndex,
+			ChannelCount: offer.ChannelCount, Ticket: offer.Ticket,
+		}, time.UnixMilli(offer.ExpiresAtUnixMS))
 		if err != nil {
-			cancel()
-			if stream != nil {
-				stream.Close()
-			}
 			closeVNetChannels(channels)
-			_ = manager.reportAssignmentStatus(assignment, protocol.VNetStateFailed, "channel_bind_failed")
+			manager.mutex.Lock()
+			if ctx.Err() == nil && manager.activated && manager.assignment.PoolGeneration == assignment.PoolGeneration {
+				manager.retryPoolLocked(assignment)
+			}
+			manager.mutex.Unlock()
+			cancel()
 			return
 		}
-		_ = stream.SetDeadline(time.Time{})
 		channels[index] = clientVNetChannel{
 			stream: stream,
 			writer: vnet.NewPacketWriter(ctx, stream, assignment.MTU, clientVNetChannelWriteTimeout),
@@ -122,10 +140,12 @@ func (manager *clientVNetManager) openPool(assignment protocol.VNetAssignment) {
 	manager.mutex.Lock()
 	if manager.assignment.PoolGeneration != assignment.PoolGeneration || ctx.Err() != nil || !manager.activated || manager.device == nil {
 		manager.mutex.Unlock()
+		cancel()
 		closeVNetChannels(channels)
 		return
 	}
 	manager.channels = channels
+	manager.bindRetryDelay = 0
 	if !manager.recoveryStarted.IsZero() {
 		manager.lastRecovery = time.Since(manager.recoveryStarted)
 		manager.recoveries++
@@ -147,4 +167,58 @@ func (manager *clientVNetManager) openPool(assignment protocol.VNetAssignment) {
 	for _, channel := range channels {
 		manager.waitGroup.Go(func() { manager.readChannel(device, assignment, channel.stream) })
 	}
+}
+// The ticket bounds stream admission as well as binding I/O. A successful
+// channel outlives the ticket and is subsequently owned by the pool.
+func bindVNetChannel(
+	parent context.Context,
+	session transport.ClientSession,
+	binding protocol.BindVNetChannel,
+	deadline time.Time,
+) (transport.Stream, error) {
+	ctx, cancel := context.WithDeadline(parent, deadline)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stream, err := session.OpenDataStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	accepted := false
+	defer func() {
+		if !accepted && stop() {
+			_ = stream.Close()
+		}
+	}()
+	if err := stream.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	if err := protocol.WriteControl(stream, protocol.MessageBindVNetChannel, binding); err != nil {
+		return nil, err
+	}
+	envelope, err := protocol.ReadControl(stream)
+	if err != nil {
+		return nil, err
+	}
+	if envelope.Type != protocol.MessageVNetBindResult {
+		return nil, errors.New("unexpected VNet bind response")
+	}
+	var result protocol.VNetBindResult
+	if err := protocol.DecodePayload(envelope, &result); err != nil {
+		return nil, err
+	}
+	if result.Status != protocol.LinkStatusAccepted || result.PoolGeneration != binding.PoolGeneration ||
+		result.ChannelIndex != binding.ChannelIndex {
+		return nil, errors.New("VNet channel binding was rejected")
+	}
+	if err := stream.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	if !stop() {
+		return nil, ctx.Err()
+	}
+	accepted = true
+	return stream, nil
 }

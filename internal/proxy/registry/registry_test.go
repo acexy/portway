@@ -328,7 +328,7 @@ func TestManagedMirrorGroupAllowsSharedReservationAndBindings(t *testing.T) {
 			clientID, "session-"+clientID, nil,
 			authentication.Context{Mode: authentication.ModeManaged, ClientID: clientID}, 10,
 		)
-		result := manager.SyncAllowEmpty(
+		result := manager.Sync(
 			clientID, "session-"+clientID, "request-"+clientID,
 			SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
 				tcpProxyDeclaration(clientID+"-proxy", port),

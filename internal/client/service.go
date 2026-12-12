@@ -63,12 +63,6 @@ type Service struct {
 	configuration   config.ClientConfig
 	transport       transport.Client
 	identification  protocol.ClientIdentification
-	runtimeMutex    sync.RWMutex
-	runtimeClientID string
-	runtimeProxies  []config.ProxyConfig
-	runtimeForwards []config.ForwardConfig
-	managedMutex    sync.RWMutex
-	managedStatus   protocol.ManagedConfigStatus
 	vnetMutex       sync.Mutex
 	vnetManager     *clientVNetManager
 	vnetPeerRuntime clientVNetPeerRuntime
@@ -76,11 +70,10 @@ type Service struct {
 
 // NewService creates a client service.
 func NewService(logger *logging.Logger, configuration config.ClientConfig) *Service {
+	configuration.Proxies = append([]config.ProxyConfig(nil), configuration.Proxies...)
+	configuration.Forwards = append([]config.ForwardConfig(nil), configuration.Forwards...)
 	return &Service{
-		logger:          logger.WithField("client_id", configuration.Authentication.ClientID),
-		configuration:   configuration,
-		runtimeClientID: configuration.Authentication.ClientID,
-		runtimeProxies:  append([]config.ProxyConfig(nil), configuration.Proxies...),
-		runtimeForwards: append([]config.ForwardConfig(nil), configuration.Forwards...),
+		logger:        logger.WithField("client_id", configuration.Authentication.ClientID),
+		configuration: configuration,
 	}
 }

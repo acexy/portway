@@ -20,13 +20,13 @@ import (
 	"github.com/acexy/portway/internal/session"
 )
 
-type failingManagedActivationExchange struct {
+type testManagedExchange struct {
 	writer     *control.Writer
 	activation protocol.ManagedConfigActivate
 	applied    bool
 }
 
-func (exchange *failingManagedActivationExchange) prepare(
+func (exchange *testManagedExchange) prepare(
 	context.Context,
 	protocol.ManagedConfigPrepare,
 	protocol.ManagedConfigStatus,
@@ -34,7 +34,7 @@ func (exchange *failingManagedActivationExchange) prepare(
 	return nil
 }
 
-func (exchange *failingManagedActivationExchange) activate(
+func (exchange *testManagedExchange) activate(
 	_ context.Context,
 	activation protocol.ManagedConfigActivate,
 ) error {
@@ -45,8 +45,62 @@ func (exchange *failingManagedActivationExchange) activate(
 	return errors.New("activation failed")
 }
 
-func (exchange *failingManagedActivationExchange) controlWriter() *control.Writer {
+func (exchange *testManagedExchange) controlWriter() *control.Writer {
 	return exchange.writer
+}
+
+func TestManagedRolloutReusesContentAcrossRevisions(t *testing.T) {
+	ctx := t.Context()
+	broker := link.NewBroker(ctx)
+	defer broker.Close()
+	registry := proxyregistry.New(ctx, logging.New("test"), "127.0.0.1", broker, true,
+		config.DefaultServer().Proxies.HTTP.HTTPConfig)
+	defer registry.Close()
+	service := &Service{proxyRegistry: registry}
+	var output bytes.Buffer
+	writer := control.NewWriter(&output)
+	auth := authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"}
+	registry.AttachAuthenticated(auth.ClientID, "session", writer, auth, 0)
+	registry.Activate(auth.ClientID, "session")
+	exchange := &testManagedExchange{writer: writer, applied: true}
+
+	// Change the backend, restore it, then bump only the revision.
+	for index, port := range []uint16{8080, 9090, 8080, 8080} {
+		revision := uint64(index + 1)
+		preparation, declarations, err := managedConfigurationPayload(config.ManagedClientConfig{
+			Configuration: config.ManagedConfiguration{
+				Revision: revision,
+				Proxies: []config.ProxyConfig{{
+					Name: "web", Type: protocol.ProxyTypeHTTP,
+					Local: config.EndpointConfig{IP: "127.0.0.1", Port: port},
+					Public: config.ProxyPublicConfig{
+						Domain:  "app.example.com",
+						Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP},
+					},
+				}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := service.applyManagedGeneration(
+			ctx, auth.ClientID, "session", preparation, declarations, auth, exchange, true,
+		); err != nil {
+			t.Fatalf("revision %d: %v", revision, err)
+		}
+		envelope, err := protocol.ReadControl(&output)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var status protocol.ManagedConfigStatus
+		if err := protocol.DecodePayload(envelope, &status); err != nil {
+			t.Fatal(err)
+		}
+		if envelope.Type != protocol.MessageManagedConfigCommitted || status.Revision != revision ||
+			status.Digest != preparation.Digest || !registry.Active(auth.ClientID, "session") {
+			t.Fatalf("revision %d did not commit on the current session", revision)
+		}
+	}
 }
 
 func TestManagedConfigurationRolloutCompletesOnActiveSession(t *testing.T) {
@@ -82,28 +136,19 @@ func TestManagedConfigurationRolloutCompletesOnActiveSession(t *testing.T) {
 		},
 		0,
 	)
-	service.registerManagedSession(
-		"managed-client",
-		"session-one",
-		serverConnection,
-		writer,
+	service.managed.register("managed-client", newManagedSession(
+		"session-one", serverConnection, writer,
 		authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
-	)
+	))
 	defer service.unregisterManagedSession("managed-client", "session-one")
 
 	controlErrors := make(chan error, 1)
 	go func() {
-		_, err := service.serveControlMessages(
-			serverConnection,
-			"managed-client",
-			"session-one",
-			logging.New("test"),
-			writer,
-			[]protocol.Capability{protocol.CapabilityJSONControl},
-			authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
-			false,
-			nil,
-		)
+		_, err := service.serveControlMessages(serverConnection, &controlSession{
+			clientID: "managed-client", sessionID: "session-one", logger: logging.New("test"), writer: writer,
+			capabilities:   []protocol.Capability{protocol.CapabilityJSONControl},
+			authentication: authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
+		}, false, nil)
 		controlErrors <- err
 	}()
 	clientErrors := make(chan error, 1)
@@ -143,16 +188,17 @@ func TestManagedConfigurationRolloutCompletesOnActiveSession(t *testing.T) {
 			clientErrors <- fmt.Errorf("unexpected message %s", envelope.Type)
 			return
 		}
-		clientErrors <- protocol.WriteControl(
-			clientConnection,
-			protocol.MessageManagedConfigApplied,
-			status,
-		)
+		if err := protocol.WriteControl(clientConnection, protocol.MessageManagedConfigApplied, status); err != nil {
+			clientErrors <- err
+			return
+		}
+		clientErrors <- expectManagedStatus(clientConnection, protocol.MessageManagedConfigCommitted, status)
 	}()
 
 	err := service.rolloutManagedConfiguration(
 		ctx,
 		"managed-client",
+		service.managed.get("managed-client"),
 		config.ManagedClientConfig{
 			Authentication: config.ClientAuthenticationConfig{ClientID: "managed-client"},
 			Configuration: config.ManagedConfiguration{
@@ -204,28 +250,19 @@ func TestManagedConfigurationRolloutRejectsMismatchedPreparedStatus(t *testing.T
 		},
 		0,
 	)
-	service.registerManagedSession(
-		"managed-client",
-		"session-one",
-		serverConnection,
-		writer,
+	service.managed.register("managed-client", newManagedSession(
+		"session-one", serverConnection, writer,
 		authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
-	)
+	))
 	defer service.unregisterManagedSession("managed-client", "session-one")
 
 	controlErrors := make(chan error, 1)
 	go func() {
-		_, err := service.serveControlMessages(
-			serverConnection,
-			"managed-client",
-			"session-one",
-			logging.New("test"),
-			writer,
-			[]protocol.Capability{protocol.CapabilityJSONControl},
-			authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
-			false,
-			nil,
-		)
+		_, err := service.serveControlMessages(serverConnection, &controlSession{
+			clientID: "managed-client", sessionID: "session-one", logger: logging.New("test"), writer: writer,
+			capabilities:   []protocol.Capability{protocol.CapabilityJSONControl},
+			authentication: authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
+		}, false, nil)
 		controlErrors <- err
 	}()
 	clientErrors := make(chan error, 1)
@@ -253,6 +290,7 @@ func TestManagedConfigurationRolloutRejectsMismatchedPreparedStatus(t *testing.T
 	err := service.rolloutManagedConfiguration(
 		ctx,
 		"managed-client",
+		service.managed.get("managed-client"),
 		config.ManagedClientConfig{
 			Authentication: config.ClientAuthenticationConfig{ClientID: "managed-client"},
 			Configuration: config.ManagedConfiguration{
@@ -268,6 +306,20 @@ func TestManagedConfigurationRolloutRejectsMismatchedPreparedStatus(t *testing.T
 	}
 	clientConnection.Close()
 	<-controlErrors
+}
+
+func TestManagedRolloutSkipsReplacedSession(t *testing.T) {
+	service := &Service{managed: newManagedCoordinator()}
+	previous := &managedSession{sessionID: "previous"}
+	replacement := &managedSession{sessionID: "replacement"}
+	service.managed.register("client", previous)
+	service.managed.register("client", replacement)
+	if err := service.rolloutManagedConfiguration(t.Context(), "client", previous, config.ManagedClientConfig{}); err != nil {
+		t.Fatal(err)
+	}
+	if service.managed.get("client") != replacement {
+		t.Fatal("stale rollout replaced current session")
+	}
 }
 
 func TestManagedConfigurationActivationFailurePreservesForwardGeneration(t *testing.T) {
@@ -321,7 +373,7 @@ func testManagedFailedGenerationPreservesForward(t *testing.T, applied bool) {
 	if forwardError != nil {
 		t.Fatal(forwardError)
 	}
-	exchange := &failingManagedActivationExchange{writer: writer, applied: applied}
+	exchange := &testManagedExchange{writer: writer, applied: applied}
 	proxies := []protocol.ProxyDeclaration{}
 	expectedError := "activation failed"
 	if applied {
@@ -334,6 +386,7 @@ func testManagedFailedGenerationPreservesForward(t *testing.T, applied bool) {
 		expectedError = "apply managed proxy configuration"
 	}
 	service := &Service{proxyRegistry: proxyRegistry, forwardRegistry: forwardRegistry}
+	proxyRegistry.Activate("managed-client", "session-one")
 	err := service.applyManagedGeneration(
 		ctx,
 		"managed-client",
@@ -353,6 +406,10 @@ func testManagedFailedGenerationPreservesForward(t *testing.T, applied bool) {
 	)
 	if err == nil || !strings.Contains(err.Error(), expectedError) {
 		t.Fatalf("activation failure = %v", err)
+	}
+	proxyRegistry.Activate("managed-client", "session-one")
+	if proxyRegistry.Active("managed-client", "session-one") {
+		t.Fatal("heartbeat reopened visitor admission after failed rollout")
 	}
 	oldOffer := forwardRegistry.Offer(
 		"managed-client",

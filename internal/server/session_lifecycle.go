@@ -67,10 +67,13 @@ func (s *Service) monitorClients(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			// Expiry must observe both the session and proxy ownership handoff.
+			s.authenticationBarrier.Lock()
 			suspendedClients, expiredClients := s.clientRegistry.Sweep(
 				now,
 				controlHeartbeatTimeout,
 			)
+			s.authenticationBarrier.Unlock()
 			for _, suspended := range suspendedClients {
 				if !s.suspendClient(suspended) {
 					continue

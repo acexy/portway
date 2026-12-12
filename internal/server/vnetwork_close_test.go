@@ -85,8 +85,11 @@ func TestVNetGracefulCloseOverTransports(t *testing.T) {
 			result := make(chan error, 1)
 			go func() {
 				defer inbound.Stream.Close()
-				closed, err := service.serveControlMessages(inbound.Stream, "client-one", "session-one",
-					log, writer, []protocol.Capability{protocol.CapabilityVNetIPv4}, inbound.Authentication, false, nil)
+				closed, err := service.serveControlMessages(inbound.Stream, &controlSession{
+					clientID: "client-one", sessionID: "session-one", logger: log, writer: writer,
+					capabilities:   []protocol.Capability{protocol.CapabilityVNetIPv4},
+					authentication: inbound.Authentication,
+				}, false, nil)
 				if err == nil && !closed {
 					err = fmt.Errorf("session did not close gracefully")
 				}

@@ -1,6 +1,9 @@
 package registry
 
-import "github.com/acexy/portway/internal/protocol"
+import (
+	"github.com/acexy/portway/internal/config"
+	"github.com/acexy/portway/internal/protocol"
+)
 
 // SyncStatus identifies the result of an atomic Registry transaction.
 type SyncStatus string
@@ -16,6 +19,8 @@ const (
 type SyncRequest struct {
 	Revision uint64
 	Proxies  []protocol.ProxyDeclaration
+	// Only the server knows which managed backend an idle HTTP link reaches.
+	ManagedHTTPTargets map[string]config.EndpointConfig
 }
 
 // SyncResult reports an atomic Registry transaction result.

@@ -86,6 +86,8 @@ const (
 	MessageManagedConfigActivate MessageType = "managed_config_activate"
 	// MessageManagedConfigApplied confirms activation of a managed configuration.
 	MessageManagedConfigApplied MessageType = "managed_config_applied"
+	// MessageManagedConfigCommitted permits Forward traffic after registry publication.
+	MessageManagedConfigCommitted MessageType = "managed_config_committed"
 	// MessageSyncConfiguration atomically declares complete Proxy and Forward sets.
 	MessageSyncConfiguration MessageType = "sync_configuration"
 	// MessageSyncConfigurationResult reports a complete configuration result.
@@ -240,10 +242,10 @@ func WriteControlWithRequestID(
 	header[4] = CoreVersion
 	header[5] = controlEncodingJSON
 	binary.BigEndian.PutUint32(header[8:], uint32(len(envelopeBytes)))
-	if err := writeAll(writer, header); err != nil {
+	if err := WriteFull(writer, header, io.ErrShortWrite); err != nil {
 		return fmt.Errorf("write control header: %w", err)
 	}
-	if err := writeAll(writer, envelopeBytes); err != nil {
+	if err := WriteFull(writer, envelopeBytes, io.ErrShortWrite); err != nil {
 		return fmt.Errorf("write control payload: %w", err)
 	}
 	return nil
@@ -385,20 +387,6 @@ func DecodePayload(envelope Envelope, destination any) error {
 			envelope.Type,
 			err,
 		)
-	}
-	return nil
-}
-
-func writeAll(writer io.Writer, data []byte) error {
-	for len(data) > 0 {
-		written, err := writer.Write(data)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-		data = data[written:]
 	}
 	return nil
 }

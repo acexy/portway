@@ -234,9 +234,7 @@ func BenchmarkHTTPProxyEndToEnd(b *testing.B) {
 	disableBenchmarkLogging()
 	for _, transportType := range []transport.Type{transport.TypeTCP, transport.TypeQUIC} {
 		b.Run(string(transportType), func(b *testing.B) {
-			backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-				_, _ = io.Copy(writer, request.Body)
-			}))
+			backend := httptest.NewServer(http.HandlerFunc(benchmarkEcho))
 			b.Cleanup(backend.Close)
 			backendAddress := backend.Listener.Addr().(*net.TCPAddr)
 			httpAddress := reserveTCPAddress(b)
@@ -260,9 +258,7 @@ func BenchmarkHTTPProxyEndToEnd(b *testing.B) {
 
 func BenchmarkHTTPSProxyEndToEnd(b *testing.B) {
 	disableBenchmarkLogging()
-	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		_, _ = io.Copy(writer, request.Body)
-	}))
+	backend := httptest.NewServer(http.HandlerFunc(benchmarkEcho))
 	b.Cleanup(backend.Close)
 	backendAddress := backend.Listener.Addr().(*net.TCPAddr)
 	httpsAddress := reserveTCPAddress(b)
@@ -352,34 +348,73 @@ func startBenchmarkServices(
 	})
 }
 
+func benchmarkEcho(writer http.ResponseWriter, request *http.Request) {
+	// Finish reading the bounded HTTP/1 request before starting the response.
+	// Otherwise net/http can drain the remainder after the first response write.
+	if request.ContentLength < 0 || request.ContentLength > 32*1024 {
+		http.Error(writer, "invalid echo length", http.StatusBadRequest)
+		return
+	}
+	body := make([]byte, int(request.ContentLength))
+	if _, err := io.ReadFull(request.Body, body); err != nil {
+		http.Error(writer, "incomplete echo", http.StatusBadRequest)
+		return
+	}
+	_, _ = writer.Write(body)
+}
+
+func TestBenchmarkEchoPayload(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(benchmarkEcho))
+	defer backend.Close()
+	for _, size := range []int{1024, 32 * 1024} {
+		payload := bytes.Repeat([]byte("h"), size)
+		response, err := backend.Client().Post(backend.URL, "application/octet-stream", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil || response.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
+			t.Errorf("direct backend %d bytes: status=%d response=%d err=%v", size, response.StatusCode, len(body), err)
+		}
+	}
+}
+
+// Each load worker owns its response buffer and performs one request at a time.
+func benchmarkEchoRequest(client *http.Client, url, host string, size int) func() error {
+	payload := bytes.Repeat([]byte("h"), size)
+	body := make([]byte, size)
+	return func() error {
+		request, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+		if err != nil {
+			return err
+		}
+		request.Host = host
+		response, err := client.Do(request)
+		if err != nil {
+			return err
+		}
+		n, readErr := io.ReadFull(response.Body, body)
+		extra, drainErr := io.Copy(io.Discard, response.Body)
+		closeErr := response.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("HTTP echo status %d after %d of %d bytes: %w", response.StatusCode, n, size, readErr)
+		}
+		if drainErr != nil {
+			return drainErr
+		}
+		if response.StatusCode != http.StatusOK || extra != 0 || !bytes.Equal(body, payload) {
+			return fmt.Errorf("HTTP echo mismatch: status %d, expected %d bytes, got %d", response.StatusCode, size, int64(n)+extra)
+		}
+		return closeErr
+	}
+}
+
 func benchmarkHTTPPayloads(b *testing.B, address string, host string, httpClient *http.Client) {
 	b.Cleanup(func() { httpClient.CloseIdleConnections() })
 	for _, payloadSize := range []int{1024, 32 * 1024} {
 		b.Run(benchmarkPayloadName(payloadSize), func(b *testing.B) {
-			payload := bytes.Repeat([]byte("h"), payloadSize)
-			doHTTPRequest := func() error {
-				request, err := http.NewRequest(http.MethodPost, address+"/benchmark", bytes.NewReader(payload))
-				if err != nil {
-					return err
-				}
-				request.Host = host
-				response, err := httpClient.Do(request)
-				if err != nil {
-					return err
-				}
-				_, copyError := io.Copy(io.Discard, response.Body)
-				closeError := response.Body.Close()
-				if copyError != nil {
-					return copyError
-				}
-				if closeError != nil {
-					return closeError
-				}
-				if response.StatusCode != http.StatusOK {
-					return fmt.Errorf("unexpected HTTP status %d", response.StatusCode)
-				}
-				return nil
-			}
+			doHTTPRequest := benchmarkEchoRequest(httpClient, address+"/benchmark", host, payloadSize)
 			warmHTTPProxy(b, doHTTPRequest)
 			b.ReportAllocs()
 			b.SetBytes(int64(payloadSize * 2))

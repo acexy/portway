@@ -43,12 +43,21 @@ type Destination struct {
 	ClientID         string
 	VirtualIP        netip.Addr
 	ChannelIndex     uint8
+	source           *nodeGeneration
+	target           *nodeGeneration
+}
+
+// Queued packets retain only the two generations they depend on. The router
+// lock protects revocation; a reconnect can never revive an old generation.
+type nodeGeneration struct {
+	revoked bool
 }
 
 type endpointPolicy struct {
-	clientID string
-	tcp      []config.PortRange
-	udp      []config.PortRange
+	clientID   string
+	generation *nodeGeneration
+	tcp        []config.PortRange
+	udp        []config.PortRange
 }
 
 type routingPolicy struct {
@@ -140,7 +149,10 @@ func (router *Router) RemoveClient(clientID string) {
 	if !exists {
 		return
 	}
-	router.policyGeneration++
+	node := router.policy.byIP[clientIP]
+	node.generation.revoked = true
+	node.generation = &nodeGeneration{}
+	router.policy.byIP[clientIP] = node
 	address := clientIP.As4()
 	for key := range router.flows {
 		if key.FirstIP == address || key.SecondIP == address {
@@ -288,7 +300,12 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 	} else {
 		router.flows[key] = state
 	}
-	destination := Destination{VirtualIP: flow.DestinationIP, ChannelIndex: state.channelIndex, PolicyGeneration: router.policyGeneration}
+	destination := Destination{
+		VirtualIP: flow.DestinationIP, ChannelIndex: state.channelIndex,
+		PolicyGeneration: router.policyGeneration,
+		source:           router.policy.byIP[flow.SourceIP].generation,
+		target:           target.generation,
+	}
 	if flow.DestinationIP == router.policy.serverIP {
 		destination.Kind = DestinationServer
 	} else {
@@ -298,11 +315,13 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 	return destination, nil
 }
 
-// IsCurrent rejects queued packets authorized before a policy publication.
+// IsCurrent rejects stale policy decisions and packets involving retired nodes.
 func (router *Router) IsCurrent(destination Destination) bool {
 	router.mutex.Lock()
 	defer router.mutex.Unlock()
-	return router.policy.enabled && router.policyGeneration == destination.PolicyGeneration
+	return router.policy.enabled && router.policyGeneration == destination.PolicyGeneration &&
+		destination.source != nil && !destination.source.revoked &&
+		destination.target != nil && !destination.target.revoked
 }
 
 func (router *Router) removeExpiredLocked(now time.Time) {
@@ -381,9 +400,10 @@ func buildRoutingPolicy(configuration config.VirtualNetworkConfig) (routingPolic
 
 func newEndpointPolicy(clientID string, ports config.VNetPortPermissions) endpointPolicy {
 	return endpointPolicy{
-		clientID: clientID,
-		tcp:      append([]config.PortRange(nil), ports.TCP.PortRanges...),
-		udp:      append([]config.PortRange(nil), ports.UDP.PortRanges...),
+		clientID:   clientID,
+		generation: &nodeGeneration{},
+		tcp:        append([]config.PortRange(nil), ports.TCP.PortRanges...),
+		udp:        append([]config.PortRange(nil), ports.UDP.PortRanges...),
 	}
 }
 

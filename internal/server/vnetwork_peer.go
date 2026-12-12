@@ -367,6 +367,10 @@ func (runtime *serverVNetRuntime) revokeAllPeers(reason string) {
 func (runtime *serverVNetRuntime) revokePeers(clientID, reason string) {
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
+	runtime.revokePeersLocked(clientID, reason)
+}
+
+func (runtime *serverVNetRuntime) revokePeersLocked(clientID, reason string) {
 	pairs := make([]*serverVNetPeerPair, 0)
 	for key, pair := range runtime.peerPairs {
 		if clientID == "" || pair.firstID == clientID || pair.secondID == clientID {

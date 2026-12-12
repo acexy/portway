@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/netretry"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/security/ipfilter"
 	"github.com/acexy/portway/internal/transport"
@@ -75,7 +76,7 @@ func NewServer(
 
 func (server *Server) acceptLoop() {
 	for {
-		connection, err := server.listener.Accept()
+		connection, err := netretry.Accept(server.context, server.listener)
 		if err != nil {
 			if server.context.Err() == nil && !errors.Is(err, net.ErrClosed) {
 				server.publish(acceptResult{err: fmt.Errorf("accept client connection: %w", err)})

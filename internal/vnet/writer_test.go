@@ -1,6 +1,7 @@
 package vnet
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -8,6 +9,40 @@ import (
 	"testing"
 	"time"
 )
+
+type frameRecordingConnection struct {
+	net.Conn
+	output bytes.Buffer
+	writes int
+	limit  int
+}
+
+func (connection *frameRecordingConnection) Write(data []byte) (int, error) {
+	connection.writes++
+	return connection.output.Write(data[:min(len(data), connection.limit)])
+}
+
+func TestPacketWriterCoalescesAndResumesShortWrites(t *testing.T) {
+	for _, limit := range []int{1284, 3} {
+		local, peer := net.Pipe()
+		connection := &frameRecordingConnection{Conn: local, limit: limit}
+		writer := NewPacketWriter(t.Context(), connection, 1280, time.Second)
+		for _, payload := range [][]byte{bytes.Repeat([]byte{1}, 1280), {2}} {
+			if err := writer.Send(payload); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadPacket(&connection.output, 1280)
+			if err != nil || !bytes.Equal(got, payload) || connection.output.Len() != 0 {
+				t.Fatalf("invalid packet after buffer reuse: %v", err)
+			}
+		}
+		if limit == 1284 && connection.writes != 2 {
+			t.Fatalf("expected one write per frame, got %d", connection.writes)
+		}
+		local.Close()
+		peer.Close()
+	}
+}
 
 func TestPacketWriterBoundsQueueWait(t *testing.T) {
 	connection, peer := net.Pipe()
