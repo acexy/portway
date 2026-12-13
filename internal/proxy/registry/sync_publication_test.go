@@ -164,7 +164,11 @@ func TestNewEndpointRechecksMirrorMembershipAtCommit(t *testing.T) {
 		t.Run(string(kind), func(t *testing.T) {
 			manager := newTestTCPProxyManager(t)
 			manager.Attach("client", "session", nil)
-			port := uint16(reserveTCPAddress(t).Port)
+			reservePort := reserveTCPPort
+			if kind == protocol.ProxyTypeUDP {
+				reservePort = reserveUDPPort
+			}
+			port := reservePort(t)
 			declaration := protocol.ProxyDeclaration{Name: "test", Type: kind, RemotePort: port}
 			plan := syncCommitPreparation{
 				clientID: "client", sessionID: "session", requestID: "request",

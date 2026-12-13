@@ -858,7 +858,7 @@ func TestUDPProxySyncKeepsOldStateWhenNewEndpointConflicts(t *testing.T) {
 func TestTCPAndUDPProxiesMayShareNumericPort(t *testing.T) {
 	manager := newTestTCPProxyManager(t)
 	manager.Attach("client-one", "session-one", nil)
-	ports, result := syncWithAvailablePorts(t, 1, reserveTCPPort, func(ports []uint16) SyncResult {
+	ports, result := syncWithAvailablePorts(t, 1, reserveTCPAndUDPPort, func(ports []uint16) SyncResult {
 		return manager.Sync("client-one", "session-one", "request-one", SyncRequest{
 			Revision: 1,
 			Proxies: []protocol.ProxyDeclaration{
@@ -984,6 +984,31 @@ func reserveUDPAddress(t *testing.T) *net.UDPAddr {
 
 func reserveUDPPort(t *testing.T) uint16 {
 	return uint16(reserveUDPAddress(t).Port)
+}
+
+func reserveTCPAndUDPPort(t *testing.T) uint16 {
+	t.Helper()
+	var lastErr error
+	for range 8 {
+		packet, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep rejected UDP ports bound so the OS cannot select them again.
+		defer packet.Close()
+		address := packet.LocalAddr().(*net.UDPAddr)
+		listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: address.IP, Port: address.Port})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return uint16(address.Port)
+	}
+	t.Fatalf("no loopback port available for both TCP and UDP: %v", lastErr)
+	return 0
 }
 
 func syncWithAvailablePorts(
