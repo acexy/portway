@@ -30,6 +30,8 @@ type Registry struct {
 	mutex                 sync.Mutex
 	registrationMutex     sync.Mutex
 	tcpRetirements        sync.WaitGroup
+	mirrorVisitors        sync.WaitGroup
+	mirrorSessionCount    int
 	clients               map[string]*clientState
 	endpoints             map[uint16]*proxytcp.Endpoint
 	endpointBindings      map[uint16]*tcpProxyBinding
@@ -57,6 +59,8 @@ type Registry struct {
 type clientState struct {
 	sessionID          string
 	active             bool
+	suspended          bool
+	rolloutPending     bool
 	writer             *control.Writer
 	revision           uint64
 	fingerprint        [sha256.Size]byte
@@ -143,6 +147,7 @@ type tcpProxyBinding struct {
 
 type httpProxyBinding struct {
 	manager     *Registry
+	localTarget config.EndpointConfig
 	clientID    string
 	sessionID   string
 	bindingID   string
@@ -294,9 +299,22 @@ func (manager *Registry) AttachAuthenticated(
 	authenticationContext authentication.Context,
 	maxActiveLinks int,
 ) {
+	manager.TransferSession(clientID, sessionID, writer, authenticationContext, maxActiveLinks)()
+}
+
+// TransferSession publishes the inactive owner before Hello. Run the returned
+// cleanup outside the registration barrier, before accepting new traffic.
+func (manager *Registry) TransferSession(
+	clientID string,
+	sessionID string,
+	writer *control.Writer,
+	authenticationContext authentication.Context,
+	maxActiveLinks int,
+) func() {
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
 
+	retire := func() {}
 	state, exists := manager.clients[clientID]
 	if !exists {
 		state = &clientState{
@@ -306,9 +324,13 @@ func (manager *Registry) AttachAuthenticated(
 			requestCache: make(map[string]cachedSyncRequest),
 		}
 		manager.clients[clientID] = state
+	} else if state.sessionID != sessionID {
+		retire = manager.suspendLocked(clientID, state)
 	}
 	state.sessionID = sessionID
 	state.active = false
+	state.suspended = false
+	state.rolloutPending = false
 	state.writer = writer
 	state.revision = 0
 	state.fingerprint = [sha256.Size]byte{}
@@ -318,4 +340,5 @@ func (manager *Registry) AttachAuthenticated(
 	state.requestOrder = nil
 	state.authentication = authenticationContext
 	state.maxActiveLinks = maxActiveLinks
+	return retire
 }

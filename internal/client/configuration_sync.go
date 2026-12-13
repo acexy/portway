@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"net"
 
-	"github.com/acexy/golang-toolkit/util/coll"
-
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/protocol"
@@ -16,22 +14,15 @@ func (s *Service) syncConfiguration(
 	connection net.Conn,
 	writer *control.Writer,
 ) (protocol.SyncConfigurationResult, error) {
-	requestID, err := newRequestID()
+	requestID, err := control.NewID()
 	if err != nil {
 		return protocol.SyncConfigurationResult{}, err
 	}
-	proxies := coll.SliceCollect(s.runtimeProxySnapshot(), config.ProxyDeclaration)
-	forwards := coll.SliceCollect(s.runtimeForwardSnapshot(), config.ForwardDeclaration)
-	if proxies == nil {
-		proxies = []protocol.ProxyDeclaration{}
-	}
-	if forwards == nil {
-		forwards = []protocol.ForwardDeclaration{}
-	}
+	request := config.ConfigurationDeclaration(1, s.configuration.Proxies, s.configuration.Forwards)
 	if err := writer.WriteRequest(
 		protocol.MessageSyncConfiguration,
 		requestID,
-		protocol.SyncConfiguration{Revision: 1, Proxies: proxies, Forwards: forwards},
+		request,
 	); err != nil {
 		return protocol.SyncConfigurationResult{}, err
 	}
@@ -51,7 +42,7 @@ func (s *Service) syncConfiguration(
 	if err := protocol.DecodePayload(envelope, &result); err != nil {
 		return protocol.SyncConfigurationResult{}, classifyControlProtocolError(err)
 	}
-	if result.Revision != 1 {
+	if result.Revision != request.Revision {
 		return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: unexpected configuration revision", transport.ErrProtocol)
 	}
 	switch result.Status {

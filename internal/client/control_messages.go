@@ -1,0 +1,137 @@
+package client
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/acexy/portway/internal/protocol"
+	"github.com/acexy/portway/internal/transport"
+)
+
+func (session *controlSession) dispatch(ctx context.Context, envelope protocol.Envelope) error {
+	switch envelope.Type {
+	case protocol.MessageSessionError:
+		return decodeRemoteSessionError(envelope)
+	case protocol.MessageOpenLink:
+		var request protocol.OpenLink
+		if err := protocol.DecodePayload(envelope, &request); err != nil {
+			return classifyControlProtocolError(err)
+		}
+		session.links.open(request)
+		session.logger.WithField("link_id", request.LinkID).Trace(
+			"open link received",
+		)
+	case protocol.MessageCancelLink:
+		var cancellation protocol.CancelLink
+		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
+			return classifyControlProtocolError(err)
+		}
+		session.links.cancelLink(cancellation.LinkID)
+	case protocol.MessageForwardLinkOffer, protocol.MessageForwardBindingRevoked,
+		protocol.MessageForwardBindingActivated, protocol.MessageCancelForwardLink:
+		return session.handleForward(envelope)
+	case protocol.MessageVNetAssignment, protocol.MessageVNetActivate, protocol.MessageOpenVNetChannel,
+		protocol.MessageVNetDeactivate, protocol.MessageVNetPeerOffer, protocol.MessageVNetPeerActivate, protocol.MessageVNetPeerRevoke:
+		return session.handleVNet(envelope)
+	case protocol.MessageManagedConfigCommitted:
+		if session.commitTimeout == nil || session.forwards == nil || session.pending != nil {
+			return fmt.Errorf("%w: unexpected managed configuration commit", transport.ErrProtocol)
+		}
+		session.commitTimeout = nil
+		return session.commitManaged(envelope)
+	case protocol.MessageManagedConfigPrepare, protocol.MessageManagedConfigActivate:
+		if envelope.Type == protocol.MessageManagedConfigPrepare && session.commitTimeout != nil {
+			return fmt.Errorf("%w: managed preparation before commit", transport.ErrProtocol)
+		}
+		activating := envelope.Type == protocol.MessageManagedConfigActivate && session.pending != nil
+		if err := session.handleManaged(ctx, envelope); err != nil {
+			return err
+		}
+		// A duplicate activation is acknowledged without extending the deadline.
+		if activating {
+			session.commitTimeout = time.After(controlHelloTimeout)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported control message %q", transport.ErrProtocol, envelope.Type)
+	}
+	return nil
+}
+
+func (session *controlSession) handleForward(envelope protocol.Envelope) error {
+	if session.forwards == nil {
+		return fmt.Errorf("%w: unexpected Forward message %s", transport.ErrProtocol, envelope.Type)
+	}
+	switch envelope.Type {
+	case protocol.MessageForwardLinkOffer:
+		var offer protocol.ForwardLinkOffer
+		if err := protocol.DecodePayload(envelope, &offer); err != nil {
+			return classifyControlProtocolError(err)
+		}
+		session.forwards.deliverOffer(offer)
+	case protocol.MessageForwardBindingRevoked:
+		var revocation protocol.ForwardBindingRevoked
+		if err := protocol.DecodePayload(envelope, &revocation); err != nil {
+			return classifyControlProtocolError(err)
+		}
+		session.forwards.revoke(revocation)
+	case protocol.MessageForwardBindingActivated:
+		var activation protocol.ForwardBindingActivated
+		if err := protocol.DecodePayload(envelope, &activation); err != nil {
+			return classifyControlProtocolError(err)
+		}
+		if err := session.forwards.activate(activation); err != nil {
+			return fmt.Errorf("activate Forward: %w", err)
+		}
+	case protocol.MessageCancelForwardLink:
+		var cancellation protocol.CancelForwardLink
+		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
+			return classifyControlProtocolError(err)
+		}
+		session.forwards.cancelLink(cancellation.LinkID)
+	}
+	return nil
+}
+
+func handlePayload[T any](envelope protocol.Envelope, handle func(T) error) error {
+	var payload T
+	if err := protocol.DecodePayload(envelope, &payload); err != nil {
+		return classifyControlProtocolError(err)
+	}
+	return handle(payload)
+}
+
+func (session *controlSession) handleVNet(envelope protocol.Envelope) error {
+	manager := session.vnet
+	if manager == nil {
+		return fmt.Errorf("%w: unexpected VNet message %s", transport.ErrProtocol, envelope.Type)
+	}
+	switch envelope.Type {
+	case protocol.MessageVNetAssignment:
+		return handlePayload(envelope, manager.applyAssignment)
+	case protocol.MessageVNetActivate:
+		return handlePayload(envelope, manager.activate)
+	case protocol.MessageOpenVNetChannel:
+		return handlePayload(envelope, manager.offer)
+	case protocol.MessageVNetDeactivate:
+		return handlePayload(envelope, manager.deactivate)
+	}
+	if !session.peerNegotiated {
+		return fmt.Errorf("%w: unexpected VNet peer message %s", transport.ErrProtocol, envelope.Type)
+	}
+	var err error
+	switch envelope.Type {
+	case protocol.MessageVNetPeerOffer:
+		err = handlePayload(envelope, manager.peerOffer)
+	case protocol.MessageVNetPeerActivate:
+		err = handlePayload(envelope, manager.peerActivate)
+	case protocol.MessageVNetPeerRevoke:
+		return handlePayload(envelope, func(message protocol.VNetPeerRevoke) error { manager.peerRevoke(message); return nil })
+	default:
+		return fmt.Errorf("%w: unsupported VNet message %s", transport.ErrProtocol, envelope.Type)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", transport.ErrProtocol, err)
+	}
+	return nil
+}

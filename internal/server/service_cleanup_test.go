@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,4 +50,26 @@ func TestStartupFailureReleasesSessionContext(t *testing.T) {
 	if remaining := parent.registrations.Load(); remaining != 0 {
 		t.Fatalf("startup failure retained %d parent cancellation registrations", remaining)
 	}
+}
+
+func TestOperationsStartupFailureReleasesPublicListener(t *testing.T) {
+	configuration := config.DefaultServer()
+	configuration.Transport.ListenAddress = "127.0.0.1:0"
+	token := strings.Repeat("x", 40)
+	configuration.Authentication.SharedToken = &token
+	address := reserveTCPAddress(t).String()
+	configuration.Proxies.HTTP.ListenAddress = address
+	configuration.Operations.ListenAddress = "invalid-listen-address"
+	service := NewService(logging.New("startup-cleanup-test"), configuration)
+	if err := service.Run(t.Context()); err == nil || !strings.Contains(err.Error(), "listen for operations requests") {
+		t.Fatalf("expected operations startup failure, got %v", err)
+	}
+	if service.ready.Load() {
+		t.Fatal("failed server reported readiness")
+	}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("public listener retained after failure: %v", err)
+	}
+	listener.Close()
 }

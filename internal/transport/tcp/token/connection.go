@@ -11,6 +11,7 @@ import (
 	"net"
 	"sync"
 
+	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
 )
 
@@ -189,7 +190,7 @@ func (connection *secureConnection) writeRecord(plaintext []byte) error {
 	connection.writeBuffer = connection.writeAEAD.Seal(
 		header, nonce[:], plaintext, header,
 	)
-	if err := writeFull(connection.Conn, connection.writeBuffer); err != nil {
+	if err := protocol.WriteFull(connection.Conn, connection.writeBuffer, io.ErrShortWrite); err != nil {
 		return err
 	}
 	connection.writeSequence++

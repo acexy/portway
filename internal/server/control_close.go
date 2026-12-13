@@ -10,7 +10,7 @@ import (
 
 const controlCloseDeliveryTimeout = 2 * time.Second
 
-// finishControlSession preserves delivery of the already-written close_ack.
+// finishControlSession preserves delivery of a final CloseAck or SessionError.
 // The connection owner still performs the full Close when this bounded wait ends.
 func finishControlSession(connection transport.Stream) error {
 	if err := connection.SetReadDeadline(time.Now().Add(controlCloseDeliveryTimeout)); err != nil {

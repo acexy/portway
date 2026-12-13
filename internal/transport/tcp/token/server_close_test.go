@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/protocol"
@@ -81,4 +83,32 @@ func TestServerClosePreservesTransferredStreamOwnership(t *testing.T) {
 	if _, err := io.ReadFull(inbound.Stream, payload); err != nil || payload[0] != 'x' {
 		t.Fatalf("transferred stream lost ownership: payload=%q error=%v", payload, err)
 	}
+}
+type failingAcceptListener struct {
+	net.Listener
+	failures chan error
+}
+
+func (listener failingAcceptListener) Accept() (net.Conn, error) {
+	return nil, <-listener.failures
+}
+
+func TestAcceptLoopRetriesResourceExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failures := make(chan error, 3)
+		server := &Server{
+			context: t.Context(), listener: failingAcceptListener{failures: failures},
+			results: make(chan acceptResult, 3),
+		}
+		failures <- &net.OpError{Op: "accept", Err: syscall.EMFILE}
+		failures <- syscall.ENOBUFS
+		permanent := errors.New("listener failed")
+		failures <- permanent
+		start := time.Now()
+		go server.acceptLoop()
+		_, err := server.Accept(t.Context())
+		if !errors.Is(err, permanent) || time.Since(start) != 15*time.Millisecond {
+			t.Fatalf("accept returned %v after %v", err, time.Since(start))
+		}
+	})
 }

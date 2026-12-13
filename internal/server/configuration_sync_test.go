@@ -52,8 +52,8 @@ func TestConfigurationRejectsForwardBoundaryBeforeRegistryWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			var output bytes.Buffer
-			_, err = service.synchronizeConfiguration(&configurationSyncSession{
-				clientID: "client", sessionID: "session", mode: test.mode, writer: control.NewWriter(&output),
+			_, err = service.synchronizeConfiguration(&controlSession{
+				clientID: "client", sessionID: "session", authentication: authentication.Context{Mode: test.mode}, writer: control.NewWriter(&output),
 				capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityTCPForward, protocol.CapabilityUDPForward},
 			}, protocol.Envelope{RequestID: "request", Payload: payload})
 			if !errors.Is(err, errProxyRegistrationRejected) {
@@ -93,9 +93,9 @@ func TestSynchronizeConfigurationReplaysCompleteResultBeforeRegistryWork(t *test
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	result, err := service.synchronizeConfiguration(&configurationSyncSession{
-		applied: applied,
-		clientID: "client", sessionID: "session", mode: authentication.ModeShared,
+	result, err := service.synchronizeConfiguration(&controlSession{
+		applied:  applied,
+		clientID: "client", sessionID: "session", authentication: authentication.Context{Mode: authentication.ModeShared},
 		writer: control.NewWriter(&output),
 	}, protocol.Envelope{RequestID: "request_two", Payload: payload})
 	if err != nil || !reflect.DeepEqual(result, expected) {
@@ -120,8 +120,8 @@ func TestSynchronizeConfigurationRejectsUnnegotiatedForwardBeforeRegistryWork(t 
 	}
 	var output bytes.Buffer
 	service := &Service{}
-	_, err = service.synchronizeConfiguration(&configurationSyncSession{
-		clientID: "client", sessionID: "session", mode: authentication.ModeShared,
+	_, err = service.synchronizeConfiguration(&controlSession{
+		clientID: "client", sessionID: "session", authentication: authentication.Context{Mode: authentication.ModeShared},
 		writer: control.NewWriter(&output),
 	}, protocol.Envelope{RequestID: "request_one", Payload: payload})
 	if !errors.Is(err, errProxyRegistrationRejected) {
@@ -159,7 +159,7 @@ func TestConfigurationSyncRejectsIncompleteDeclaration(t *testing.T) {
 		{Revision: 1, Proxies: []protocol.ProxyDeclaration{}, Forwards: []protocol.ForwardDeclaration{}},
 		{Proxies: []protocol.ProxyDeclaration{valid}, Forwards: []protocol.ForwardDeclaration{}},
 	} {
-		var session configurationSyncSession
+		var session controlSession
 		if _, rejection := session.checkDeclaration("request", request); rejection == nil || rejection.Code != "invalid_request" {
 			t.Fatalf("invalid declaration accepted: %+v", request)
 		}
@@ -173,7 +173,7 @@ func (writer configurationRejectionFailWriter) Write([]byte) (int, error) { retu
 func TestConfigurationRejectionPreservesWriteFailure(t *testing.T) {
 	writeError := errors.New("response write failed")
 	service := &Service{}
-	_, err := service.rejectConfigurationSync(&configurationSyncSession{
+	_, err := service.rejectConfigurationSync(&controlSession{
 		writer: control.NewWriter(configurationRejectionFailWriter{err: writeError}),
 	}, "request_one", 7, invalidConfigurationRequest("rejected"))
 	if !errors.Is(err, writeError) {
@@ -185,7 +185,7 @@ func TestConfigurationRejectionPreservesResponse(t *testing.T) {
 	var output bytes.Buffer
 	service := &Service{}
 	rejection := invalidConfigurationRequest("rejected")
-	_, err := service.rejectConfigurationSync(&configurationSyncSession{
+	_, err := service.rejectConfigurationSync(&controlSession{
 		writer: control.NewWriter(&output),
 	}, "request_one", 7, rejection)
 	if !errors.Is(err, errProxyRegistrationRejected) {
@@ -231,8 +231,8 @@ func TestClosedRegistryConfigurationRejectionsAreRetryable(t *testing.T) {
 				t.Fatal(err)
 			}
 			var output bytes.Buffer
-			session := configurationSyncSession{
-				clientID: "client", sessionID: "session", mode: authentication.ModeShared,
+			session := controlSession{
+				clientID: "client", sessionID: "session", authentication: authentication.Context{Mode: authentication.ModeShared},
 				writer: control.NewWriter(&output), capabilities: []protocol.Capability{protocol.CapabilityTCP},
 			}
 			_, err = service.synchronizeConfiguration(&session, protocol.Envelope{RequestID: "request", Payload: payload})

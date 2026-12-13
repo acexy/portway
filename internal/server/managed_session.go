@@ -22,12 +22,13 @@ func (s *Service) applyManagedConfiguration(
 	writer *control.Writer,
 	clientConfiguration config.ManagedClientConfig,
 	authenticationContext authentication.Context,
-) error {
+) (protocol.ManagedConfigStatus, error) {
 	preparation, declarations, err := managedConfigurationPayload(clientConfiguration)
 	if err != nil {
-		return fmt.Errorf("build managed configuration: %w", err)
+		return protocol.ManagedConfigStatus{}, fmt.Errorf("build managed configuration: %w", err)
 	}
-	return s.applyManagedGeneration(
+	status := protocol.ManagedConfigStatus{Revision: preparation.Revision, Digest: preparation.Digest}
+	return status, s.applyManagedGeneration(
 		ctx,
 		clientID,
 		sessionID,
@@ -61,21 +62,20 @@ func expectManagedStatus(
 	return nil
 }
 
-func (s *Service) registerManagedSession(
-	clientID string,
+func newManagedSession(
 	sessionID string,
 	connection net.Conn,
 	writer *control.Writer,
 	authenticationContext authentication.Context,
-) {
-	s.managed.register(clientID, &managedSession{
+) *managedSession {
+	return &managedSession{
 		sessionID:      sessionID,
 		connection:     connection,
 		writer:         writer,
 		prepared:       make(chan protocol.ManagedConfigStatus, 1),
 		applied:        make(chan protocol.ManagedConfigStatus, 1),
 		authentication: authenticationContext,
-	})
+	}
 }
 
 func (s *Service) unregisterManagedSession(clientID string, sessionID string) {
@@ -94,7 +94,8 @@ func (s *Service) publishManagedStatus(
 func managedConfigurationPayload(
 	clientConfiguration config.ManagedClientConfig,
 ) (protocol.ManagedConfigPrepare, protocol.SyncConfiguration, error) {
-	managedProxies := coll.SliceCollect(clientConfiguration.Configuration.Proxies, func(proxyConfiguration config.ProxyConfig) protocol.ManagedProxy {
+	configuration := clientConfiguration.Configuration
+	managedProxies := coll.SliceCollect(configuration.Proxies, func(proxyConfiguration config.ProxyConfig) protocol.ManagedProxy {
 		return protocol.ManagedProxy{
 			Name:       proxyConfiguration.Name,
 			Type:       proxyConfiguration.Type,
@@ -108,50 +109,43 @@ func managedConfigurationPayload(
 			),
 		}
 	})
-	declarations := coll.SliceCollect(clientConfiguration.Configuration.Proxies, config.ProxyDeclaration)
-	managedForwards := coll.SliceCollect(clientConfiguration.Configuration.Forwards, func(forward config.ForwardConfig) protocol.ManagedForward {
+	managedForwards := coll.SliceCollect(configuration.Forwards, func(forward config.ForwardConfig) protocol.ManagedForward {
 		return protocol.ManagedForward{
 			Name: forward.Name, Type: forward.Type,
 			ListenIP: forward.Listen.IP, ListenPort: forward.Listen.Port,
 			TargetIP: forward.Target.IP, TargetPort: forward.Target.Port,
 		}
 	})
-	forwardDeclarations := coll.SliceCollect(clientConfiguration.Configuration.Forwards, config.ForwardDeclaration)
+	declarations := config.ConfigurationDeclaration(configuration.Revision, configuration.Proxies, configuration.Forwards)
 	if managedProxies == nil {
 		managedProxies = []protocol.ManagedProxy{}
-		declarations = []protocol.ProxyDeclaration{}
 	}
 	if managedForwards == nil {
 		managedForwards = []protocol.ManagedForward{}
-		forwardDeclarations = []protocol.ForwardDeclaration{}
 	}
 	digest, err := protocol.ManagedConfigurationDigest(managedProxies, managedForwards)
 	if err != nil {
 		return protocol.ManagedConfigPrepare{}, protocol.SyncConfiguration{}, err
 	}
 	return protocol.ManagedConfigPrepare{
-		Revision: clientConfiguration.Configuration.Revision,
+		Revision: configuration.Revision,
 		Digest:   digest,
 		Proxies:  managedProxies,
 		Forwards: managedForwards,
-	}, protocol.SyncConfiguration{
-		Revision: clientConfiguration.Configuration.Revision,
-		Proxies:  declarations,
-		Forwards: forwardDeclarations,
-	}, nil
+	}, declarations, nil
 }
 
 func (s *Service) rolloutManagedConfiguration(
 	ctx context.Context,
 	clientID string,
+	current *managedSession,
 	configuration config.ManagedClientConfig,
 ) error {
-	current := s.managed.get(clientID)
-	if current == nil {
-		return nil
-	}
 	current.mutex.Lock()
 	defer current.mutex.Unlock()
+	if s.managed.get(clientID) != current {
+		return nil
+	}
 
 	preparation, declarations, err := managedConfigurationPayload(configuration)
 	if err != nil {

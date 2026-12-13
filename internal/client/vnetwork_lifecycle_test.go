@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -528,6 +529,91 @@ func TestVNetAssignmentRequestsElevationOnlyWhenEnabled(t *testing.T) {
 			if enabled && calls != 1 || !enabled && calls != 0 {
 				t.Fatalf("unexpected preparation calls: %d", calls)
 			}
+		})
+	}
+}
+func TestVNetTicketExpiryOnlyRetiresCandidate(t *testing.T) {
+	for _, expired := range []bool{true, false} {
+		t.Run(fmt.Sprintf("expired_on_arrival_%t", expired), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				device := &countingVNetDevice{}
+				var output bytes.Buffer
+				deadline := time.Now().Add(time.Second)
+				if expired {
+					deadline = time.Now()
+				}
+				opened := false
+				manager := &clientVNetManager{
+					context: ctx, sessionContext: ctx, clientID: "managed-a", writer: control.NewWriter(&output),
+					assignment: lifecycleVNetAssignment(), device: device, activated: true,
+					offers: make(map[uint8]protocol.OpenVNetChannel),
+					transport: forwardTestSession{open: func(ctx context.Context) (transport.Stream, error) {
+						opened = true
+						if got, ok := ctx.Deadline(); !ok || !got.Equal(deadline) {
+							t.Errorf("stream deadline = %v, want %v", got, deadline)
+							return nil, context.DeadlineExceeded
+						}
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}},
+				}
+				offer := protocol.OpenVNetChannel{PoolGeneration: 1, ChannelCount: 1, ExpiresAtUnixMS: deadline.UnixMilli()}
+				invalid := offer
+				invalid.ChannelIndex = 1
+				if err := manager.offer(invalid); !errors.Is(err, transport.ErrProtocol) {
+					t.Fatalf("malformed offer = %v", err)
+				}
+				if err := manager.offer(offer); err != nil {
+					t.Fatal(err)
+				}
+				if expired {
+					if err := manager.offer(offer); err != nil {
+						t.Fatal(err)
+					}
+				}
+				manager.waitGroup.Wait()
+				if opened == expired || manager.activated || time.Since(deadline) != 100*time.Millisecond {
+					t.Fatalf("opened=%t, delay=%v, activated=%t", opened, time.Since(deadline), manager.activated)
+				}
+				envelope, err := protocol.ReadControl(&output)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var status protocol.VNetStatus
+				if err := protocol.DecodePayload(envelope, &status); err != nil {
+					t.Fatal(err)
+				}
+				if envelope.Type != protocol.MessageVNetStatus || status.State != protocol.VNetStateFailed ||
+					status.PoolGeneration != 1 || status.Code != "channel_bind_failed" || output.Len() != 0 ||
+					manager.poolFailures != 1 || device.closeCount.Load() != 0 || ctx.Err() != nil {
+					t.Fatalf("unexpected pool failure or collateral shutdown: %+v", status)
+				}
+				replacement := manager.assignment
+				replacement.PoolGeneration++
+				if err := manager.applyAssignment(replacement); err != nil {
+					t.Fatal(err)
+				}
+				if err := manager.activate(protocol.VNetActivate{
+					PoolGeneration: replacement.PoolGeneration, ConfigGeneration: replacement.ConfigGeneration,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				output.Reset()
+				offer.PoolGeneration++
+				if err := manager.offer(offer); err != nil {
+					t.Fatal(err)
+				}
+				if manager.bindRetryDelay != 200*time.Millisecond {
+					t.Fatalf("retry delay = %v", manager.bindRetryDelay)
+				}
+				manager.detachSession()
+				manager.waitGroup.Wait()
+				if output.Len() != 0 {
+					t.Fatal("detached session reported a delayed pool failure")
+				}
+			})
 		})
 	}
 }

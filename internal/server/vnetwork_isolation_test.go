@@ -3,13 +3,17 @@ package server
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
+	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet"
 )
@@ -29,6 +33,7 @@ func TestVNetDestinationFailureDoesNotFailSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := &serverVNetRuntime{router: router, broker: vnet.NewPoolBroker(), sessions: map[string]serverVNetSession{
+		"source": {sessionID: "session-a", poolGeneration: 1},
 		"target": {sessionID: "session", poolGeneration: 1},
 	}}
 	defer runtime.broker.Close()
@@ -39,7 +44,7 @@ func TestVNetDestinationFailureDoesNotFailSource(t *testing.T) {
 	copy(packet[16:20], []byte{172, 20, 0, 3})
 	binary.BigEndian.PutUint16(packet[20:22], 50000)
 	binary.BigEndian.PutUint16(packet[22:24], 80)
-	if err := runtime.routeClientPacket("source", packet); err != nil {
+	if err := runtime.routeClientPacket("source", "session-a", 1, packet); err != nil {
 		t.Fatalf("offline target failed source: %v", err)
 	}
 	spec := vnet.PoolSpec{ClientID: "target", SessionID: "session", VirtualIP: "172.20.0.3",
@@ -59,7 +64,7 @@ func TestVNetDestinationFailureDoesNotFailSource(t *testing.T) {
 		}, authentication.Context{}, nil, func(*vnet.Pool) { close(active) })
 	}()
 	<-active
-	if err := runtime.routeClientPacket("source", packet); err != nil {
+	if err := runtime.routeClientPacket("source", "session-a", 1, packet); err != nil {
 		t.Fatalf("blocked target failed source: %v", err)
 	}
 	select {
@@ -79,5 +84,56 @@ func TestVNetDelayedStatusDoesNotRejectControlSession(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("delayed %s rejected current session: %v", state, err)
 		}
+	}
+}
+func TestVNetSessionReplacementRetiresOnlyOldGeneration(t *testing.T) {
+	for _, order := range []string{"attach-first", "detach-first"} {
+		t.Run(order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				runtime := newServerVNetRuntime(t.Context(), logging.New("test"), config.DefaultServer().VirtualNetwork, nil)
+				defer runtime.Close()
+				key, first, second := peerPairKey("source", "target")
+				previous := &serverVNetPeerPair{firstID: first, secondID: second, active: true, generation: 1}
+				writer := control.NewWriter(discardConnection{})
+				finished := make(chan struct{})
+				_, cancel := context.WithCancel(t.Context())
+				runtime.mutex.Lock()
+				runtime.sessions["source"] = serverVNetSession{
+					sessionID: "old", poolGeneration: 1, lifecycleMutex: &sync.Mutex{},
+					peerNotifier: &vnetPeerNotifier{cancel: cancel, done: finished, writer: writer},
+				}
+				runtime.storePeerPairLocked(key, previous)
+				runtime.mutex.Unlock()
+				detached := make(chan struct{})
+				detach := func() {
+					runtime.detach("source", "old")
+					close(detached)
+				}
+				if order == "detach-first" {
+					go detach()
+					synctest.Wait()
+				}
+				runtime.attach("source", "new", 2, authentication.Context{}, writer, true)
+				if previous.active || len(runtime.peerPairs) != 0 || len(runtime.peerCounts) != 0 {
+					t.Fatal("old peer or quota survived replacement")
+				}
+				if err := runtime.routeClientPacket("source", "old", 1, nil); !errors.Is(err, net.ErrClosed) {
+					t.Fatalf("retired pool admitted a packet: %v", err)
+				}
+				next := &serverVNetPeerPair{firstID: first, secondID: second, active: true, generation: 2}
+				runtime.mutex.Lock()
+				runtime.storePeerPairLocked(key, next)
+				runtime.mutex.Unlock()
+				close(finished)
+				if order == "attach-first" {
+					detach()
+				}
+				<-detached
+				if runtime.sessions["source"].sessionID != "new" || runtime.peerPairs[key] != next ||
+					!next.active || runtime.peerCounts[first] != 1 || runtime.peerCounts[second] != 1 {
+					t.Fatal("delayed detach affected the replacement session")
+				}
+			})
+		})
 	}
 }

@@ -31,92 +31,17 @@ type syncCommitPreparation struct {
 	declarationsByUDPPort map[uint16]protocol.ProxyDeclaration
 }
 
-func (manager *Registry) publishSync(preparation syncCommitPreparation) (SyncResult, func()) {
-	clientID := preparation.clientID
-	sessionID := preparation.sessionID
-	requestID := preparation.requestID
-	request := preparation.request
-	fingerprint := preparation.fingerprint
-	baseRevision := preparation.baseRevision
-	authenticationMode := preparation.authenticationMode
-	results := preparation.results
-	existingProxies := preparation.existingProxies
-	existingUDPProxies := preparation.resources.existingUDPProxies
-	existingHTTPProxies := preparation.resources.existingHTTPProxies
-	reusableEndpoints := preparation.reusableEndpoints
-	reusableUDPEndpoints := preparation.reusableUDPEndpoints
-	nextProxies := preparation.nextProxies
-	nextUDPProxies := preparation.resources.nextUDPProxies
-	nextHTTPProxies := preparation.resources.nextHTTPProxies
-	declarationsByPort := preparation.declarationsByPort
-	declarationsByUDPPort := preparation.declarationsByUDPPort
-
-	result := SyncResult{
-		Revision: request.Revision,
-		Status:   SyncStatusApplied,
-		Proxies:  results,
-	}
+func (manager *Registry) publishSync(plan syncCommitPreparation) (SyncResult, func()) {
 	manager.mutex.Lock()
-	state, exists := manager.clients[clientID]
-	if !exists || state.sessionID != sessionID || state.revision != baseRevision {
+	if rejection := manager.revalidateSyncLocked(&plan); rejection != nil {
 		manager.mutex.Unlock()
-		return rejectedSyncResult(
-			request.Revision,
-			ErrorSessionInactive,
-			"",
-			"client session changed during registration",
-		), nil
+		return *rejection, nil
 	}
-	if reservationRejection := manager.managedReservationRejectionLocked(
-		clientID,
-		authenticationMode,
-		request,
-	); reservationRejection != nil {
-		manager.mutex.Unlock()
-		return *reservationRejection, nil
-	}
-	for port, endpoint := range reusableEndpoints {
-		group := manager.tcpMirrorGroups[port]
-		mirrorOwned := group != nil && group.tcpEndpoint == endpoint &&
-			group.allows(clientID, manager.clients[clientID])
-		ordinaryOwned := manager.endpointBindings[port] != nil &&
-			manager.endpointBindings[port].clientID == clientID &&
-			existingProxies[manager.endpointBindings[port].declaration.Name] == manager.endpointBindings[port]
-		if manager.endpoints[port] != endpoint || !mirrorOwned && !ordinaryOwned {
-			manager.mutex.Unlock()
-			return rejectedSyncResult(
-				request.Revision,
-				ErrorPortConflict,
-				declarationsByPort[port].Name,
-				"remote port ownership changed during registration",
-			), nil
-		}
-	}
-	for port, endpoint := range reusableUDPEndpoints {
-		currentBinding := manager.udpEndpointBindings[port]
-		group := manager.udpMirrorGroups[port]
-		mirrorOwned := group != nil && group.udpEndpoint == endpoint &&
-			group.allows(clientID, manager.clients[clientID])
-		ordinaryOwned := currentBinding != nil && currentBinding.clientID == clientID &&
-			existingUDPProxies[currentBinding.declaration.Name] == currentBinding
-		if manager.udpEndpoints[port] != endpoint || !mirrorOwned && !ordinaryOwned {
-			manager.mutex.Unlock()
-			return rejectedSyncResult(
-				request.Revision,
-				ErrorPortConflict,
-				declarationsByUDPPort[port].Name,
-				"UDP remote port ownership changed during registration",
-			), nil
-		}
-	}
-	for _, binding := range nextHTTPProxies {
-		owner := manager.httpDomains[binding.declaration.Domain]
-		if owner != nil && existingHTTPProxies[owner.declaration.Name] != owner {
-			manager.mutex.Unlock()
-			return rejectedSyncResult(request.Revision, ErrorDomainConflict, binding.declaration.Name, "HTTP domain ownership changed during registration"), nil
-		}
-	}
-
+	state := manager.clients[plan.clientID]
+	existingProxies, nextProxies := plan.existingProxies, plan.nextProxies
+	existingUDPProxies, nextUDPProxies := plan.resources.existingUDPProxies, plan.resources.nextUDPProxies
+	existingHTTPProxies, nextHTTPProxies := plan.resources.existingHTTPProxies, plan.resources.nextHTTPProxies
+	result := SyncResult{Revision: plan.request.Revision, Status: SyncStatusApplied, Proxies: plan.results}
 	removedProxyNames := coll.MapFilterToSlice(existingProxies, func(name string, existing *tcpProxyBinding) (string, bool) {
 		return name, nextProxies[name] != existing
 	})
@@ -130,7 +55,114 @@ func (manager *Registry) publishSync(preparation syncCommitPreparation) (SyncRes
 		}
 		return existing, removed
 	})
-	nextEndpoints := make(map[uint16]*proxytcp.Endpoint, len(request.Proxies))
+	removedEndpoints := manager.publishTCPLocked(state, plan)
+	removedUDPEndpoints := manager.publishUDPLocked(state, plan)
+	state.tcpProxies = nextProxies
+	state.udpProxies = nextUDPProxies
+	state.httpProxies = nextHTTPProxies
+	for _, binding := range nextHTTPProxies {
+		manager.httpDomains[binding.declaration.Domain] = binding
+	}
+	state.revision = plan.request.Revision
+	state.fingerprint = plan.fingerprint
+	state.lastRequestID = plan.requestID
+	state.lastResult = result
+	state.cacheSyncRequest(plan.requestID, plan.request.Revision, plan.fingerprint, result)
+	manager.mutex.Unlock()
+
+	return result, func() {
+		closeTCPEndpoints(removedEndpoints)
+		closeUDPEndpoints(removedUDPEndpoints)
+		for _, name := range removedProxyNames {
+			manager.linkBroker.CancelBinding(existingProxies[name].bindingID)
+		}
+		for _, binding := range removedHTTPBindings {
+			binding.close()
+		}
+		for _, binding := range removedUDPBindings {
+			manager.linkBroker.CancelBinding(binding.bindingID)
+			binding.close()
+		}
+	}
+}
+
+func (manager *Registry) revalidateSyncLocked(plan *syncCommitPreparation) *SyncResult {
+	clientID := plan.clientID
+	existingProxies := plan.existingProxies
+	existingUDPProxies := plan.resources.existingUDPProxies
+	existingHTTPProxies := plan.resources.existingHTTPProxies
+	nextHTTPProxies := plan.resources.nextHTTPProxies
+	state, exists := manager.clients[clientID]
+	if manager.closed || !exists || state.sessionID != plan.sessionID || state.revision != plan.baseRevision {
+		return plan.reject(
+			ErrorSessionInactive,
+			"",
+			"client session changed during registration",
+		)
+	}
+	if reservationRejection := manager.managedReservationRejectionLocked(
+		clientID,
+		plan.authenticationMode,
+		plan.request,
+	); reservationRejection != nil {
+		return reservationRejection
+	}
+	// Newly bound sockets were prepared outside the registration lock. A
+	// concurrent reload can reserve their ports before they are published.
+	for port := range plan.resources.newEndpoints {
+		if group := manager.tcpMirrorGroups[port]; group != nil && !group.allows(clientID, state) {
+			return plan.reject(ErrorMirrorMemberNotAllowed, plan.declarationsByPort[port].Name, "mirror group membership is not allowed")
+		}
+	}
+	for port := range plan.resources.newUDPEndpoints {
+		if group := manager.udpMirrorGroups[port]; group != nil && !group.allows(clientID, state) {
+			return plan.reject(ErrorMirrorMemberNotAllowed, plan.declarationsByUDPPort[port].Name, "mirror group membership is not allowed")
+		}
+	}
+	for port, endpoint := range plan.reusableEndpoints {
+		group := manager.tcpMirrorGroups[port]
+		mirrorOwned := group != nil && group.tcpEndpoint == endpoint &&
+			group.allows(clientID, state)
+		ordinaryOwned := group == nil && manager.endpointBindings[port] != nil &&
+			manager.endpointBindings[port].clientID == clientID &&
+			existingProxies[manager.endpointBindings[port].declaration.Name] == manager.endpointBindings[port]
+		if manager.endpoints[port] != endpoint || !mirrorOwned && !ordinaryOwned {
+			return plan.reject(
+				ErrorPortConflict,
+				plan.declarationsByPort[port].Name,
+				"remote port ownership changed during registration",
+			)
+		}
+	}
+	for port, endpoint := range plan.reusableUDPEndpoints {
+		currentBinding := manager.udpEndpointBindings[port]
+		group := manager.udpMirrorGroups[port]
+		mirrorOwned := group != nil && group.udpEndpoint == endpoint &&
+			group.allows(clientID, state)
+		ordinaryOwned := group == nil && currentBinding != nil && currentBinding.clientID == clientID &&
+			existingUDPProxies[currentBinding.declaration.Name] == currentBinding
+		if manager.udpEndpoints[port] != endpoint || !mirrorOwned && !ordinaryOwned {
+			return plan.reject(
+				ErrorPortConflict,
+				plan.declarationsByUDPPort[port].Name,
+				"UDP remote port ownership changed during registration",
+			)
+		}
+	}
+	for _, binding := range nextHTTPProxies {
+		owner := manager.httpDomains[binding.declaration.Domain]
+		if owner != nil && existingHTTPProxies[owner.declaration.Name] != owner {
+			return plan.reject(ErrorDomainConflict, binding.declaration.Name, "HTTP domain ownership changed during registration")
+		}
+	}
+
+	return nil
+}
+
+func (manager *Registry) publishTCPLocked(state *clientState, plan syncCommitPreparation) map[uint16]*proxytcp.Endpoint {
+	clientID := plan.clientID
+	existingProxies, nextProxies := plan.existingProxies, plan.nextProxies
+	nextEndpoints := make(map[uint16]*proxytcp.Endpoint, len(nextProxies))
 	for _, binding := range nextProxies {
 		if group := manager.tcpMirrorGroups[binding.declaration.RemotePort]; group != nil &&
 			group.allows(clientID, state) {
@@ -138,7 +170,7 @@ func (manager *Registry) publishSync(preparation syncCommitPreparation) (SyncRes
 				group.tcpEndpoint = binding.endpoint
 				endpoint := group.tcpEndpoint
 				endpoint.SetHandler(func(visitor net.Conn) {
-					go manager.openMirrorVisitor(group, endpoint, visitor)
+					manager.openMirrorVisitor(group, endpoint, visitor)
 				})
 			}
 			group.tcpMembers[clientID] = binding
@@ -168,16 +200,21 @@ func (manager *Registry) publishSync(preparation syncCommitPreparation) (SyncRes
 			removedEndpoints[existing.declaration.RemotePort] = endpoint
 		}
 	}
+
+	return removedEndpoints
+}
+
+func (manager *Registry) publishUDPLocked(state *clientState, plan syncCommitPreparation) map[uint16]*proxyudp.Endpoint {
+	clientID := plan.clientID
+	existingUDPProxies, nextUDPProxies := plan.resources.existingUDPProxies, plan.resources.nextUDPProxies
 	nextUDPEndpoints := make(map[uint16]*proxyudp.Endpoint, len(nextUDPProxies))
 	for _, binding := range nextUDPProxies {
-		binding.sessionID = sessionID
 		if group := manager.udpMirrorGroups[binding.declaration.RemotePort]; group != nil &&
 			group.allows(clientID, state) {
 			if group.udpEndpoint == nil {
 				group.udpEndpoint = binding.endpoint
-				groupSnapshot := group
 				group.udpEndpoint.SetHandler(func(source netip.AddrPort, payload []byte) {
-					manager.handleMirrorDatagram(groupSnapshot, source, payload)
+					manager.handleMirrorDatagram(group, source, payload)
 				})
 			}
 			binding.runtime.SetResponseEnabled(clientID == group.configuration.PrimaryClientID)
@@ -206,31 +243,6 @@ func (manager *Registry) publishSync(preparation syncCommitPreparation) (SyncRes
 			removedUDPEndpoints[remotePort] = endpoint
 		}
 	}
-	state.tcpProxies = nextProxies
-	state.udpProxies = nextUDPProxies
-	state.httpProxies = nextHTTPProxies
-	for _, binding := range nextHTTPProxies {
-		manager.httpDomains[binding.declaration.Domain] = binding
-	}
-	state.revision = request.Revision
-	state.fingerprint = fingerprint
-	state.lastRequestID = requestID
-	state.lastResult = result
-	state.cacheSyncRequest(requestID, request.Revision, fingerprint, result)
-	manager.mutex.Unlock()
 
-	return result, func() {
-		closeTCPEndpoints(removedEndpoints)
-		closeUDPEndpoints(removedUDPEndpoints)
-		for _, name := range removedProxyNames {
-			manager.linkBroker.CancelBinding(existingProxies[name].bindingID)
-		}
-		for _, binding := range removedHTTPBindings {
-			binding.close()
-		}
-		for _, binding := range removedUDPBindings {
-			manager.linkBroker.CancelBinding(binding.bindingID)
-			binding.close()
-		}
-	}
+	return removedUDPEndpoints
 }

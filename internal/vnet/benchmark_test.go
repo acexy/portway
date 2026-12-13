@@ -19,11 +19,12 @@ func BenchmarkVNetPacketFrame(b *testing.B) {
 	packet := testpacket.IPv4(packetdata.ProtocolUDP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 53)
 	buffer := make([]byte, packetFrameHeaderSize+len(packet))
 	writer := fixedBufferWriter{buffer: buffer}
+	frame := make([]byte, packetFrameHeaderSize+1280)
 	b.ReportAllocs()
 	b.SetBytes(int64(len(packet)))
 	for b.Loop() {
 		writer.offset = 0
-		if err := WritePacket(&writer, packet, 1280); err != nil {
+		if err := writePacketFrame(&writer, packet, frame); err != nil {
 			b.Fatal(err)
 		}
 	}

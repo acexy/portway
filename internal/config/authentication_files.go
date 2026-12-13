@@ -150,7 +150,7 @@ func loadManagedClients(path string) (map[string]ManagedClientConfig, error) {
 				clientID,
 			)
 		}
-		if err := validateManagedConfiguration(client.Configuration); err != nil {
+		if err := ValidateManagedConfiguration(client.Configuration); err != nil {
 			return nil, fmt.Errorf("validate managed client %q: %w", clientID, err)
 		}
 		if err := validateForwardRules(

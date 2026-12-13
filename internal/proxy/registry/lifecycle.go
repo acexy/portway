@@ -11,9 +11,28 @@ import (
 
 // Activate makes a fully registered client available to public traffic.
 func (manager *Registry) Activate(clientID string, sessionID string) {
+	manager.activate(clientID, sessionID, false)
+}
+
+// CompleteRollout is the only activation that can clear an online rollout fence.
+func (manager *Registry) CompleteRollout(clientID string, sessionID string) {
+	manager.activate(clientID, sessionID, true)
+}
+
+func (manager *Registry) activate(clientID string, sessionID string, committed bool) {
 	manager.mutex.Lock()
 	state, exists := manager.clients[clientID]
 	if !exists || state.sessionID != sessionID {
+		manager.mutex.Unlock()
+		return
+	}
+	// Either transition may finish first. Neither may undo the other's gate.
+	if committed {
+		state.rolloutPending = false
+	} else {
+		state.suspended = false
+	}
+	if state.suspended || state.rolloutPending {
 		manager.mutex.Unlock()
 		return
 	}
@@ -33,7 +52,7 @@ func (manager *Registry) Active(clientID string, sessionID string) bool {
 	return exists && state.sessionID == sessionID && state.active
 }
 
-// Deactivate rejects new traffic without releasing the current proxy generation.
+// Deactivate fences new traffic, including after heartbeat recovery, until commit.
 func (manager *Registry) Deactivate(clientID string, sessionID string) {
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
@@ -42,6 +61,7 @@ func (manager *Registry) Deactivate(clientID string, sessionID string) {
 		return
 	}
 	state.active = false
+	state.rolloutPending = true
 }
 
 // Suspend rejects new traffic and closes links for a disconnected session.
@@ -52,17 +72,25 @@ func (manager *Registry) Suspend(clientID string, sessionID string) {
 		manager.mutex.Unlock()
 		return
 	}
+	retire := manager.suspendLocked(clientID, state)
+	manager.mutex.Unlock()
+	retire()
+}
+
+func (manager *Registry) suspendLocked(clientID string, state *clientState) func() {
 	state.active = false
+	state.suspended = true
+	sessionID := state.sessionID
 	httpBindings := coll.MapValues(state.httpProxies)
 	udpBindings := coll.MapValues(state.udpProxies)
-	manager.mutex.Unlock()
-
-	manager.linkBroker.CancelSession(clientID, sessionID)
-	for _, binding := range httpBindings {
-		binding.runtime.CloseIdleConnections()
-	}
-	for _, binding := range udpBindings {
-		binding.runtime.Suspend()
+	return func() {
+		manager.linkBroker.CancelSession(clientID, sessionID)
+		for _, binding := range httpBindings {
+			binding.runtime.CloseIdleConnections()
+		}
+		for _, binding := range udpBindings {
+			binding.runtime.Suspend()
+		}
 	}
 }
 
@@ -187,6 +215,7 @@ func (manager *Registry) Close() {
 
 	closeTCPEndpoints(endpoints)
 	manager.tcpRetirements.Wait()
+	manager.mirrorVisitors.Wait()
 	closeUDPEndpoints(udpEndpoints)
 	for _, binding := range udpBindings {
 		binding.close()

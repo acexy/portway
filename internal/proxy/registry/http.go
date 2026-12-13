@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/protocol"
 	proxyhttp "github.com/acexy/portway/internal/proxy/http"
@@ -15,7 +16,7 @@ func (manager *Registry) newHTTPBinding(
 	sessionID string,
 	declaration protocol.ProxyDeclaration,
 ) (*httpProxyBinding, error) {
-	bindingID, err := newBindingID()
+	bindingID, err := control.NewID()
 	if err != nil {
 		return nil, err
 	}

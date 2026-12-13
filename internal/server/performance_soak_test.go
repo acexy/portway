@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -61,9 +62,7 @@ func TestPerformanceSoak(t *testing.T) {
 		cancelUDPBackend()
 		udpBackend.Close()
 	})
-	httpBackend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		_, _ = io.Copy(writer, request.Body)
-	}))
+	httpBackend := httptest.NewServer(http.HandlerFunc(benchmarkEcho))
 	t.Cleanup(httpBackend.Close)
 
 	tcpProxyAddress := reserveTCPAddress(t)
@@ -106,27 +105,7 @@ func TestPerformanceSoak(t *testing.T) {
 		MaxIdleConns: 64, MaxIdleConnsPerHost: 64,
 	}}
 	t.Cleanup(httpClient.CloseIdleConnections)
-	doHTTPRequest := func() error {
-		request, requestError := http.NewRequest(
-			http.MethodPost,
-			"http://"+httpProxyAddress.String()+"/soak",
-			bytes.NewReader(bytes.Repeat([]byte("h"), 1024)),
-		)
-		if requestError != nil {
-			return requestError
-		}
-		request.Host = "soak.example.com"
-		response, requestError := httpClient.Do(request)
-		if requestError != nil {
-			return requestError
-		}
-		_, copyError := io.Copy(io.Discard, response.Body)
-		closeError := response.Body.Close()
-		if copyError != nil {
-			return copyError
-		}
-		return closeError
-	}
+	doHTTPRequest := benchmarkEchoRequest(httpClient, "http://"+httpProxyAddress.String()+"/soak", "soak.example.com", 1024)
 	warmHTTPProxy(t, doHTTPRequest)
 
 	var startMemory runtime.MemStats
@@ -152,7 +131,7 @@ func TestPerformanceSoak(t *testing.T) {
 	close(errorsChannel)
 	for loadError := range errorsChannel {
 		if loadError != nil {
-			t.Fatal(loadError)
+			t.Errorf("%s transport: %v", transportType, loadError)
 		}
 	}
 
@@ -186,14 +165,18 @@ func runTCPSoakLoad(
 	for ctx.Err() == nil {
 		if _, err := connection.Write(payload); err != nil {
 			if ctx.Err() == nil {
-				errorsChannel <- err
+				errorsChannel <- fmt.Errorf("TCP write after %d operations: %w", operations.Load(), err)
 			}
 			return
 		}
 		if _, err := io.ReadFull(connection, response); err != nil {
 			if ctx.Err() == nil {
-				errorsChannel <- err
+				errorsChannel <- fmt.Errorf("TCP read after %d operations: %w", operations.Load(), err)
 			}
+			return
+		}
+		if !bytes.Equal(response, payload) {
+			errorsChannel <- fmt.Errorf("TCP echo mismatch after %d operations", operations.Load())
 			return
 		}
 		operations.Add(1)
@@ -210,18 +193,23 @@ func runUDPSoakLoad(
 	response := make([]byte, len(payload))
 	for ctx.Err() == nil {
 		if err := connection.SetDeadline(time.Now().Add(time.Second)); err != nil {
-			errorsChannel <- err
+			errorsChannel <- fmt.Errorf("UDP deadline after %d operations: %w", operations.Load(), err)
 			return
 		}
 		if _, err := connection.Write(payload); err != nil {
 			if ctx.Err() == nil {
-				errorsChannel <- err
+				errorsChannel <- fmt.Errorf("UDP write after %d operations: %w", operations.Load(), err)
 			}
 			return
 		}
-		if _, err := connection.Read(response); err != nil {
+		length, err := connection.Read(response)
+		if err == nil && (length != len(payload) || !bytes.Equal(response[:length], payload)) {
+			errorsChannel <- fmt.Errorf("UDP echo mismatch after %d operations", operations.Load())
+			return
+		}
+		if err != nil {
 			if ctx.Err() == nil {
-				errorsChannel <- err
+				errorsChannel <- fmt.Errorf("UDP read after %d operations: %w", operations.Load(), err)
 			}
 			return
 		}
@@ -238,7 +226,7 @@ func runHTTPSoakLoad(
 	for ctx.Err() == nil {
 		if err := request(); err != nil {
 			if ctx.Err() == nil {
-				errorsChannel <- err
+				errorsChannel <- fmt.Errorf("HTTP request after %d operations: %w", operations.Load(), err)
 			}
 			return
 		}

@@ -13,12 +13,15 @@ type PacketWriter struct {
 	context    context.Context
 	connection net.Conn
 	gate       chan struct{}
-	mtu        uint16
+	frame      []byte
 	timeout    time.Duration
 }
 
 func NewPacketWriter(ctx context.Context, connection net.Conn, mtu uint16, timeout time.Duration) *PacketWriter {
-	return &PacketWriter{ctx, connection, make(chan struct{}, 1), mtu, timeout}
+	return &PacketWriter{
+		context: ctx, connection: connection, gate: make(chan struct{}, 1),
+		frame: make([]byte, packetFrameHeaderSize+int(mtu)), timeout: timeout,
+	}
 }
 
 func (writer *PacketWriter) Send(packet []byte) (result error) {
@@ -57,6 +60,6 @@ func (writer *PacketWriter) SendUntil(packet []byte, deadline time.Time) (result
 	if err := writer.connection.SetWriteDeadline(deadline); err != nil {
 		return err
 	}
-	err := WritePacket(writer.connection, packet, writer.mtu)
+	err := writePacketFrame(writer.connection, packet, writer.frame)
 	return errors.Join(err, writer.connection.SetWriteDeadline(time.Time{}))
 }

@@ -186,3 +186,73 @@ func TestForwardOfferExpiryBoundsDataStreamOpening(t *testing.T) {
 		t.Fatal("expired offer retained a stream-opening task")
 	}
 }
+func TestForwardListenerRebindsAfterUnexpectedClose(t *testing.T) {
+	for _, kind := range []protocol.ForwardType{protocol.ForwardTypeTCP, protocol.ForwardTypeUDP} {
+		t.Run(string(kind), func(t *testing.T) {
+			manager := newForwardManager(t.Context(), logging.New("test"), "client", "session", nil, nil,
+				[]config.ForwardConfig{{Name: "local", Type: kind, Listen: config.EndpointConfig{IP: "127.0.0.1"}}})
+			defer manager.close()
+			binding := protocol.ForwardResult{Name: "local", Type: kind, BindingID: "binding", Active: true}
+			if kind == protocol.ForwardTypeUDP {
+				binding.UDP = config.ForwardUDPProtocolConfig(config.DefaultUDPConfig())
+			}
+			if err := manager.applyBindings([]protocol.ForwardResult{binding}); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.bind(); err != nil {
+				t.Fatal(err)
+			}
+			current := manager.runtimes["local"]
+			original := *current
+			original.closeListeners()
+			manager.serve()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			check := time.NewTicker(time.Millisecond)
+			defer check.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					t.Fatal("listener did not recover")
+				case <-check.C:
+				}
+				manager.mutex.Lock()
+				recovered := *current
+				manager.mutex.Unlock()
+				if recovered.state == forwardServing && (recovered.tcp != original.tcp || recovered.udp != original.udp) {
+					if recovered.bindingID != binding.BindingID {
+						t.Fatal("listener lost binding ownership")
+					}
+					break
+				}
+			}
+			manager.revoke(protocol.ForwardBindingRevoked{Name: binding.Name, BindingID: binding.BindingID})
+			manager.waitGroup.Wait()
+			if current.state != forwardDisabled || current.tcp != nil || current.udp != nil {
+				t.Fatal("listener restarted after revocation")
+			}
+		})
+	}
+}
+
+func TestForwardBindingsRejectDuplicateWithoutPartialApplication(t *testing.T) {
+	manager := newForwardManager(t.Context(), logging.New("test"), "client", "session", nil, nil, []config.ForwardConfig{
+		{Name: "one", Type: protocol.ForwardTypeTCP}, {Name: "two", Type: protocol.ForwardTypeTCP},
+	})
+	defer manager.close()
+	result := protocol.ForwardResult{Name: "one", Type: protocol.ForwardTypeTCP, BindingID: "first", Active: true}
+	if err := manager.applyBindings([]protocol.ForwardResult{result, result}); err == nil {
+		t.Fatal("duplicate binding accepted")
+	}
+	if runtime := manager.runtimes["one"]; runtime.bindingID != "" || runtime.state != forwardDisabled {
+		t.Fatal("invalid result partially applied")
+	}
+	second := result
+	second.Name, second.BindingID = "two", "second"
+	if err := manager.applyBindings([]protocol.ForwardResult{second, result}); err != nil {
+		t.Fatal(err)
+	}
+	if manager.runtimes["one"].bindingID != "first" || manager.runtimes["two"].bindingID != "second" {
+		t.Fatal("bindings must match by name")
+	}
+}

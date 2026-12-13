@@ -64,6 +64,7 @@ type clientVNetManager struct {
 	prepareMutex    sync.Mutex
 	prepareCancel   context.CancelFunc
 	poolCancel      context.CancelFunc
+	bindRetryDelay  time.Duration
 	prepareNetwork  func(context.Context, system.NetworkSpec) (system.Device, error)
 	failures        chan error
 	exitOnConflict  bool
@@ -152,6 +153,7 @@ func (manager *clientVNetManager) bindSession(
 	manager.writer = writer
 	manager.transport = transportSession
 	manager.sessionContext = sessionContext
+	manager.bindRetryDelay = 0
 	manager.sessionCancel = sessionCancel
 	manager.serverAddress = serverAddress
 	manager.offers = make(map[uint8]protocol.OpenVNetChannel)

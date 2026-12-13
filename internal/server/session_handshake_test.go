@@ -10,6 +10,7 @@ import (
 
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
+	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
@@ -179,11 +180,94 @@ func TestHandleConnectionFinishesSessionExpiredResponseBeforeClosingControlConne
 	if envelope.Type != protocol.MessageSessionError || sessionError.Code != protocol.SessionErrorSessionExpired {
 		t.Fatalf("unexpected rejection: type=%s error=%+v", envelope.Type, sessionError)
 	}
+	// The peer only closes once the server has entered the delivery window.
+	if _, err := clientConnection.Write([]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	clientConnection.Close()
 	if err := <-results; err != nil {
 		t.Fatalf("unexpected handler result: %v", err)
 	}
-	if stream.closeWriteCalls != 1 || stream.closeCalls != 0 {
+	if stream.closeWriteCalls != 1 || stream.closeCalls != 1 {
 		t.Fatalf("rejection close behavior: CloseWrite=%d Close=%d", stream.closeWriteCalls, stream.closeCalls)
+	}
+}
+
+func TestFailedResumeHelloReleasesPriorListenerOnExpiry(t *testing.T) {
+	ctx := t.Context()
+	broker := link.NewBroker(ctx)
+	defer broker.Close()
+	configuration := config.DefaultServer()
+	snapshot, err := authentication.NewSnapshot([]authentication.Record{{
+		Context: authentication.Context{Mode: authentication.ModeShared},
+		Token:   strings.Repeat("x", 40),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{
+		logger:              logging.New("test"),
+		configuration:       newConfigurationManager(configuration),
+		clientRegistry:      session.NewRegistry(),
+		authenticationStore: authentication.NewStore(snapshot),
+		proxyRegistry:       proxyregistry.New(ctx, logging.New("test"), "127.0.0.1", broker, false, configuration.Proxies.HTTP.HTTPConfig),
+	}
+	defer service.proxyRegistry.Close()
+	identity := service.authenticationStore.Load().Contexts()[0]
+	old, peer := net.Pipe()
+	defer old.Close()
+	defer peer.Close()
+	now := time.Now()
+	service.clientRegistry.RegisterAuthenticated("client", "", "old", old, now, identity)
+	service.clientRegistry.Activate("client", "old", now)
+	service.proxyRegistry.AttachAuthenticated("client", "old", control.NewWriter(old), identity, 0)
+	address := reserveTCPAddress(t)
+	result := service.proxyRegistry.Sync("client", "old", "first", proxyregistry.SyncRequest{
+		Revision: 1,
+		Proxies:  []protocol.ProxyDeclaration{{Name: "listener", Type: protocol.ProxyTypeTCP, RemotePort: uint16(address.Port)}},
+	})
+	if result.Status != proxyregistry.SyncStatusApplied {
+		t.Fatalf("setup failed: %+v", result)
+	}
+	service.clientRegistry.Disconnect("client", "old", now)
+	service.proxyRegistry.Suspend("client", "old")
+	for range 2 {
+		client, server := net.Pipe()
+		done := make(chan error, 1)
+		go func() {
+			done <- service.handleConnection(ctx, transport.Inbound{
+				Stream: testStream{Conn: server}, Role: protocol.RoleControl, Authentication: identity,
+			})
+		}()
+		if _, err := protocol.ReadControl(client); err != nil {
+			t.Fatal(err)
+		}
+		if err := protocol.WriteControl(client, protocol.MessageClientIdentification, validTestClientIdentification()); err != nil {
+			t.Fatal(err)
+		}
+		if err := protocol.WriteControl(client, protocol.MessageClientHello, protocol.ClientHello{
+			ClientID: "client", ResumeSessionID: "old", Capabilities: []protocol.Capability{protocol.CapabilityJSONControl},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// A pipe write cannot complete without a reader. Drop the reply deterministically.
+		client.Close()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, expired := service.clientRegistry.Sweep(now.Add(session.RecoveryWindow), controlHeartbeatTimeout)
+	if len(expired) != 1 || expired[0].SessionID == "old" {
+		t.Fatalf("unexpected expiry: %d", len(expired))
+	}
+	service.proxyRegistry.Remove("client", expired[0].SessionID)
+	listener, err := net.Listen("tcp", address.String())
+	if err != nil {
+		t.Fatalf("expired session still owns listener: %v", err)
+	}
+	listener.Close()
+	if err := old.SetDeadline(time.Now()); err == nil {
+		t.Fatal("previous control connection remained open")
 	}
 }
 

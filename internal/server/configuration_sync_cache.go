@@ -13,7 +13,7 @@ type appliedConfiguration struct {
 	result      protocol.SyncConfigurationResult
 }
 
-func (session *configurationSyncSession) checkDeclaration(requestID string, request protocol.SyncConfiguration) ([sha256.Size]byte, *protocol.ConfigurationError) {
+func (session *controlSession) checkDeclaration(requestID string, request protocol.SyncConfiguration) ([sha256.Size]byte, *protocol.ConfigurationError) {
 	var fingerprint [sha256.Size]byte
 	if err := protocol.ValidateRequestID(requestID); err != nil {
 		return fingerprint, invalidConfigurationRequest(err.Error())

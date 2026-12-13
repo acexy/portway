@@ -682,15 +682,15 @@ func decrementBrokerCount(counts map[string]int, key string) {
 
 func newBrokerLinkCredentials() (string, string, [sha256.Size]byte, error) {
 	var digest [sha256.Size]byte
-	linkBytes := make([]byte, 16)
-	if _, err := rand.Read(linkBytes); err != nil {
+	linkID, err := control.NewID()
+	if err != nil {
 		return "", "", digest, err
 	}
 	ticketBytes := make([]byte, 32)
 	if _, err := rand.Read(ticketBytes); err != nil {
 		return "", "", digest, err
 	}
-	return base64.RawURLEncoding.EncodeToString(linkBytes),
+	return linkID,
 		base64.RawURLEncoding.EncodeToString(ticketBytes),
 		sha256.Sum256(ticketBytes),
 		nil

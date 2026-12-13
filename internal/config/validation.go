@@ -219,12 +219,15 @@ func validateToken(token string) error {
 	return nil
 }
 
-func validateManagedProxies(proxies []ProxyConfig) error {
+// ValidateManagedProxies validates a complete server-owned client proxy set.
+func ValidateManagedProxies(proxies []ProxyConfig) error {
 	return validateProxies(proxies, "configuration.proxies")
 }
 
-func validateManagedConfiguration(configuration ManagedConfiguration) error {
-	if err := validateManagedProxies(configuration.Proxies); err != nil {
+// ValidateManagedConfiguration applies the same constraints at file load and
+// when a client accepts a server-owned configuration.
+func ValidateManagedConfiguration(configuration ManagedConfiguration) error {
+	if err := ValidateManagedProxies(configuration.Proxies); err != nil {
 		return err
 	}
 	if err := validateForwards(configuration.Forwards, "configuration.forwards"); err != nil {
@@ -394,14 +397,4 @@ func validateHTTPPublicSchemes(
 		seen[scheme] = struct{}{}
 	}
 	return nil
-}
-
-// ValidateManagedProxies validates a complete server-owned client proxy set.
-func ValidateManagedProxies(proxies []ProxyConfig) error {
-	return validateManagedProxies(proxies)
-}
-
-// ValidateManagedForwards validates one server-owned client Forward set.
-func ValidateManagedForwards(forwards []ForwardConfig) error {
-	return validateForwards(forwards, "configuration.forwards")
 }

@@ -3,6 +3,7 @@ package registry
 import (
 	"errors"
 
+	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/protocol"
 	proxyudp "github.com/acexy/portway/internal/proxy/udp"
@@ -14,7 +15,7 @@ func (manager *Registry) newUDPBinding(
 	declaration protocol.ProxyDeclaration,
 	endpoint *proxyudp.Endpoint,
 ) (*udpProxyBinding, error) {
-	bindingID, err := newBindingID()
+	bindingID, err := control.NewID()
 	if err != nil {
 		return nil, err
 	}

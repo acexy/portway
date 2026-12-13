@@ -309,6 +309,7 @@ func (s *Service) rolloutManagedConfigurations(
 			if err := s.rolloutManagedConfiguration(
 				rolloutContext,
 				clientID,
+				managed,
 				candidate.ManagedClients[clientID],
 			); err != nil {
 				_ = managed.connection.Close()

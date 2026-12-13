@@ -85,12 +85,9 @@ func NewUserspaceTCP(
 		networkStack.Wait()
 		return nil, fmt.Errorf("create VNet userspace TCP/IP NIC: %s", err)
 	}
-	address := localIP.As4()
 	if err := networkStack.AddProtocolAddress(userspaceTCPNICID, tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address: tcpip.AddrFrom4(address), PrefixLen: prefixLength,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(localIP, prefixLength),
 	}, stack.AddressProperties{}); err != nil {
 		cancel()
 		linkEndpoint.Close()
@@ -230,7 +227,7 @@ func (runtime *UserspaceTCP) forwardUDP(request *udp.ForwarderRequest) bool {
 		return false
 	}
 	remote := gonet.NewUDPConn(queue, endpoint)
-	port := request.ID().LocalPort
+	port := request.ID().Local.Port()
 	local, err := net.DialUDP("udp4", nil, &net.UDPAddr{
 		IP: net.ParseIP("127.0.0.1"), Port: int(port),
 	})
@@ -308,14 +305,18 @@ func (runtime *UserspaceTCP) forward(request *tcp.ForwarderRequest) {
 	}
 	defer func() { <-runtime.connections }()
 	id := request.ID()
-	key := packetdata.MakeKey(packetdata.Flow{Protocol: packetdata.ProtocolTCP, SourceIP: netip.AddrFrom4(id.RemoteAddress.As4()), SourcePort: id.RemotePort, DestinationIP: runtime.localIP, DestinationPort: id.LocalPort})
+	port := id.Local.Port()
+	key := packetdata.MakeKey(packetdata.Flow{
+		Protocol: packetdata.ProtocolTCP,
+		SourceIP: id.Remote.Addr(), SourcePort: id.Remote.Port(),
+		DestinationIP: runtime.localIP, DestinationPort: port,
+	})
 	ctx, owner := runtime.ownFlow(key)
 	if owner == nil {
 		request.Complete(true)
 		return
 	}
 	defer runtime.releaseFlow(key, owner)
-	port := id.LocalPort
 	dialer := net.Dialer{Timeout: userspaceTCPDialTimeout}
 	local, err := dialer.DialContext(
 		ctx,

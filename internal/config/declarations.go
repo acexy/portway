@@ -22,3 +22,20 @@ func ForwardDeclaration(configuration ForwardConfig) protocol.ForwardDeclaration
 		TargetPort: configuration.Target.Port,
 	}
 }
+
+// ConfigurationDeclaration always emits both arrays, including for a single
+// resource kind. Local proxy targets and Forward listen addresses stay private.
+func ConfigurationDeclaration(revision uint64, proxies []ProxyConfig, forwards []ForwardConfig) protocol.SyncConfiguration {
+	declaration := protocol.SyncConfiguration{
+		Revision: revision,
+		Proxies:  make([]protocol.ProxyDeclaration, len(proxies)),
+		Forwards: make([]protocol.ForwardDeclaration, len(forwards)),
+	}
+	for i, proxy := range proxies {
+		declaration.Proxies[i] = ProxyDeclaration(proxy)
+	}
+	for i, forward := range forwards {
+		declaration.Forwards[i] = ForwardDeclaration(forward)
+	}
+	return declaration
+}

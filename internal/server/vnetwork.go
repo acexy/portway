@@ -170,9 +170,9 @@ func (runtime *serverVNetRuntime) attach(
 	writer *control.Writer,
 	peerNegotiated bool,
 ) {
-	runtime.mutex.Lock()
-	if previous, exists := runtime.sessions[clientID]; exists && previous.peerNotifier != nil {
-		previous.peerNotifier.abort()
+	previous, replaced := runtime.lockSessionChange(clientID)
+	if replaced {
+		runtime.removeSessionLocked(clientID)
 	}
 	runtime.sessions[clientID] = serverVNetSession{
 		sessionID: sessionID, generation: generation,
@@ -180,6 +180,39 @@ func (runtime *serverVNetRuntime) attach(
 		peerNotifier: runtime.newPeerNotifier(writer),
 	}
 	runtime.mutex.Unlock()
+	if replaced {
+		if previous.peerNotifier != nil {
+			previous.peerNotifier.abort()
+		}
+		runtime.broker.Remove(clientID, previous.sessionID)
+	}
+}
+
+// lockSessionChange returns with runtime.mutex held. Wait for in-flight pool
+// preparation outside the global lock before changing the session owner.
+func (runtime *serverVNetRuntime) lockSessionChange(clientID string) (serverVNetSession, bool) {
+	runtime.mutex.Lock()
+	for {
+		session, exists := runtime.sessions[clientID]
+		if session.lifecycleMutex == nil {
+			return session, exists
+		}
+		runtime.mutex.Unlock()
+		session.lifecycleMutex.Lock()
+		runtime.mutex.Lock()
+		session.lifecycleMutex.Unlock()
+		if current := runtime.sessions[clientID]; current.lifecycleMutex == session.lifecycleMutex {
+			return current, true
+		}
+	}
+}
+
+func (runtime *serverVNetRuntime) removeSessionLocked(clientID string) {
+	delete(runtime.sessions, clientID)
+	if runtime.router != nil {
+		runtime.router.RemoveClient(clientID)
+	}
+	runtime.revokePeersLocked(clientID, "session_closed")
 }
 
 // lockSession serializes generation transitions without blocking unrelated clients.
@@ -405,10 +438,7 @@ func (runtime *serverVNetRuntime) bind(
 		func(pool *vnet.Pool) {
 			runtime.waitGroup.Go(func() {
 				err := pool.RunReaders(func(packet []byte) error {
-					if !runtime.poolIsCurrent(binding.ClientID, binding.SessionID, binding.PoolGeneration) {
-						return net.ErrClosed
-					}
-					return runtime.routeClientPacket(binding.ClientID, packet)
+					return runtime.routeClientPacket(binding.ClientID, binding.SessionID, binding.PoolGeneration, packet)
 				})
 				if err != nil && runtime.context.Err() == nil && !isExpectedVNetPoolStop(err) {
 					runtime.logger.WarnWithFields("VNet channel pool stopped", err, map[string]any{
@@ -445,23 +475,17 @@ func (runtime *serverVNetRuntime) poolIsCurrent(clientID string, sessionID strin
 }
 
 func (runtime *serverVNetRuntime) detach(clientID string, sessionID string) {
-	runtime.mutex.Lock()
-	session, exists := runtime.sessions[clientID]
-	if exists && session.sessionID == sessionID {
-		delete(runtime.sessions, clientID)
-		if runtime.router != nil {
-			runtime.router.RemoveClient(clientID)
-		}
-	}
-	runtime.mutex.Unlock()
+	session, exists := runtime.lockSessionChange(clientID)
 	if !exists || session.sessionID != sessionID {
+		runtime.mutex.Unlock()
 		return
 	}
+	runtime.removeSessionLocked(clientID)
+	runtime.mutex.Unlock()
 	// Wait outside the runtime lock so other sessions can continue routing.
 	if session.peerNotifier != nil {
 		session.peerNotifier.stop()
 	}
-	runtime.revokeClientPeers(clientID, "session_closed")
 	runtime.broker.Remove(clientID, sessionID)
 }
 

@@ -58,7 +58,7 @@ func clientTokenHandshake(
 	if _, err := rand.Read(clientHello[6+handshakeSelectorSize:]); err != nil {
 		return nil, fmt.Errorf("generate client nonce: %w", err)
 	}
-	if err := writeFull(rawConnection, clientHello); err != nil {
+	if err := protocol.WriteFull(rawConnection, clientHello, io.ErrShortWrite); err != nil {
 		return nil, fmt.Errorf("write client handshake: %w", err)
 	}
 
@@ -78,7 +78,7 @@ func clientTokenHandshake(
 	}
 
 	clientProof := handshakeProof(token, "client", transcript)
-	if err := writeFull(rawConnection, clientProof); err != nil {
+	if err := protocol.WriteFull(rawConnection, clientProof, io.ErrShortWrite); err != nil {
 		return nil, fmt.Errorf("write client proof: %w", err)
 	}
 
@@ -149,7 +149,7 @@ func serverTokenHandshakeContext(
 	}
 	transcript := joinBytes(clientHello, serverHello)
 	serverProof := handshakeProof(token, "server", transcript)
-	if err := writeFull(rawConnection, joinBytes(serverHello, serverProof)); err != nil {
+	if err := protocol.WriteFull(rawConnection, joinBytes(serverHello, serverProof), io.ErrShortWrite); err != nil {
 		return nil, protocol.RoleUnknown, authentication.Context{}, fmt.Errorf("write server handshake: %w", err)
 	}
 
@@ -237,20 +237,6 @@ func setHandshakeDeadline(ctx context.Context, connection net.Conn) error {
 	}
 	if err := connection.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("set handshake deadline: %w", err)
-	}
-	return nil
-}
-
-func writeFull(writer io.Writer, data []byte) error {
-	for len(data) > 0 {
-		written, err := writer.Write(data)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-		data = data[written:]
 	}
 	return nil
 }

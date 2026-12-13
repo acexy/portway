@@ -30,6 +30,20 @@ type ForwardResult struct {
 	RightToLeftBytes int64
 }
 
+const initialCopySize = 4 * 1024
+
+// Limit speculative storage on short streams. Hide ReaderFrom during the
+// prefix so a TCP socket cannot bypass the small buffer on its fallback path.
+func copyStream(destination io.Writer, source io.Reader) (int64, error) {
+	prefix := &io.LimitedReader{R: source, N: initialCopySize}
+	written, err := io.CopyBuffer(struct{ io.Writer }{destination}, prefix, make([]byte, initialCopySize))
+	if err != nil || prefix.N != 0 {
+		return written, err
+	}
+	rest, err := io.Copy(destination, source)
+	return written + rest, err
+}
+
 // Forward copies a pair of streams in both directions while preserving half-close.
 func Forward(ctx context.Context, left Stream, right Stream) (ForwardResult, error) {
 	stopContextClose := context.AfterFunc(ctx, func() {
@@ -42,7 +56,7 @@ func Forward(ctx context.Context, left Stream, right Stream) (ForwardResult, err
 
 	results := make(chan copyResult, 2)
 	copyDirection := func(destination Stream, source Stream, leftToRight bool) {
-		bytesCopied, err := io.Copy(destination, source)
+		bytesCopied, err := copyStream(destination, source)
 		if err == nil {
 			if halfCloser, ok := destination.(writeHalfCloser); ok {
 				err = halfCloser.CloseWrite()

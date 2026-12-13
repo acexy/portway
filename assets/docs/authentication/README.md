@@ -9,11 +9,11 @@ ClientID must then match before Session registration.
 
 ## Choosing a mode
 
-| Mode | Best suited for | Client controls proxies | Server controls |
+| Mode | Best suited for | Client declares proxies and forwards | Server controls |
 |---|---|---:|---|
 | Shared Token | One operator controls the server and all clients | Yes | Global runtime limits |
-| Governed | The server operator and client operators are different people | Yes, within an allowlist | Client identity, proxy types, public ports/domains, and quotas |
-| Managed | The server operator must define the complete client behavior | No | Client identity and complete proxy configuration |
+| Governed | The server operator and client operators are different people | Yes, within an allowlist | Client identity, public endpoints, Forward targets and quotas |
+| Managed | The server operator must define the complete client behavior | No | Client identity and all declarations |
 
 All three modes may be enabled on one server. The client does not configure or
 declare a mode. Within one server's effective authentication configuration, a
@@ -21,10 +21,7 @@ Token must be unique across Shared, Governed, and Managed records, so it selects
 exactly one record. This constraint is not enforced across separate Portway
 server instances.
 
-After the server confirms the selected mode, the client validates its local
-proxy configuration again. Shared and Governed clients require at least one
-local proxy; Managed clients must not define local proxies. The server
-independently rejects an empty Shared or Governed proxy declaration.
+Shared and Governed clients must declare at least one proxy or [forward](../forward/README.md). Either can be used alone. Both client and server reject a completely empty declaration. Managed clients must omit local `proxies` and `forwards`.
 
 ## Shared Token
 
@@ -47,11 +44,14 @@ authentication:
 proxies:
   - name: ssh
     type: tcp
-    local: {ip: 127.0.0.1, port: 22}
-    public: {port: 22022}
+    local:
+      ip: 127.0.0.1
+      port: 22
+    public:
+      port: 22022
 ```
 
-Shared clients declare their own complete proxy sets. Their generated or
+Shared clients declare their own proxies and forwards. Their generated or
 configured ClientID identifies runtime resources, but is not an independently
 authenticated identity. Every holder of the shared Token has equivalent
 authentication authority.
@@ -108,8 +108,13 @@ authentication:
 proxies:
   - name: app
     type: http
-    local: {ip: 127.0.0.1, port: 8080}
-    public: {schemes: [https], domain: app.customer-a.example.com}
+    local:
+      ip: 127.0.0.1
+      port: 8080
+    public:
+      schemes:
+        - https
+      domain: app.customer-a.example.com
 ```
 
 After Token proof, the server requires the declared ClientID to match the
@@ -122,7 +127,7 @@ silently publishes a partial set.
 
 Every protocol node present under `permissions.proxies` must have a non-empty rule:
 TCP and UDP require at least one `port_ranges` entry. HTTP requires at
-least one domain; omitted or empty `public_schemes` authorizes HTTP only. Rules for a type not
+least one domain; omitted or empty `public_schemes` authorizes HTTP only.
 Omitting a protocol node denies that protocol. Multiple ranges allow disjoint public port allocations without
 granting the unused ports between them.
 
@@ -132,14 +137,14 @@ links. Explicit values must be greater than zero. Proxy limits have a compiled
 hard maximum of 128 per client, and active links have a compiled hard maximum
 of 512 per client. A per-type proxy limit cannot exceed `max_total`.
 
-Governed mode controls public exposure. It does not currently restrict the
+`permissions.proxies` controls public exposure. Forward targets have separate permissions. The server does not currently restrict the
 client's private `local` endpoint, because those fields are not sent in
 client proxy declarations.
 
 ## Managed clients
 
 Use Managed mode for centrally administered nodes where the server must provide
-the complete proxy configuration.
+all proxy and forward declarations.
 
 Server:
 
@@ -160,12 +165,15 @@ configuration:
   proxies:
     - name: ssh
       type: tcp
-      local: {ip: 127.0.0.1, port: 22}
-      public: {port: 22022}
+      local:
+        ip: 127.0.0.1
+        port: 22
+      public:
+        port: 22022
 ```
 
 The Managed client configures the matching ClientID and Token but must not
-define local `proxies`:
+supply local declarations:
 
 ```yaml
 authentication:
@@ -173,25 +181,14 @@ authentication:
   token: REPLACE_TOKEN
 ```
 
-After authentication, the server delivers the complete configuration through a
-prepare/activate exchange. The client validates and stages it before the server
-publishes the corresponding public bindings. A Managed client cannot use the
-normal proxy-registration message to override the server configuration.
-
-Increment `configuration.revision` whenever the Managed proxy configuration
-changes. Reusing a revision with different content is rejected.
+The server supplies the complete configuration. Increase `configuration.revision` whenever proxies or forwards change. Clients cannot override server declarations.
 
 The complete Managed proxy set may contain at most 128 TCP, UDP, and HTTP
 entries combined. An oversized set prevents server startup. During hot reload,
 it rejects the complete candidate, retains the previous snapshot, and logs the
 validation failure without exposing credentials.
 
-Across all Managed records, TCP remote ports, UDP remote ports, and HTTP domains
-must each be globally unique. TCP and UDP may use the same numeric port because
-they use different network protocols. Managed resources remain reserved for
-their configured ClientID while the client is offline, so Shared or Governed
-clients cannot claim them. A conflict prevents startup or rejects the complete
-hot-reload candidate before it is published.
+Managed HTTP domains must be unique. Only members of a valid [mirror group](../proxy-mirroring/README.md) can share a port within one protocol. TCP and UDP may use the same port number. Reservations persist while clients are offline, so Shared and Governed clients cannot claim them. Conflicts prevent startup or reject the entire reload.
 
 Managed mode enforces behavior in the Portway protocol and official client. It
 is not remote attestation and cannot make a client machine trustworthy if its
@@ -208,41 +205,7 @@ authentication:
   managed_clients_path: ./managed
 ```
 
-At startup and every configuration reload, Portway validates that:
-
-- every independent ClientID is unique;
-- every Token is unique across this server's Shared, Governed, and Managed
-  records;
-- a ClientID does not appear in both Governed and Managed directories;
-- permissions, quotas, ports, domains, and Managed proxy sets are valid.
-
-The client does not configure a mode. Its Token selects one record, while
-Governed and Managed authentication also requires the configured ClientID to
-match that record. After identity validation, the server returns the associated
-mode and confirmed ClientID over the protected channel.
-
-## Reloading, revocation, and failure behavior
-
-The server reloads its main configuration and authentication directories as one
-validated candidate. A malformed, conflicting, oversized, or incomplete
-candidate is rejected in full, and the previous effective configuration remains
-active.
-
-Credential and policy changes are fail-closed:
-
-- changing Shared Token disconnects all Shared sessions; changing a Governed or
-  Managed Token disconnects only that ClientID, including recoverable sessions;
-- unrelated authentication records and Sessions remain current;
-- changing Governed permissions closes that client's sessions, bindings,
-  pending tickets, and active links;
-- changing Managed proxy configuration performs an online prepare/activate
-  rollout; an incomplete switch leaves the session inactive and reconnects to
-  the latest desired configuration.
-
-For policy-only and Managed configuration-only changes, unrelated clients remain
-active. Fields that cannot be safely reloaded, such as the selected transport or
-listener addresses, are rejected with a restart-required error instead of being
-partially applied.
+At startup and reload the server checks cross-directory ClientID uniqueness, Token uniqueness, permissions, quotas and resource conflicts. Successful authentication returns the mode and ClientID over the protected channel. Before rotating credentials, editing permissions or updating Managed declarations, check [reload and connection impact](../reload/README.md).
 
 ## Operational guidance
 

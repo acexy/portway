@@ -38,20 +38,13 @@ func TestServeControlMessagesAcceptsGracefulClose(t *testing.T) {
 	}
 	writer := control.NewWriter(serverConnection)
 	go func() {
-		gracefullyClosed, err := service.serveControlMessages(
-			serverConnection,
-			"client-one",
-			"session-one",
-			logging.New("test").WithFields(map[string]any{
+		gracefullyClosed, err := service.serveControlMessages(serverConnection, &controlSession{
+			clientID: "client-one", sessionID: "session-one", logger: logging.New("test").WithFields(map[string]any{
 				"client_id":  "client-one",
 				"session_id": "session-one",
 			}),
-			writer,
-			[]protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityJSONControl},
-			authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-			false,
-			nil,
-		)
+			writer: writer, capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
+		}, false, nil)
 		results <- serverResult{gracefullyClosed: gracefullyClosed, err: err}
 	}()
 
@@ -106,17 +99,10 @@ func TestServeControlMessagesRequiresInitialConfigurationSynchronization(t *test
 	results := make(chan error, 1)
 	service := &Service{}
 	go func() {
-		_, err := service.serveControlMessages(
-			serverConnection,
-			"client-one",
-			"session-one",
-			logging.New("test"),
-			control.NewWriter(serverConnection),
-			[]protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityJSONControl},
-			authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-			true,
-			nil,
-		)
+		_, err := service.serveControlMessages(serverConnection, &controlSession{
+			clientID: "client-one", sessionID: "session-one", logger: logging.New("test"),
+			writer: control.NewWriter(serverConnection), capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
+		}, true, nil)
 		results <- err
 	}()
 
@@ -143,17 +129,10 @@ func TestServeControlMessagesRejectsTCPMessageWithoutCapability(t *testing.T) {
 	results := make(chan error, 1)
 	service := &Service{}
 	go func() {
-		_, err := service.serveControlMessages(
-			serverConnection,
-			"client-one",
-			"session-one",
-			logging.New("test"),
-			control.NewWriter(serverConnection),
-			[]protocol.Capability{protocol.CapabilityJSONControl},
-			authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-			true,
-			nil,
-		)
+		_, err := service.serveControlMessages(serverConnection, &controlSession{
+			clientID: "client-one", sessionID: "session-one", logger: logging.New("test"),
+			writer: control.NewWriter(serverConnection), capabilities: []protocol.Capability{protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
+		}, true, nil)
 		results <- err
 	}()
 
@@ -215,8 +194,10 @@ func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
 	var activations atomic.Int32
 	done := make(chan error, 1)
 	go func() {
-		_, err := service.serveControlMessages(server, "client", "session", logger, writer,
-			[]protocol.Capability{protocol.CapabilityTCP}, auth, true, func() { activations.Add(1) })
+		_, err := service.serveControlMessages(server, &controlSession{
+			clientID: "client", sessionID: "session", logger: logger, writer: writer,
+			capabilities: []protocol.Capability{protocol.CapabilityTCP}, authentication: auth,
+		}, true, func() { activations.Add(1) })
 		done <- err
 	}()
 	defer func() {

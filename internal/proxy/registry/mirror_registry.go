@@ -22,6 +22,44 @@ func (manager *Registry) ConfigureMirrorGroups(configuration config.ProxyMirrorC
 }
 
 func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyMirrorConfig) error {
+	candidatesTCP, candidatesUDP := newMirrorGroups(configuration)
+	manager.mutex.Lock()
+	if manager.closed {
+		manager.mutex.Unlock()
+		return fmt.Errorf("proxy registry is closed")
+	}
+	if err := manager.adoptMirrorEndpointsLocked(candidatesTCP, candidatesUDP); err != nil {
+		manager.mutex.Unlock()
+		return err
+	}
+	retire := manager.replaceMirrorGroupsLocked(candidatesTCP, candidatesUDP)
+	responseUpdates := make(map[*mirror.TCPSession]string)
+	var joins []mirrorTCPJoin
+	for _, group := range candidatesTCP {
+		for session := range group.tcpSessions {
+			responseUpdates[session] = group.configuration.PrimaryClientID
+		}
+	}
+	for clientID, state := range manager.clients {
+		if state.active {
+			joins = append(joins, manager.mirrorTCPJoinsLocked(clientID, state)...)
+		}
+	}
+	manager.mutex.Unlock()
+
+	// Publish response eligibility without waiting for an in-flight bounded write.
+	for session, primary := range responseUpdates {
+		session.SetPrimary(primary)
+	}
+	for _, join := range joins {
+		join.session.AddTarget(join.target)
+	}
+
+	retire()
+	return nil
+}
+
+func newMirrorGroups(configuration config.ProxyMirrorConfig) (map[uint16]*mirrorGroup, map[uint16]*mirrorGroup) {
 	candidatesTCP := make(map[uint16]*mirrorGroup)
 	candidatesUDP := make(map[uint16]*mirrorGroup)
 	appendGroups := func(mode authentication.Mode, groups []config.ProxyMirrorGroupConfig) {
@@ -46,11 +84,11 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 	appendGroups(authentication.ModeGoverned, configuration.Governed)
 	appendGroups(authentication.ModeManaged, configuration.Managed)
 
-	manager.mutex.Lock()
-	if manager.closed {
-		manager.mutex.Unlock()
-		return fmt.Errorf("proxy registry is closed")
-	}
+	return candidatesTCP, candidatesUDP
+}
+
+// Only candidates are modified until all ports have passed ownership checks.
+func (manager *Registry) adoptMirrorEndpointsLocked(candidatesTCP, candidatesUDP map[uint16]*mirrorGroup) error {
 	for port, candidate := range candidatesTCP {
 		if existing := manager.tcpMirrorGroups[port]; existing != nil {
 			candidate.tcpEndpoint = existing.tcpEndpoint
@@ -63,12 +101,11 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 		}
 		if endpoint := manager.endpoints[port]; endpoint != nil {
 			binding := manager.endpointBindings[port]
-			state := (*clientState)(nil)
+			var state *clientState
 			if binding != nil {
 				state = manager.clients[binding.clientID]
 			}
 			if binding == nil || !candidate.allows(binding.clientID, state) {
-				manager.mutex.Unlock()
 				return fmt.Errorf("mirror TCP port %d is already in use", port)
 			}
 			candidate.tcpEndpoint = endpoint
@@ -87,18 +124,22 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 		}
 		if endpoint := manager.udpEndpoints[port]; endpoint != nil {
 			binding := manager.udpEndpointBindings[port]
-			state := (*clientState)(nil)
+			var state *clientState
 			if binding != nil {
 				state = manager.clients[binding.clientID]
 			}
 			if binding == nil || !candidate.allows(binding.clientID, state) {
-				manager.mutex.Unlock()
 				return fmt.Errorf("mirror UDP port %d is already in use", port)
 			}
 			candidate.udpEndpoint = endpoint
 			candidate.udpMembers[binding.clientID] = binding
 		}
 	}
+
+	return nil
+}
+
+func (manager *Registry) replaceMirrorGroupsLocked(candidatesTCP, candidatesUDP map[uint16]*mirrorGroup) func() {
 	removedTCP := make(map[uint16]*proxytcp.Endpoint)
 	removedUDP := make(map[uint16]*proxyudp.Endpoint)
 	removedBindings := make([]string, 0)
@@ -110,21 +151,11 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 				session.Cancel()
 			}
 		}
-		if candidate == nil {
-			if old.tcpEndpoint != nil {
-				removedTCP[port] = old.tcpEndpoint
-			}
-			for _, binding := range old.tcpMembers {
-				removedBindings = append(removedBindings, binding.bindingID)
-				if state := manager.clients[binding.clientID]; state != nil &&
-					state.tcpProxies[binding.declaration.Name] == binding {
-					delete(state.tcpProxies, binding.declaration.Name)
-				}
-			}
-			continue
+		if candidate == nil && old.tcpEndpoint != nil {
+			removedTCP[port] = old.tcpEndpoint
 		}
 		for clientID, binding := range old.tcpMembers {
-			if candidate.tcpMembers[clientID] != binding {
+			if candidate == nil || candidate.tcpMembers[clientID] != binding {
 				removedBindings = append(removedBindings, binding.bindingID)
 				if state := manager.clients[binding.clientID]; state != nil &&
 					state.tcpProxies[binding.declaration.Name] == binding {
@@ -135,21 +166,11 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 	}
 	for port, old := range manager.udpMirrorGroups {
 		candidate := candidatesUDP[port]
-		if candidate == nil {
-			if old.udpEndpoint != nil {
-				removedUDP[port] = old.udpEndpoint
-			}
-			for _, binding := range old.udpMembers {
-				removedUDPBindings = append(removedUDPBindings, binding)
-				if state := manager.clients[binding.clientID]; state != nil &&
-					state.udpProxies[binding.declaration.Name] == binding {
-					delete(state.udpProxies, binding.declaration.Name)
-				}
-			}
-			continue
+		if candidate == nil && old.udpEndpoint != nil {
+			removedUDP[port] = old.udpEndpoint
 		}
 		for clientID, binding := range old.udpMembers {
-			if candidate.udpMembers[clientID] != binding {
+			if candidate == nil || candidate.udpMembers[clientID] != binding {
 				removedUDPBindings = append(removedUDPBindings, binding)
 				if state := manager.clients[binding.clientID]; state != nil &&
 					state.udpProxies[binding.declaration.Name] == binding {
@@ -158,6 +179,7 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 			}
 		}
 	}
+
 	// Keep the live-session owner stable when an endpoint remains authorized.
 	for port, candidate := range candidatesTCP {
 		if old := manager.tcpMirrorGroups[port]; old != nil && old.mode == candidate.mode {
@@ -191,7 +213,7 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 		delete(manager.endpointBindings, port)
 		endpoint := group.tcpEndpoint
 		endpoint.SetHandler(func(visitor net.Conn) {
-			go manager.openMirrorVisitor(group, endpoint, visitor)
+			manager.openMirrorVisitor(group, endpoint, visitor)
 		})
 	}
 	for port, group := range candidatesUDP {
@@ -200,9 +222,8 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 		}
 		manager.udpEndpoints[port] = group.udpEndpoint
 		delete(manager.udpEndpointBindings, port)
-		groupSnapshot := group
 		group.udpEndpoint.SetHandler(func(source netip.AddrPort, payload []byte) {
-			manager.handleMirrorDatagram(groupSnapshot, source, payload)
+			manager.handleMirrorDatagram(group, source, payload)
 		})
 		for clientID, binding := range group.udpMembers {
 			binding.runtime.SetResponseEnabled(clientID == group.configuration.PrimaryClientID)
@@ -214,36 +235,18 @@ func (manager *Registry) configureMirrorGroupsLocked(configuration config.ProxyM
 	for port := range removedUDP {
 		delete(manager.udpEndpoints, port)
 	}
-	responseUpdates := make(map[*mirror.TCPSession]string)
-	var joins []mirrorTCPJoin
-	for _, group := range candidatesTCP {
-		for session := range group.tcpSessions {
-			responseUpdates[session] = group.configuration.PrimaryClientID
-		}
-	}
-	for clientID, state := range manager.clients {
-		if state.active {
-			joins = append(joins, manager.mirrorTCPJoinsLocked(clientID, state)...)
-		}
-	}
-	manager.mutex.Unlock()
 
-	// Publish response eligibility without waiting for an in-flight bounded write.
-	for session, primary := range responseUpdates {
-		session.SetPrimary(primary)
+	return func() {
+		closeTCPEndpoints(removedTCP)
+		closeUDPEndpoints(removedUDP)
+		for _, bindingID := range removedBindings {
+			manager.linkBroker.CancelBinding(bindingID)
+		}
+		for _, binding := range removedUDPBindings {
+			binding.close()
+		}
+
 	}
-	for _, join := range joins {
-		join.session.AddTarget(join.target)
-	}
-	closeTCPEndpoints(removedTCP)
-	closeUDPEndpoints(removedUDP)
-	for _, bindingID := range removedBindings {
-		manager.linkBroker.CancelBinding(bindingID)
-	}
-	for _, binding := range removedUDPBindings {
-		binding.close()
-	}
-	return nil
 }
 
 func (group *mirrorGroup) allows(clientID string, state *clientState) bool {
@@ -258,23 +261,6 @@ func (group *mirrorGroup) allowsMode(clientID string, mode authentication.Mode) 
 		return false
 	}
 	return coll.SliceContains(group.configuration.ClientIDs, clientID)
-}
-
-func (manager *Registry) mirrorGroupLocked(
-	clientID string,
-	state *clientState,
-	declaration protocol.ProxyDeclaration,
-) *mirrorGroup {
-	var group *mirrorGroup
-	if declaration.Type == protocol.ProxyTypeTCP {
-		group = manager.tcpMirrorGroups[declaration.RemotePort]
-	} else if declaration.Type == protocol.ProxyTypeUDP {
-		group = manager.udpMirrorGroups[declaration.RemotePort]
-	}
-	if group == nil || !group.allows(clientID, state) {
-		return nil
-	}
-	return group
 }
 
 func (manager *Registry) handleMirrorDatagram(

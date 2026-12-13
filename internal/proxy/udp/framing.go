@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/acexy/portway/internal/protocol"
 )
 
 const frameHeaderSize = 4
@@ -100,10 +102,10 @@ func WriteDatagram(writer io.Writer, payload []byte, maxSize int) error {
 	}
 	var header [frameHeaderSize]byte
 	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
-	if err := writeAll(writer, header[:]); err != nil {
+	if err := protocol.WriteFull(writer, header[:], io.ErrNoProgress); err != nil {
 		return err
 	}
-	return writeAll(writer, payload)
+	return protocol.WriteFull(writer, payload, io.ErrNoProgress)
 }
 
 // writeDatagramBuffer borrows storage exclusively for this synchronous write.
@@ -124,19 +126,5 @@ func writeDatagramBuffer(writer io.Writer, payload []byte, maxSize int, buffer [
 	buffer = buffer[:length]
 	binary.BigEndian.PutUint32(buffer[:frameHeaderSize], uint32(len(payload)))
 	copy(buffer[frameHeaderSize:], payload)
-	return writeAll(writer, buffer)
-}
-
-func writeAll(writer io.Writer, payload []byte) error {
-	for len(payload) > 0 {
-		written, err := writer.Write(payload)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrNoProgress
-		}
-		payload = payload[written:]
-	}
-	return nil
+	return protocol.WriteFull(writer, buffer, io.ErrNoProgress)
 }

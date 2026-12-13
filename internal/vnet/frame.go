@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/acexy/portway/internal/protocol"
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
 )
 
@@ -18,13 +19,19 @@ func WritePacket(writer io.Writer, packet []byte, mtu uint16) error {
 	if len(packet) == 0 || len(packet) > int(mtu) {
 		return fmt.Errorf("%w: packet length exceeds MTU", packetdata.ErrInvalidPacket)
 	}
-	header := [packetFrameHeaderSize]byte{packetFrameVersion}
-	binary.BigEndian.PutUint16(header[2:], uint16(len(packet)))
-	if err := writeAll(writer, header[:]); err != nil {
-		return fmt.Errorf("write VNet packet header: %w", err)
+	return writePacketFrame(writer, packet, make([]byte, packetFrameHeaderSize+len(packet)))
+}
+
+// The caller owns the MTU-sized frame until the synchronous write completes.
+func writePacketFrame(writer io.Writer, packet, frame []byte) error {
+	if len(packet) == 0 || len(packet) > len(frame)-packetFrameHeaderSize {
+		return fmt.Errorf("%w: packet length exceeds MTU", packetdata.ErrInvalidPacket)
 	}
-	if err := writeAll(writer, packet); err != nil {
-		return fmt.Errorf("write VNet packet payload: %w", err)
+	frame[0], frame[1] = packetFrameVersion, 0
+	binary.BigEndian.PutUint16(frame[2:], uint16(len(packet)))
+	copy(frame[packetFrameHeaderSize:], packet)
+	if err := protocol.WriteFull(writer, frame[:packetFrameHeaderSize+len(packet)], io.ErrShortWrite); err != nil {
+		return fmt.Errorf("write VNet packet frame: %w", err)
 	}
 	return nil
 }
@@ -50,18 +57,4 @@ func ReadPacket(reader io.Reader, mtu uint16) ([]byte, error) {
 		return nil, err
 	}
 	return packet, nil
-}
-
-func writeAll(writer io.Writer, value []byte) error {
-	for len(value) != 0 {
-		written, err := writer.Write(value)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-		value = value[written:]
-	}
-	return nil
 }

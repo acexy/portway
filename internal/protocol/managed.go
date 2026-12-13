@@ -53,19 +53,10 @@ type ManagedConfigActivate struct {
 // ManagedConfigurationDigest returns the canonical digest used by both peers.
 func ManagedConfigurationDigest(
 	proxies []ManagedProxy,
-	forwardSets ...[]ManagedForward,
+	forwards []ManagedForward,
 ) (string, error) {
-	if len(forwardSets) == 0 {
-		encoded, err := json.ToBytesError(proxies)
-		if err != nil {
-			return "", fmt.Errorf("encode managed configuration: %w", err)
-		}
-		digest := sha256.Sum256(encoded)
-		return hex.EncodeToString(digest[:]), nil
-	}
-	forwards := []ManagedForward{}
-	if len(forwardSets) != 0 && forwardSets[0] != nil {
-		forwards = forwardSets[0]
+	if proxies == nil || forwards == nil {
+		return "", fmt.Errorf("managed configuration requires both proxies and forwards arrays")
 	}
 	encoded, err := json.ToBytesError(struct {
 		Proxies  []ManagedProxy   `json:"proxies"`
