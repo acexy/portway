@@ -74,6 +74,47 @@ func TestVNetDestinationFailureDoesNotFailSource(t *testing.T) {
 	}
 }
 
+func TestVNetHeartbeatSuspensionInvalidatesPoolAndResumesOnce(t *testing.T) {
+	configuration := config.DefaultServer().VirtualNetwork
+	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "client", IP: "172.20.0.2"}}
+	runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, nil)
+	defer runtime.Close()
+	runtime.attach("client", "session", 1, authentication.Context{}, control.NewWriter(discardConnection{}), false)
+	if err := runtime.assign("client", "session"); err != nil {
+		t.Fatal(err)
+	}
+	old := runtime.sessions["client"].poolGeneration
+	_, err := runtime.broker.Prepare(vnet.PoolSpec{
+		ClientID: "client", SessionID: "session", VirtualIP: "172.20.0.2",
+		PoolGeneration: old, ChannelCount: 1, MTU: 1150, WriteTimeout: time.Second,
+	}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := false
+	isActive := func(string, string) bool { return active }
+	runtime.suspend("client", "session", isActive)
+	if runtime.broker.Statistics().Pending != 0 || runtime.poolIsCurrent("client", "session", old) {
+		t.Fatal("suspension did not revoke old channels")
+	}
+	if err := runtime.routeClientPacket("client", "session", old, nil); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("retired pool reached the router: %v", err)
+	}
+	if err := runtime.assign("client", "session"); err != nil || runtime.sessions["client"].poolGeneration != 0 {
+		t.Fatal("late assignment revived suspended channels")
+	}
+	active = true
+	if err := runtime.resume("client", "session"); err != nil {
+		t.Fatal(err)
+	}
+	next := runtime.sessions["client"].poolGeneration
+	runtime.suspend("client", "session", isActive)
+	runtime.suspend("client", "older", isActive)
+	if err := runtime.resume("client", "session"); err != nil || next <= old || !runtime.poolIsCurrent("client", "session", next) {
+		t.Fatal("late suspension replaced a recovered generation")
+	}
+}
+
 func TestVNetDelayedStatusDoesNotRejectControlSession(t *testing.T) {
 	runtime := &serverVNetRuntime{sessions: map[string]serverVNetSession{
 		"client": {sessionID: "session", poolGeneration: 2, configGeneration: 2, writer: control.NewWriter(discardConnection{})},

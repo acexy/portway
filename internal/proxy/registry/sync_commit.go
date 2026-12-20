@@ -73,14 +73,18 @@ func (manager *Registry) publishSync(plan syncCommitPreparation) (SyncResult, fu
 	return result, func() {
 		closeTCPEndpoints(removedEndpoints)
 		closeUDPEndpoints(removedUDPEndpoints)
+		ids := make([]string, 0, len(removedProxyNames)+len(removedUDPBindings))
 		for _, name := range removedProxyNames {
-			manager.linkBroker.CancelBinding(existingProxies[name].bindingID)
+			ids = append(ids, existingProxies[name].bindingID)
 		}
+		for _, binding := range removedUDPBindings {
+			ids = append(ids, binding.bindingID)
+		}
+		manager.linkBroker.CancelBindings(ids)
 		for _, binding := range removedHTTPBindings {
 			binding.close()
 		}
 		for _, binding := range removedUDPBindings {
-			manager.linkBroker.CancelBinding(binding.bindingID)
 			binding.close()
 		}
 	}

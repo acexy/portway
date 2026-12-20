@@ -62,6 +62,7 @@ func TestOperationsEndpointsReportLifecycleAndLowCardinalityMetrics(t *testing.T
 		"portway_tcp_mirror_groups 0\n",
 		"portway_udp_mirror_members 0\n",
 		"portway_udp_associations 0\n",
+		"portway_udp_endpoint_failures_total 0\n",
 	} {
 		if !strings.Contains(body, expected) {
 			t.Fatalf("metrics do not contain %q:\n%s", expected, body)

@@ -56,6 +56,7 @@ func TestReverseProxyReturnsGatewayTimeoutForUpstreamTimeout(t *testing.T) {
 	binding := NewBinding(
 		ctx,
 		config.DefaultServer().Proxies.HTTP.HTTPConfig,
+		"client",
 		"binding-one",
 		"app.example.com",
 		broker,
@@ -86,6 +87,30 @@ func TestReverseProxyReturnsGatewayTimeoutForUpstreamTimeout(t *testing.T) {
 	if result.StatusCode != stdhttp.StatusGatewayTimeout ||
 		result.ErrorCode != "upstream_timeout" || result.Err == nil {
 		t.Fatalf("request result = %+v, want upstream timeout", result)
+	}
+}
+
+func TestNoBodyDoesNotLimitSlowResponse(t *testing.T) {
+	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
+	configuration.RequestBodyTimeout = 10 * time.Millisecond
+	binding, cleanup := newTestBinding(t, configuration)
+	defer cleanup()
+	binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+		select {
+		case <-request.Context().Done():
+			return nil, request.Context().Err()
+		case <-time.After(3 * configuration.RequestBodyTimeout):
+		}
+		return &stdhttp.Response{
+			StatusCode: stdhttp.StatusOK, Header: make(stdhttp.Header),
+			Body: io.NopCloser(strings.NewReader("ok")), ContentLength: 2,
+		}, nil
+	})
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(stdhttp.MethodGet, "http://app.example.com/", nil)
+	binding.ServeHTTP(response, request)
+	if response.Code != stdhttp.StatusOK || response.Body.String() != "ok" {
+		t.Fatalf("empty request interrupted slow response: %d %q", response.Code, response.Body.String())
 	}
 }
 
@@ -158,7 +183,7 @@ func newTestBinding(t *testing.T, configuration config.HTTPConfig) (*Binding, fu
 	ctx, cancel := context.WithCancel(context.Background())
 	broker := link.NewBroker(ctx)
 	binding := NewBinding(
-		ctx, configuration, "binding-one", "app.example.com", broker,
+		ctx, configuration, "client", "binding-one", "app.example.com", broker,
 		NewConnectionLimiter(1), nil,
 	)
 	return binding, func() {
@@ -174,6 +199,7 @@ func TestReverseProxyForwardsValidatedClientIPChain(t *testing.T) {
 	binding := NewBinding(
 		ctx,
 		config.DefaultServer().Proxies.HTTP.HTTPConfig,
+		"client",
 		"binding-one",
 		"app.example.com",
 		broker,

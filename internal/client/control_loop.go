@@ -15,6 +15,8 @@ import (
 	"github.com/acexy/portway/internal/vnet/system"
 )
 
+const businessQueueCapacity = 8
+
 func (s *Service) runControlLoop(
 	ctx context.Context,
 	connection net.Conn,
@@ -28,22 +30,44 @@ func (s *Service) runControlLoop(
 	sessionContext, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
 
+	// Only the reader updates queue statistics. Read them after both tasks
+	// have joined, including a final wait interrupted by cancellation.
+	var queueStats controlQueueStats
+	var heartbeatFailed bool
+	heartbeat.logger = sessionLogger
+	defer func() {
+		if queueStats.blocked == 0 {
+			return
+		}
+		fields := map[string]any{
+			"event": "control_queue_summary", "blocked_count": queueStats.blocked,
+			"wait_us": queueStats.total.Microseconds(), "max_wait_us": queueStats.longest.Microseconds(),
+			"peak_depth": queueStats.peak, "capacity": businessQueueCapacity, "heartbeat_failed": heartbeatFailed,
+		}
+		if heartbeatFailed {
+			sessionLogger.WarnWithFields("control queue congestion observed during failed heartbeat session", nil, fields)
+		} else {
+			sessionLogger.DebugWithFields("control queue congestion summary", fields)
+		}
+	}()
+
 	// The reader remains available during the bounded graceful-close window
 	// after the process context is canceled so it can deliver close_ack.
 	readerContext, cancelReader := context.WithCancel(context.WithoutCancel(ctx))
-	// Business dispatch has one bounded slot; Pong updates bypass this queue.
-	messages := make(chan protocol.Envelope, 1)
+	// Absorb short bursts while bounding retained payloads to eight frames.
+	messages := make(chan protocol.Envelope, businessQueueCapacity)
 	readErrors := make(chan error, 1)
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		readControlMessages(readerContext, connection, messages, readErrors, heartbeat)
+		queueStats = readControlMessages(readerContext, connection, messages, readErrors, heartbeat)
 	}()
 	defer func() { cancelReader(); _ = connection.Close(); <-readerDone }()
 	heartbeatDone := make(chan struct{})
 	go func() {
 		defer close(heartbeatDone)
 		if err := runHeartbeat(sessionContext, writer, heartbeat, sessionLogger); err != nil {
+			heartbeatFailed = sessionContext.Err() == nil
 			select {
 			case readErrors <- err:
 			default:
@@ -213,13 +237,45 @@ func waitCloseAcknowledgment(
 	}
 }
 
+type controlQueueStats struct {
+	blocked uint64
+	total   time.Duration
+	longest time.Duration
+	peak    int
+}
+
+// A full queue must preserve ordering and cancellation. Measure only the
+// blocking path so ordinary delivery does not need a clock read.
+func (stats *controlQueueStats) deliver(ctx context.Context, messages chan<- protocol.Envelope, envelope protocol.Envelope) bool {
+	select {
+	case messages <- envelope:
+		return true
+	case <-ctx.Done():
+		return false
+	default:
+	}
+	stats.blocked++
+	stats.peak = max(stats.peak, cap(messages))
+	start := time.Now()
+	delivered := false
+	select {
+	case messages <- envelope:
+		delivered = true
+	case <-ctx.Done():
+	}
+	wait := time.Since(start)
+	stats.total += wait
+	stats.longest = max(stats.longest, wait)
+	return delivered
+}
+
 func readControlMessages(
 	ctx context.Context,
 	connection net.Conn,
 	messages chan<- protocol.Envelope,
 	readErrors chan<- error,
 	heartbeat *heartbeatState,
-) {
+) (stats controlQueueStats) {
 	defer close(messages)
 
 	for {
@@ -241,9 +297,7 @@ func readControlMessages(
 			}
 			continue
 		}
-		select {
-		case messages <- envelope:
-		case <-ctx.Done():
+		if !stats.deliver(ctx, messages, envelope) {
 			return
 		}
 	}

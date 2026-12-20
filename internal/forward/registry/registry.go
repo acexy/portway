@@ -48,6 +48,13 @@ type bindingSet struct {
 	bindings map[string]*binding
 }
 
+func (set *bindingSet) appendIDs(ids []string) []string {
+	for _, current := range set.bindings {
+		ids = append(ids, current.bindingID)
+	}
+	return ids
+}
+
 // Registry owns active Forward Bindings.
 type Registry struct {
 	mutex         sync.RWMutex
@@ -260,7 +267,7 @@ func (registry *Registry) handlerFactory(current binding) link.StreamHandlerFact
 	case protocol.ForwardTypeUDP:
 		configuration := registry.udpConfig()
 		return forwardudp.TargetHandlerFactory(
-			address, configuration.MaxDatagramSize, configuration.LinkWriteTimeout, authorize,
+			address, configuration.MaxDatagramSize, configuration.LinkWriteTimeout, configuration.AssociationIdleTimeout, authorize,
 		)
 	default:
 		return func(context.Context) (link.StreamHandler, func(), error) {
@@ -277,9 +284,7 @@ func (registry *Registry) Remove(clientID string, sessionID string) {
 	delete(registry.sessions, key)
 	registry.mutex.Unlock()
 	if removed != nil {
-		for _, current := range removed.bindings {
-			registry.broker.CancelBinding(current.bindingID)
-		}
+		registry.broker.CancelBindings(removed.appendIDs(nil))
 	}
 }
 
@@ -322,9 +327,7 @@ func (registry *Registry) ApplyPolicy(
 		}
 	}
 	registry.mutex.Unlock()
-	for _, bindingID := range affected {
-		registry.broker.CancelBinding(bindingID)
-	}
+	registry.broker.CancelBindings(affected)
 	return notifications
 }
 
@@ -335,11 +338,11 @@ func (registry *Registry) Close() {
 	sessions := registry.sessions
 	registry.sessions = nil
 	registry.mutex.Unlock()
+	var ids []string
 	for _, session := range sessions {
-		for _, current := range session.bindings {
-			registry.broker.CancelBinding(current.bindingID)
-		}
+		ids = session.appendIDs(ids)
 	}
+	registry.broker.CancelBindings(ids)
 }
 
 // bindingLocked requires the Registry read or write lock.

@@ -82,7 +82,7 @@ func TestConnectionLimiterReclaimsIdlePoolWithoutClosingActiveRequest(t *testing
 	unregister := limiter.register(transport)
 	defer unregister()
 	defer transport.CloseIdleConnections()
-	client := &stdhttp.Client{Transport: limiter.track(transport)}
+	client := &stdhttp.Client{Transport: limiter.track(transport, "client")}
 	response, err := client.Get(server.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -108,6 +108,10 @@ func TestConnectionLimiterReclaimsIdlePoolWithoutClosingActiveRequest(t *testing
 	if limiter.idle.Len() != 1 {
 		t.Fatal("idle notifications were not deduplicated")
 	}
+	limiter.ReclaimIdle("other", func() bool { return false })
+	if limiter.idle.Len() != 1 || len(limiter.slots) != 1 {
+		t.Fatal("unrelated client evicted the idle pool")
+	}
 	// Failed admission must not mark active-only pools for deferred closure.
 	select {
 	case <-firstConnectionClosed:
@@ -125,5 +129,79 @@ func TestConnectionLimiterReclaimsIdlePoolWithoutClosingActiveRequest(t *testing
 	unregister()
 	if len(limiter.pools) != 0 || limiter.idle.Len() != 0 {
 		t.Fatal("closed binding retained its pool registration")
+	}
+}
+
+func BenchmarkReclaimIdle(b *testing.B) {
+	for _, count := range []int{1, 1000, 10000} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			limiter := NewConnectionLimiter(count)
+			for range count {
+				pool := &stdhttp.Transport{}
+				limiter.register(pool)
+				limiter.markIdle(idlePool{pool: pool, clientID: "other"})
+			}
+			target := idlePool{pool: &stdhttp.Transport{}, clientID: "target"}
+			limiter.register(target.pool)
+			b.ReportAllocs()
+			for b.Loop() {
+				limiter.markIdle(target)
+				limiter.ReclaimIdle("target", func() bool { return false })
+			}
+			if limiter.idle.Len() != count {
+				b.Fatal("unexpected idle candidate count")
+			}
+		})
+	}
+}
+
+func TestIdleIndexPreservesOrderAndExcludesNewReports(t *testing.T) {
+	limiter := NewConnectionLimiter(3)
+	first := idlePool{pool: &stdhttp.Transport{}, clientID: "first"}
+	other := idlePool{pool: &stdhttp.Transport{}, clientID: "other"}
+	last := idlePool{pool: &stdhttp.Transport{}, clientID: "first"}
+	var unregister []func()
+	for _, pool := range []idlePool{first, other, last} {
+		unregister = append(unregister, limiter.register(pool.pool))
+		limiter.markIdle(pool)
+		limiter.markIdle(pool)
+	}
+	limit := limiter.idleCutoff("first")
+	if limiter.takeIdle("first", limit) != first.pool {
+		t.Fatal("client queue lost its first pool")
+	}
+	limiter.markIdle(first)
+	if limiter.takeIdle("first", limit) != last.pool || limiter.takeIdle("first", limit) != nil {
+		t.Fatal("reclamation crossed the original client snapshot")
+	}
+	if limiter.takeIdle("", limit) != other.pool || limiter.takeIdle("", limit) != nil {
+		t.Fatal("global index retained a removed pool or lost a peer")
+	}
+	for _, remove := range unregister {
+		remove()
+	}
+	limiter.markIdle(first)
+	if len(limiter.pools) != 0 || limiter.idle.Len() != 0 || len(limiter.byClient) != 0 {
+		t.Fatal("late notification revived a closed pool")
+	}
+}
+
+func TestConcurrentIdleReclamationAndUnregister(t *testing.T) {
+	limiter := NewConnectionLimiter(1)
+	entry := idlePool{pool: &stdhttp.Transport{}, clientID: "client"}
+	remove := limiter.register(entry.pool)
+	var workers sync.WaitGroup
+	for _, id := range []string{"", entry.clientID} {
+		workers.Go(func() {
+			for range 100 {
+				limiter.markIdle(entry)
+				limiter.ReclaimIdle(id, func() bool { return false })
+			}
+		})
+	}
+	workers.Go(remove)
+	workers.Wait()
+	if limiter.idle.Len() != 0 || len(limiter.byClient) != 0 {
+		t.Fatal("unregistered pool left an idle entry")
 	}
 }

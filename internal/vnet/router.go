@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -48,9 +49,9 @@ type Destination struct {
 }
 
 // Queued packets retain only the two generations they depend on. The router
-// lock protects revocation; a reconnect can never revive an old generation.
+// owner only revokes a generation once. A reconnect always gets a new one.
 type nodeGeneration struct {
-	revoked bool
+	revoked atomic.Bool
 }
 
 type endpointPolicy struct {
@@ -69,6 +70,7 @@ type routingPolicy struct {
 }
 
 type flowState struct {
+	activity     sync.Mutex
 	serviceIP    netip.Addr
 	servicePort  uint16
 	protocol     uint8
@@ -80,14 +82,14 @@ type flowState struct {
 
 // Router owns the bounded authorization state for VNet packet routing.
 type Router struct {
-	policyGeneration    uint64
-	mutex               sync.Mutex
+	policyGeneration    atomic.Uint64
+	mutex               sync.RWMutex
 	admission           flowcontrol.Admission
-	capacityRejected    uint64
+	capacityRejected    atomic.Uint64
 	rateRejected        uint64
 	policyRejected      uint64
 	policy              routingPolicy
-	flows               map[packetdata.Key]flowState
+	flows               map[packetdata.Key]*flowState
 	cleanupKeys         []packetdata.Key
 	cleanupCursor       int
 	nodeFlows           map[netip.Addr]int
@@ -109,7 +111,7 @@ func NewRouter(configuration config.VirtualNetworkConfig, maxFlows int) (*Router
 	}
 	return &Router{
 		policy:    policy,
-		flows:     make(map[packetdata.Key]flowState),
+		flows:     make(map[packetdata.Key]*flowState),
 		nodeFlows: make(map[netip.Addr]int),
 		maxFlows:  maxFlows,
 		tcpIdle:   flowcontrol.TCPFlowIdle,
@@ -126,7 +128,7 @@ func (router *Router) ApplyPolicy(configuration config.VirtualNetworkConfig) err
 	router.mutex.Lock()
 	previous := router.policy
 	router.policy = policy
-	router.policyGeneration++
+	router.policyGeneration.Add(1)
 	for key, state := range router.flows {
 		firstIP, secondIP := netip.AddrFrom4(key.FirstIP), netip.AddrFrom4(key.SecondIP)
 		first, firstExists := policy.byIP[firstIP]
@@ -150,7 +152,7 @@ func (router *Router) RemoveClient(clientID string) {
 		return
 	}
 	node := router.policy.byIP[clientIP]
-	node.generation.revoked = true
+	node.generation.revoked.Store(true)
 	node.generation = &nodeGeneration{}
 	router.policy.byIP[clientIP] = node
 	address := clientIP.As4()
@@ -171,14 +173,7 @@ func (router *Router) RouteClientPacket(
 	if err != nil {
 		return Destination{}, err
 	}
-	router.mutex.Lock()
-	defer router.mutex.Unlock()
-	ownedIP, exists := router.policy.byClientID[clientID]
-	if !exists || ownedIP != flow.SourceIP {
-		router.policyRejected++
-		return Destination{}, ErrSourceRejected
-	}
-	return router.routeLocked(flow, now)
+	return router.route(clientID, false, flow, now)
 }
 
 // AuthorizePeerFlow validates and records the first packet metadata of a direct flow.
@@ -188,14 +183,7 @@ func (router *Router) AuthorizePeerFlow(clientID string, flow packetdata.Flow, n
 		(flow.Protocol != packetdata.ProtocolTCP && flow.Protocol != packetdata.ProtocolUDP) {
 		return Destination{}, packetdata.ErrInvalidPacket
 	}
-	router.mutex.Lock()
-	defer router.mutex.Unlock()
-	ownedIP, exists := router.policy.byClientID[clientID]
-	if !exists || ownedIP != flow.SourceIP {
-		router.policyRejected++
-		return Destination{}, ErrSourceRejected
-	}
-	return router.routeLocked(flow, now)
+	return router.route(clientID, false, flow, now)
 }
 
 // RouteServerPacket validates and routes one packet read from the server TUN.
@@ -204,16 +192,60 @@ func (router *Router) RouteServerPacket(packet []byte, now time.Time) (Destinati
 	if err != nil {
 		return Destination{}, err
 	}
+	return router.route("", true, flow, now)
+}
+
+func (policy *routingPolicy) owns(clientID string, server bool, source netip.Addr) bool {
+	if server {
+		return source == policy.serverIP
+	}
+	owned, exists := policy.byClientID[clientID]
+	return exists && owned == source
+}
+
+func (router *Router) route(clientID string, server bool, flow packetdata.Flow, now time.Time) (Destination, error) {
+	key := packetdata.MakeKey(flow)
+	idle := router.udpIdle
+	if flow.Protocol == packetdata.ProtocolTCP {
+		idle = router.tcpIdle
+	}
+	// Policy updates prune revoked flows under the write lock. Readers only
+	// mutate the expiration of their own canonical, bidirectional flow.
+	if !flow.IsTCPReset() {
+		router.mutex.RLock()
+		state := router.flows[key]
+		// Repeated full-table misses must not queue an exclusive writer ahead
+		// of established traffic between scheduled cleanup batches.
+		if state == nil && now.Before(router.nextCapacityCleanup) && now.Before(router.nextCleanup) &&
+			router.policy.enabled && router.policy.owns(clientID, server, flow.SourceIP) &&
+			(flow.Protocol != packetdata.ProtocolTCP || flow.IsTCPStart()) &&
+			router.policy.serviceAllowed(flow.DestinationIP, flow.Protocol, flow.DestinationPort) && router.atCapacity(flow) {
+			router.capacityRejected.Add(1)
+			router.mutex.RUnlock()
+			return Destination{}, ErrFlowCapacity
+		}
+		if state != nil && state.channelCount == router.policy.packetChannels &&
+			now.Before(router.nextCleanup) && router.policy.owns(clientID, server, flow.SourceIP) {
+			state.activity.Lock()
+			current := now.Before(state.expiresAt)
+			if current {
+				state.extend(now.Add(idle))
+			}
+			state.activity.Unlock()
+			if current {
+				destination := router.destination(flow, state, router.policy.byIP[flow.DestinationIP])
+				router.mutex.RUnlock()
+				return destination, nil
+			}
+		}
+		router.mutex.RUnlock()
+	}
 	router.mutex.Lock()
 	defer router.mutex.Unlock()
-	if flow.SourceIP != router.policy.serverIP {
+	if !router.policy.owns(clientID, server, flow.SourceIP) {
 		router.policyRejected++
 		return Destination{}, ErrSourceRejected
 	}
-	return router.routeLocked(flow, now)
-}
-
-func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destination, error) {
 	if !router.policy.enabled {
 		router.policyRejected++
 		return Destination{}, ErrFlowRejected
@@ -227,7 +259,6 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 		router.removeExpiredLocked(now)
 		router.nextCleanup = now.Add(time.Second)
 	}
-	key := packetdata.MakeKey(flow)
 	state, active := router.flows[key]
 	if active && (!now.Before(state.expiresAt) ||
 		!router.policy.serviceAllowed(state.serviceIP, state.protocol, state.servicePort)) {
@@ -243,21 +274,15 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 			router.policyRejected++
 			return Destination{}, ErrFlowRejected
 		}
-		atCapacity := func() bool {
-			return len(router.flows) >= router.maxFlows ||
-				router.nodeFlows[flow.SourceIP] >= routerMaximumNodeFlows ||
-				router.nodeFlows[flow.DestinationIP] >= routerMaximumNodeFlows ||
-				router.admission.Count(flow.SourceIP, flow.DestinationIP) >= flowcontrol.MaximumPairFlows
-		}
-		if atCapacity() {
+		if router.atCapacity(flow) {
 			if !now.Before(router.nextCapacityCleanup) {
 				// Spread a full rotation over one second of sustained pressure.
 				batches := (len(router.flows) + routerCleanupBatchSize - 1) / routerCleanupBatchSize
 				router.nextCapacityCleanup = now.Add(time.Second / time.Duration(batches))
 				router.removeExpiredLocked(now)
 			}
-			if atCapacity() {
-				router.capacityRejected++
+			if router.atCapacity(flow) {
+				router.capacityRejected.Add(1)
 				return Destination{}, ErrFlowCapacity
 			}
 		}
@@ -265,11 +290,11 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 			if errors.Is(err, ErrFlowRate) {
 				router.rateRejected++
 			} else {
-				router.capacityRejected++
+				router.capacityRejected.Add(1)
 			}
 			return Destination{}, err
 		}
-		state = flowState{
+		state = &flowState{
 			serviceIP:    flow.DestinationIP,
 			servicePort:  flow.DestinationPort,
 			protocol:     flow.Protocol,
@@ -282,11 +307,7 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 		router.cleanupKeys = append(router.cleanupKeys, key)
 		router.flows[key] = state
 	}
-	if flow.Protocol == packetdata.ProtocolTCP {
-		state.expiresAt = now.Add(router.tcpIdle)
-	} else {
-		state.expiresAt = now.Add(router.udpIdle)
-	}
+	state.extend(now.Add(idle))
 	if state.channelCount != router.policy.packetChannels {
 		channelIndex, err := packetdata.ChannelIndex(flow, router.policy.packetChannels)
 		if err != nil {
@@ -297,12 +318,27 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 	}
 	if flow.IsTCPReset() {
 		router.removeFlowLocked(key)
-	} else {
-		router.flows[key] = state
 	}
+	return router.destination(flow, state, target), nil
+}
+
+func (router *Router) atCapacity(flow packetdata.Flow) bool {
+	return len(router.flows) >= router.maxFlows ||
+		router.nodeFlows[flow.SourceIP] >= routerMaximumNodeFlows ||
+		router.nodeFlows[flow.DestinationIP] >= routerMaximumNodeFlows ||
+		router.admission.Count(flow.SourceIP, flow.DestinationIP) >= flowcontrol.MaximumPairFlows
+}
+
+func (state *flowState) extend(deadline time.Time) {
+	if deadline.After(state.expiresAt) {
+		state.expiresAt = deadline
+	}
+}
+
+func (router *Router) destination(flow packetdata.Flow, state *flowState, target endpointPolicy) Destination {
 	destination := Destination{
 		VirtualIP: flow.DestinationIP, ChannelIndex: state.channelIndex,
-		PolicyGeneration: router.policyGeneration,
+		PolicyGeneration: router.policyGeneration.Load(),
 		source:           router.policy.byIP[flow.SourceIP].generation,
 		target:           target.generation,
 	}
@@ -312,16 +348,14 @@ func (router *Router) routeLocked(flow packetdata.Flow, now time.Time) (Destinat
 		destination.Kind = DestinationClient
 		destination.ClientID = target.clientID
 	}
-	return destination, nil
+	return destination
 }
 
 // IsCurrent rejects stale policy decisions and packets involving retired nodes.
 func (router *Router) IsCurrent(destination Destination) bool {
-	router.mutex.Lock()
-	defer router.mutex.Unlock()
-	return router.policy.enabled && router.policyGeneration == destination.PolicyGeneration &&
-		destination.source != nil && !destination.source.revoked &&
-		destination.target != nil && !destination.target.revoked
+	return destination.source != nil && !destination.source.revoked.Load() &&
+		destination.target != nil && !destination.target.revoked.Load() &&
+		router.policyGeneration.Load() == destination.PolicyGeneration
 }
 
 func (router *Router) removeExpiredLocked(now time.Time) {
@@ -350,7 +384,6 @@ func (router *Router) removeFlowLocked(key packetdata.Key) {
 		router.cleanupKeys[index] = movedKey
 		moved := router.flows[movedKey]
 		moved.cleanupIndex = index
-		router.flows[movedKey] = moved
 	}
 	router.cleanupKeys = router.cleanupKeys[:last]
 	delete(router.flows, key)

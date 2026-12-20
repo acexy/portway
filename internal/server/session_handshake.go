@@ -82,7 +82,7 @@ func (s *Service) handleAdmittedConnection(
 		s.authenticationBarrier.RUnlock()
 		return rejectRegistration(connection, sessionLogger, *sessionError)
 	}
-	writer := control.NewWriter(connection)
+	writer := control.NewSessionWriter(connection, sessionLogger)
 	maxActiveLinks := 0
 	if inbound.Authentication.Mode == authentication.ModeGoverned {
 		governed, _ := s.configuration.governedClient(clientHello.ClientID)

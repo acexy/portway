@@ -90,7 +90,7 @@ func (runtime *serverVNetRuntime) readPeerRegistrations(connection *net.UDPConn)
 		}
 		runtime.mutex.Lock()
 		session, exists := runtime.sessions[signal.ClientID]
-		if !exists || session.sessionID != signal.SessionID ||
+		if !exists || session.suspended || session.sessionID != signal.SessionID ||
 			peer.VerifyPeerSignal(data, session.peerRegistrationSecret) != nil {
 			runtime.mutex.Unlock()
 			continue
@@ -102,7 +102,7 @@ func (runtime *serverVNetRuntime) readPeerRegistrations(connection *net.UDPConn)
 		})
 		runtime.mutex.Lock()
 		session, exists = runtime.sessions[signal.ClientID]
-		if !exists || session.sessionID != signal.SessionID ||
+		if !exists || session.suspended || session.sessionID != signal.SessionID ||
 			peer.VerifyPeerSignal(data, session.peerRegistrationSecret) != nil {
 			runtime.mutex.Unlock()
 			continue

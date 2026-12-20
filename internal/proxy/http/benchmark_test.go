@@ -23,6 +23,7 @@ func BenchmarkHTTPProxy(b *testing.B) {
 	binding := NewBinding(
 		ctx,
 		defaultBenchmarkHTTPConfiguration(),
+		"client",
 		"benchmark-binding",
 		"app.example.com",
 		broker,

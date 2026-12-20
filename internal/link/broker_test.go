@@ -378,3 +378,76 @@ func TestBrokerRevokesPendingBeforeOwnerCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestBatchCancellationAndPendingPressure(t *testing.T) {
+	broker := NewBroker(t.Context())
+	defer broker.Close()
+	broker.SetIdleReclaimer(func(string, func() bool) {
+		t.Fatal("pending pressure triggered idle eviction")
+	})
+	for index := range maxPendingPerProxy {
+		id := "keep"
+		if index%3 == 0 {
+			id = "first"
+		} else if index%3 == 1 {
+			id = "second"
+		}
+		_, err := broker.OfferStream(Target{ClientID: "client", BindingName: "name", BindingID: id, Direction: protocol.LinkDirectionForward}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := broker.OfferStream(Target{ClientID: "client", BindingName: "name"}, nil); !errors.Is(err, ErrCapacityReached) {
+		t.Fatalf("unexpected admission error: %v", err)
+	}
+	broker.CancelBindings([]string{"first", "second", "first"})
+	if stats := broker.SnapshotStats(); stats.Pending != maxPendingPerProxy/3 || stats.ForwardPending != stats.Pending {
+		t.Fatalf("incorrect batch stats: %+v", stats)
+	}
+	broker.CancelBindings([]string{"keep"})
+	if stats := broker.SnapshotStats(); stats != (Stats{}) {
+		t.Fatalf("retained links: %+v", stats)
+	}
+}
+
+func TestReclaimChecksCapacityBeforeRetry(t *testing.T) {
+	broker := NewBroker(t.Context())
+	defer broker.Close()
+	target := Target{ClientID: "client", BindingName: "proxy", MaxActiveLinks: 1}
+	first, err := broker.OfferStream(target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker.SetIdleReclaimer(func(string, func() bool) {
+		t.Fatal("pending offers cannot be evicted")
+	})
+	if _, err := broker.OfferStream(target, nil); !errors.Is(err, ErrCapacityReached) {
+		t.Fatalf("expected pending pressure, got %v", err)
+	}
+	broker.CancelLink(first.LinkID)
+	broker.mutex.Lock()
+	broker.incrementActiveLocked(target)
+	broker.mutex.Unlock()
+	broker.SetIdleReclaimer(func(id string, available func() bool) {
+		if id != target.ClientID || available() {
+			t.Fatal("unexpected capacity or quota scope")
+		}
+	})
+	if _, err := broker.OfferStream(target, nil); !errors.Is(err, ErrCapacityReached) {
+		t.Fatalf("expected saturated quota, got %v", err)
+	}
+	broker.SetIdleReclaimer(func(_ string, available func() bool) {
+		broker.mutex.Lock()
+		broker.decrementActiveLocked(target)
+		broker.mutex.Unlock()
+		if !available() {
+			t.Fatal("capacity was not returned")
+		}
+	})
+	if _, err := broker.OfferStream(target, nil); err != nil {
+		t.Fatal(err)
+	}
+	if broker.SnapshotStats().Pending != 1 {
+		t.Fatal("unexpected pending count after retry")
+	}
+}

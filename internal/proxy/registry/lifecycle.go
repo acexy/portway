@@ -214,7 +214,7 @@ func (manager *Registry) Close() {
 	manager.mutex.Unlock()
 
 	closeTCPEndpoints(endpoints)
-	manager.tcpRetirements.Wait()
+	manager.endpointRetirements.Wait()
 	manager.mirrorVisitors.Wait()
 	closeUDPEndpoints(udpEndpoints)
 	for _, binding := range udpBindings {

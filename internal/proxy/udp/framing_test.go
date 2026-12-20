@@ -12,6 +12,7 @@ func TestDatagramReadDistinguishesBoundaryEOFFromTruncation(t *testing.T) {
 		name string
 		read func(io.Reader) ([]byte, error)
 	}{
+		{"lazy", func(source io.Reader) ([]byte, error) { return NewDatagramReader(source, 64).Read() }},
 		{"allocated", func(source io.Reader) ([]byte, error) { return ReadDatagram(source, 64) }},
 		{"reused", func(source io.Reader) ([]byte, error) { return ReadDatagramInto(source, make([]byte, 64), 64) }},
 	} {
@@ -160,5 +161,27 @@ func TestReadDatagramIntoRejectsInsufficientBuffer(t *testing.T) {
 	}
 	if _, err := ReadDatagramInto(&framed, make([]byte, 4), 64); !errors.Is(err, ErrInvalidFrame) {
 		t.Fatalf("expected invalid frame error, got %v", err)
+	}
+}
+
+func TestDatagramReaderValidatesBeforeGrowing(t *testing.T) {
+	var stream bytes.Buffer
+	reader := NewDatagramReader(&stream, 8192)
+	for _, size := range []int{0, 64, 1400, 32, 8192, 0} {
+		payload := bytes.Repeat([]byte("x"), size)
+		if err := WriteDatagram(&stream, payload, 8192); err != nil {
+			t.Fatal(err)
+		}
+		got, err := reader.Read()
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("read size %d: %v", size, err)
+		}
+		if size == 64 && cap(reader.buffer) > 64 {
+			t.Fatal("small packet reserved the maximum datagram")
+		}
+	}
+	reader = NewDatagramReader(bytes.NewReader([]byte{0xff, 0xff, 0xff, 0xff}), 8192)
+	if _, err := reader.Read(); !errors.Is(err, ErrInvalidFrame) || cap(reader.buffer) != 0 {
+		t.Fatal("invalid frame allocated storage")
 	}
 }

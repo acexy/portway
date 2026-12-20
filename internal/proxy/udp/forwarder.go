@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -17,6 +18,28 @@ func Forward(
 	maxDatagramSize int,
 	writeTimeout time.Duration,
 ) error {
+	return ForwardWithIdleTimeout(ctx, stream, local, maxDatagramSize, writeTimeout, 0)
+}
+
+// ForwardWithIdleTimeout also bounds idle target sockets independently of the remote endpoint.
+func ForwardWithIdleTimeout(ctx context.Context, stream, local net.Conn, maxDatagramSize int, writeTimeout, idleTimeout time.Duration) error {
+	var activity sync.Mutex
+	var lastActivity time.Time
+	var expiry <-chan time.Time
+	var timer *time.Timer
+	if idleTimeout > 0 {
+		lastActivity = time.Now()
+		timer = time.NewTimer(idleTimeout)
+		defer timer.Stop()
+		expiry = timer.C
+	}
+	touch := func() {
+		if timer != nil {
+			activity.Lock()
+			lastActivity = time.Now()
+			activity.Unlock()
+		}
+	}
 	stopContextClose := context.AfterFunc(ctx, func() {
 		stream.Close()
 		local.Close()
@@ -27,9 +50,9 @@ func Forward(
 
 	results := make(chan error, 2)
 	go func() {
-		buffer := make([]byte, maxDatagramSize)
+		reader := NewDatagramReader(stream, maxDatagramSize)
 		for {
-			payload, err := ReadDatagramInto(stream, buffer, maxDatagramSize)
+			payload, err := reader.Read()
 			if err != nil {
 				results <- err
 				return
@@ -47,6 +70,7 @@ func Forward(
 				results <- io.ErrShortWrite
 				return
 			}
+			touch()
 		}
 	}()
 	go func() {
@@ -54,12 +78,13 @@ func Forward(
 		buffer := frameBuffer[frameHeaderSize:]
 		for {
 			length, err := local.Read(buffer)
+			// A truncated local datagram can carry both bytes and a read error.
+			if length > maxDatagramSize {
+				continue
+			}
 			if err != nil {
 				results <- err
 				return
-			}
-			if length > maxDatagramSize {
-				continue
 			}
 			if err := stream.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
 				results <- err
@@ -69,10 +94,28 @@ func Forward(
 				results <- err
 				return
 			}
+			touch()
 		}
 	}()
 
-	first := <-results
+	var first error
+wait:
+	for {
+		select {
+		case first = <-results:
+			break wait
+		case <-expiry:
+			activity.Lock()
+			remaining := idleTimeout - time.Since(lastActivity)
+			activity.Unlock()
+			if remaining <= 0 {
+				stream.Close()
+				local.Close()
+				return errors.Join(context.DeadlineExceeded, <-results, <-results)
+			}
+			timer.Reset(remaining)
+		}
+	}
 	stream.Close()
 	local.Close()
 	second := <-results

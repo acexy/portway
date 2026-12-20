@@ -2,7 +2,6 @@ package udp
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/acexy/portway/internal/logging"
+	"github.com/acexy/portway/internal/netretry"
 	"github.com/acexy/portway/internal/security/ipfilter"
 )
 
@@ -22,6 +22,7 @@ type DatagramHandler func(netip.AddrPort, []byte)
 // Endpoint owns one public UDP socket and its read loop.
 type Endpoint struct {
 	context            context.Context
+	cancel             context.CancelFunc
 	logger             *logging.Logger
 	connection         *net.UDPConn
 	responses          *ResponseWriter
@@ -32,7 +33,6 @@ type Endpoint struct {
 	closeOnce          sync.Once
 	startOnce          sync.Once
 	waitGroup          sync.WaitGroup
-	done               chan struct{}
 	receivedDatagrams  atomic.Uint64
 	deniedDatagrams    atomic.Uint64
 	oversizedDatagrams atomic.Uint64
@@ -55,14 +55,15 @@ func Listen(
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &Endpoint{
+		cancel:     cancel,
 		responses:  NewResponseWriter(connection),
 		context:    ctx,
 		logger:     logger,
 		connection: connection,
 		filter:     filter,
 		maxSize:    maxSize,
-		done:       make(chan struct{}),
 	}, nil
 }
 
@@ -74,29 +75,39 @@ func (endpoint *Endpoint) SetHandler(handler DatagramHandler) {
 }
 
 // Start starts the socket read loop once.
-func (endpoint *Endpoint) Start() {
+func (endpoint *Endpoint) Start(onFailure func()) {
 	endpoint.startOnce.Do(func() {
-		endpoint.waitGroup.Go(endpoint.readLoop)
+		endpoint.waitGroup.Go(func() { endpoint.readLoop(onFailure) })
 		endpoint.waitGroup.Go(endpoint.summaryLoop)
 	})
 }
 
-func (endpoint *Endpoint) readLoop() {
+func (endpoint *Endpoint) readLoop(onFailure func()) {
+	var delay netretry.Backoff
 	buffer := make([]byte, endpoint.maxSize+1)
 	for {
 		length, source, err := endpoint.connection.ReadFromUDPAddrPort(buffer)
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) || endpoint.context.Err() != nil {
-				return
-			}
-			endpoint.logger.Error("UDP proxy socket read failed", err)
-			return
-		}
-		endpoint.receivedDatagrams.Add(1)
+		// Some systems return both a truncated datagram and a socket error.
 		if length > endpoint.maxSize {
+			delay = 0
+			endpoint.receivedDatagrams.Add(1)
 			endpoint.oversizedDatagrams.Add(1)
 			continue
 		}
+		if err != nil {
+			if netretry.Temporary(err) && delay.Wait(endpoint.context) {
+				continue
+			}
+			if endpoint.context.Err() != nil {
+				return
+			}
+			endpoint.stop()
+			endpoint.logger.Error("UDP proxy socket read failed", err)
+			onFailure()
+			return
+		}
+		delay = 0
+		endpoint.receivedDatagrams.Add(1)
 		if endpoint.filter != nil && endpoint.filter.DeniedFor(source.Addr(), "udp_proxy") {
 			endpoint.deniedDatagrams.Add(1)
 			continue
@@ -117,8 +128,6 @@ func (endpoint *Endpoint) summaryLoop() {
 	for {
 		select {
 		case <-endpoint.context.Done():
-			return
-		case <-endpoint.done:
 			return
 		case <-ticker.C:
 			received := endpoint.receivedDatagrams.Swap(0)
@@ -149,9 +158,13 @@ func (endpoint *Endpoint) WriteTo(ctx context.Context, payload []byte, destinati
 
 // Close stops the read loop and releases the UDP socket.
 func (endpoint *Endpoint) Close() {
+	endpoint.stop()
+	endpoint.waitGroup.Wait()
+}
+
+func (endpoint *Endpoint) stop() {
 	endpoint.closeOnce.Do(func() {
-		close(endpoint.done)
+		endpoint.cancel()
 		endpoint.connection.Close()
 	})
-	endpoint.waitGroup.Wait()
 }

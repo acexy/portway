@@ -52,11 +52,13 @@ func (s *Service) writeMetrics(response http.ResponseWriter, _ *http.Request) {
 		udpForwards = forwards.UDPBindings
 	}
 	var tcpProxies, udpProxies, httpProxies int
+	var udpEndpointFailures uint64
 	var tcpMirrorGroups, udpMirrorGroups, tcpMirrorMembers, udpMirrorMembers int
 	var httpRequests, httpUpgrades int
 	var udpAssociations, udpPending, udpQueuedBytes int
 	if s.proxyRegistry != nil {
 		proxies := s.proxyRegistry.SnapshotStats()
+		udpEndpointFailures = proxies.UDPEndpointFailures
 		tcpProxies, udpProxies, httpProxies = proxies.TCPProxies, proxies.UDPProxies, proxies.HTTPProxies
 		tcpMirrorGroups, udpMirrorGroups = proxies.TCPMirrorGroups, proxies.UDPMirrorGroups
 		tcpMirrorMembers, udpMirrorMembers = proxies.TCPMirrorMembers, proxies.UDPMirrorMembers
@@ -126,6 +128,7 @@ func (s *Service) writeMetrics(response http.ResponseWriter, _ *http.Request) {
 		help  string
 		value uint64
 	}{
+		{"portway_udp_endpoint_failures_total", "UDP proxy endpoints retired after permanent read errors.", udpEndpointFailures},
 		{"portway_vnet_capacity_rejected_total", "VNet router capacity rejections in this server runtime.", vnet.flows.CapacityRejected},
 		{"portway_vnet_rate_rejected_total", "VNet router rate rejections in this server runtime.", vnet.flows.RateRejected},
 		{"portway_vnet_policy_rejected_total", "VNet router policy rejections in this server runtime.", vnet.flows.PolicyRejected},

@@ -32,8 +32,8 @@ func (manager *Registry) commitSync(preparation syncCommitPreparation, coordinat
 		for port, endpoint := range preparation.resources.newEndpoints {
 			endpoint.Start(func() { manager.retireFailedTCPEndpoint(port, endpoint) })
 		}
-		for _, endpoint := range preparation.resources.newUDPEndpoints {
-			endpoint.Start()
+		for port, endpoint := range preparation.resources.newUDPEndpoints {
+			endpoint.Start(func() { manager.retireFailedUDPEndpoint(port, endpoint) })
 		}
 		preparation.resources.release()
 	}

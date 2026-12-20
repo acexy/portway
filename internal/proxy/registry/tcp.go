@@ -18,6 +18,19 @@ func (manager *Registry) openVisitor(
 	binding *tcpProxyBinding,
 	visitor net.Conn,
 ) {
+	if !manager.logger.DebugEnabled() {
+		_, err := manager.admitTCPVisitor(endpoint, binding,
+			func(string) { visitor.Close() },
+			func(ctx context.Context, _ string, stream net.Conn) error {
+				_, err := proxytcp.Forward(ctx, visitor, stream)
+				return err
+			},
+		)
+		if err != nil {
+			visitor.Close()
+		}
+		return
+	}
 	startedAt := time.Now()
 	remoteAddress := visitor.RemoteAddr().String()
 	localAddress := visitor.LocalAddr().String()
@@ -73,10 +86,12 @@ func (manager *Registry) openVisitor(
 		},
 		func(ctx context.Context, activeLinkID string, stream net.Conn) error {
 			setupDuration := time.Since(startedAt)
-			visitorLogger.TraceWithFields("TCP stream started", map[string]any{
-				"event":   "tcp_stream_started",
-				"link_id": activeLinkID,
-			})
+			if visitorLogger.TraceEnabled() {
+				visitorLogger.TraceWithFields("TCP stream started", map[string]any{
+					"event":   "tcp_stream_started",
+					"link_id": activeLinkID,
+				})
+			}
 			forwardResult, forwardError := proxytcp.Forward(ctx, visitor, stream)
 			result := "completed"
 			reason := "stream_closed"
@@ -104,10 +119,12 @@ func (manager *Registry) openVisitor(
 		visitor.Close()
 		return
 	}
-	visitorLogger.TraceWithFields("TCP visitor accepted", map[string]any{
-		"event":  "tcp_visitor_accepted",
-		"result": "accepted",
-	})
+	if visitorLogger.TraceEnabled() {
+		visitorLogger.TraceWithFields("TCP visitor accepted", map[string]any{
+			"event":  "tcp_visitor_accepted",
+			"result": "accepted",
+		})
+	}
 	if err != nil {
 		visitor.Close()
 		finish(linkID, "failed", tcpLinkRequestFailureReason(err), false, 0, proxytcp.ForwardResult{}, err)
@@ -151,8 +168,8 @@ func (manager *Registry) retireFailedTCPEndpoint(port uint16, endpoint *proxytcp
 		return
 	}
 	// Close must also join cleanup after this endpoint leaves the registry.
-	manager.tcpRetirements.Add(1)
-	defer manager.tcpRetirements.Done()
+	manager.endpointRetirements.Add(1)
+	defer manager.endpointRetirements.Done()
 	delete(manager.endpoints, port)
 	var retired []*tcpProxyBinding
 	if binding := manager.endpointBindings[port]; binding != nil {

@@ -33,7 +33,7 @@ func TestEndpointTrafficCountsCompletedFrames(t *testing.T) {
 	if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if !current.enqueue([]byte("up")) {
+	if current.enqueue([]byte("up")) != enqueueAccepted {
 		t.Fatal("packet rejected")
 	}
 	done := make(chan error, 1)

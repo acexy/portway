@@ -60,6 +60,7 @@ This endpoint is suitable for a readiness probe or load-balancer health check.
 | `portway_links_active` | Bound active Data Links |
 | `portway_tcp_proxies` | Registered TCP proxies |
 | `portway_udp_proxies` | Registered UDP proxies |
+| `portway_udp_endpoint_failures_total` | UDP proxy sockets retired after permanent read failures |
 | `portway_http_proxies` | Registered HTTP domain proxies |
 | `portway_http_active_requests` | Active HTTP/HTTPS requests |
 | `portway_http_active_upgrades` | Active upgraded HTTP connections |
@@ -108,7 +109,13 @@ Metrics intentionally do not use ClientID, SessionID, ProxyName, LinkID,
 domain, or source IP labels. This keeps metric cardinality bounded and avoids
 exposing deployment identities through the monitoring interface.
 
-Counters accumulate within one server VNet runtime. Configuration updates, Session
+A temporary UDP read error triggers automatic retries. A permanent failure
+increments `portway_udp_endpoint_failures_total` once per socket, even when a
+mirror group shares it. Check the server log, resolve the socket error and
+publish a new configuration revision to bind the port again. This counter
+resets when the proxy registry restarts.
+
+VNet counters accumulate within one server VNet runtime. Configuration updates, Session
 reconnections, pool replacement, and disabling VNet do not explicitly reset them;
 a new runtime or process restart may reset them. Components not created report zero.
 
@@ -166,3 +173,9 @@ use 1, 2, 4, 8, 15, and at most 30 seconds. Both include ±25% jitter. The first
 established connection enables fast recovery. Later short connections preserve
 backoff; a connection must remain healthy for at least 60 seconds and receive
 valid heartbeat responses before backoff resets. These timing values are fixed.
+
+When a session with a blocked business queue ends, the client logs
+`control_queue_summary` at Debug, or Warn if the heartbeat task also failed.
+Check `blocked_count`, `wait_us`, and `max_wait_us` alongside the disconnect
+reason. Trace logs include `heartbeat_pong` with `elapsed_us` from Ping
+admission through Pong processing, including local queue and I/O delays.

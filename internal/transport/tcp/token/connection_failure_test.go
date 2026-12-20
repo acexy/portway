@@ -8,6 +8,8 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 type failingRecordConnection struct {
@@ -191,4 +193,97 @@ func TestSecureConnectionWriteFailureIsTerminal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRecordReadReusesStorageOnlyAfterConsumption(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	key := make([]byte, 32)
+	writer, err := newSecureConnection(left, key, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := newSecureConnection(right, key, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := append(bytes.Repeat([]byte("a"), maxRecordPlaintext), []byte("next")...)
+	done := make(chan error, 1)
+	go func() {
+		_, err := writer.Write(payload)
+		done <- err
+	}()
+	first := make([]byte, 17)
+	if _, err := io.ReadFull(reader, first); err != nil {
+		t.Fatal(err)
+	}
+	if len(reader.readBuffer) != maxRecordPlaintext-len(first) || &reader.readBuffer[0] != &reader.readCiphertextBuffer[len(first)] {
+		t.Fatal("record retained a second plaintext allocation")
+	}
+	rest := make([]byte, len(payload)-len(first))
+	if _, err := io.ReadFull(reader, rest); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil || !bytes.Equal(append(first, rest...), payload) {
+		t.Fatalf("partial record mismatch: %v", err)
+	}
+}
+
+func TestRecordBufferShrinksOnlyAfterSustainedSmallRecords(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		left, right := net.Pipe()
+		defer left.Close()
+		defer right.Close()
+		key := make([]byte, 32)
+		writer, err := newSecureConnection(left, key, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader, err := newSecureConnection(right, key, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exchange := func(size int) {
+			t.Helper()
+			payload := bytes.Repeat([]byte{byte(writer.writeSequence)}, size)
+			done := make(chan error, 1)
+			go func() {
+				_, err := writer.Write(payload)
+				done <- err
+			}()
+			got := make([]byte, size)
+			if _, err := io.ReadFull(reader, got); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("record mismatch: %v", err)
+			}
+		}
+		checkLarge := func() {
+			t.Helper()
+			if cap(writer.writeBuffer) < maxRecordPlaintext || cap(reader.readCiphertextBuffer) < maxRecordPlaintext {
+				t.Fatal("short burst or alternating sizes caused reallocation")
+			}
+		}
+		exchange(maxRecordPlaintext)
+		for range smallRecordCount * 2 {
+			exchange(1024)
+		}
+		checkLarge()
+		time.Sleep(smallRecordPeriod)
+		exchange(maxRecordPlaintext)
+		exchange(1024)
+		time.Sleep(smallRecordPeriod)
+		for range smallRecordCount - 2 {
+			exchange(1024)
+		}
+		checkLarge()
+		exchange(1024)
+		if cap(writer.writeBuffer) != smallRecordBuffer || cap(reader.readCiphertextBuffer) != smallRecordBuffer {
+			t.Fatal("large buffers retained after sustained small records")
+		}
+		exchange(maxRecordPlaintext)
+		checkLarge()
+	})
 }

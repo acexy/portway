@@ -239,9 +239,7 @@ func (manager *Registry) replaceMirrorGroupsLocked(candidatesTCP, candidatesUDP 
 	return func() {
 		closeTCPEndpoints(removedTCP)
 		closeUDPEndpoints(removedUDP)
-		for _, bindingID := range removedBindings {
-			manager.linkBroker.CancelBinding(bindingID)
-		}
+		manager.linkBroker.CancelBindings(removedBindings)
 		for _, binding := range removedUDPBindings {
 			binding.close()
 		}

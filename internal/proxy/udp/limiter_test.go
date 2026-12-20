@@ -2,6 +2,7 @@ package udp
 
 import (
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -165,5 +166,39 @@ func TestLimiterSoakReleasesAllAssociationAndQueueAccounting(t *testing.T) {
 	stats := limiter.SnapshotStats()
 	if stats.Associations != 0 || stats.PendingAssociations != 0 || stats.QueuedBytes != 0 {
 		t.Fatalf("UDP accounting leaked after soak: %+v", stats)
+	}
+}
+
+func TestConcurrentQueueBudgetAndReload(t *testing.T) {
+	configuration := config.DefaultUDPConfig()
+	configuration.MaxQueuedBytes = 1024
+	limiter := NewLimiter(configuration)
+	leases := make([]*AssociationLease, 32)
+	var workers sync.WaitGroup
+	for index := range leases {
+		lease, ok := limiter.AcquireWithoutSource("client", "proxy", time.Now())
+		if !ok {
+			t.Fatal("lease rejected")
+		}
+		leases[index] = lease
+		workers.Go(func() { lease.ReserveQueue(128) })
+	}
+	workers.Wait()
+	if got := limiter.SnapshotStats().QueuedBytes; got != 1024 {
+		t.Fatalf("queue budget used %d bytes", got)
+	}
+	configuration.MaxQueuedBytes = 512
+	limiter.UpdateConfiguration(configuration)
+	for _, lease := range leases {
+		if lease.ReserveQueue(1) {
+			t.Fatal("reduced budget admitted another byte")
+		}
+	}
+	for _, lease := range leases {
+		workers.Go(lease.Close)
+	}
+	workers.Wait()
+	if got := limiter.SnapshotStats(); got != (Stats{}) {
+		t.Fatalf("leaked reservations: %+v", got)
 	}
 }

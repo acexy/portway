@@ -101,6 +101,9 @@ func (s *Service) monitorClients(ctx context.Context) {
 
 func (s *Service) suspendClient(client session.Client) bool {
 	s.proxyRegistry.Suspend(client.ClientID, client.SessionID)
+	if s.vnetRuntime != nil {
+		s.vnetRuntime.suspend(client.ClientID, client.SessionID, s.clientRegistry.Active)
+	}
 	if s.clientRegistry.Active(client.ClientID, client.SessionID) {
 		s.proxyRegistry.Activate(client.ClientID, client.SessionID)
 		return false

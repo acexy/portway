@@ -27,6 +27,7 @@ func (manager *Registry) newHTTPBinding(
 	binding.runtime = proxyhttp.NewBinding(
 		manager.context,
 		manager.httpConfiguration,
+		clientID,
 		bindingID,
 		declaration.Domain,
 		manager.linkBroker,

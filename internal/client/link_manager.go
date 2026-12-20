@@ -104,12 +104,16 @@ func (manager *linkManager) remove(linkID string) {
 
 func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink) {
 	startedAt := time.Now()
-	logger := manager.logger.WithFields(map[string]any{
-		"link_id":    request.LinkID,
-		"proxy_name": request.ProxyName,
-		"proxy_type": request.ProxyType,
-	})
 	proxyConfiguration, exists := manager.findProxy(request.ProxyName, request.ProxyType)
+	logger := manager.logger
+	debug := logger.DebugEnabled()
+	if debug || !exists || request.ProxyType == protocol.ProxyTypeUDP {
+		logger = logger.WithFields(map[string]any{
+			"link_id":    request.LinkID,
+			"proxy_name": request.ProxyName,
+			"proxy_type": request.ProxyType,
+		})
+	}
 	if !exists {
 		manager.reportFailure(request.LinkID, protocol.LinkErrorLocalDialFailed)
 		logger.Error("proxy configuration was not found", errors.New("unknown proxy"))
@@ -117,6 +121,9 @@ func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink) 
 	}
 	if request.ExpiresAtUnixMS <= time.Now().UnixMilli() {
 		manager.reportFailure(request.LinkID, protocol.LinkErrorExpired)
+		if !debug {
+			return
+		}
 		logger.DebugWithFields("proxy link expired", map[string]any{
 			"event":       "proxy_link_failed",
 			"result":      "failed",
@@ -137,6 +144,9 @@ func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink) 
 		failureCode := dialResult.failure
 		manager.reportFailure(request.LinkID, failureCode)
 		manager.warnLinkFailureSummary()
+		if !debug {
+			return
+		}
 		logger.DebugWithFields(
 			"proxy link dial failed",
 			map[string]any{
@@ -157,6 +167,9 @@ func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink) 
 	if failure := manager.bindDataStream(dataConnection, request); failure != "" {
 		manager.reportFailure(request.LinkID, failure)
 		manager.warnLinkFailureSummary()
+		if !debug {
+			return
+		}
 		logger.DebugWithFields("proxy link bind failed", map[string]any{
 			"event":       "proxy_link_failed",
 			"result":      "failed",
@@ -168,10 +181,15 @@ func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink) 
 	}
 
 	setupDuration := time.Since(startedAt)
-	logger.TraceWithFields("proxy link streaming started", map[string]any{
-		"event": "proxy_link_started",
-	})
+	if logger.TraceEnabled() {
+		logger.TraceWithFields("proxy link streaming started", map[string]any{
+			"event": "proxy_link_started",
+		})
+	}
 	forwardResult, err := proxytcp.Forward(ctx, dataConnection, localConnection)
+	if !debug {
+		return
+	}
 	fields := map[string]any{
 		"event":                    "proxy_link_closed",
 		"transport_to_local_bytes": forwardResult.LeftToRightBytes,

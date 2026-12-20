@@ -3,9 +3,12 @@ package udp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -29,7 +32,8 @@ func TestEndpointPreservesUDPAssociationDatagrams(t *testing.T) {
 	go func() {
 		serveErrors <- endpoint.Serve(func(association *Association) {
 			select {
-			case payload := <-association.Packets:
+			case packet := <-association.Packets:
+				payload := packet.Payload()
 				association.ReleaseQueue(len(payload))
 				_ = association.Write(association.Context, payload)
 			case <-association.Context.Done():
@@ -41,6 +45,9 @@ func TestEndpointPreservesUDPAssociationDatagrams(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer visitor.Close()
+	if _, err := visitor.Write(make([]byte, configuration.MaxDatagramSize+2)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := visitor.Write([]byte("datagram")); err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +78,16 @@ func TestForwardClientCancellationInterruptsBlockedFrameWrite(t *testing.T) {
 	defer cancel()
 	stream, peer := net.Pipe()
 	defer peer.Close()
-	packets := make(chan []byte, 1)
-	packets <- []byte("blocked")
+	lease, ok := proxyudp.NewLimiter(config.DefaultUDPConfig()).AcquireWithoutSource("client", "forward", time.Now())
+	if !ok {
+		t.Fatal("lease rejected")
+	}
+	defer lease.Close()
+	queue := proxyudp.NewDatagramQueue(1, lease)
+	if !queue.Enqueue([]byte("blocked")) {
+		t.Fatal("packet rejected")
+	}
+	packets := queue.Packets()
 	dequeued := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
@@ -95,7 +110,7 @@ func TestForwardClientCancellationInterruptsBlockedFrameWrite(t *testing.T) {
 func TestForwardClientClosedQueueTerminates(t *testing.T) {
 	stream, peer := net.Pipe()
 	defer peer.Close()
-	packets := make(chan []byte)
+	packets := make(chan proxyudp.QueuedDatagram)
 	close(packets)
 	done := make(chan error, 1)
 	go func() {
@@ -120,7 +135,7 @@ func TestForwardClientCancellationReachesResponseWriter(t *testing.T) {
 	started := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- ForwardClient(ctx, stream, make(chan []byte), func(int) {},
+		done <- ForwardClient(ctx, stream, make(chan proxyudp.QueuedDatagram), func(int) {},
 			func(responseContext context.Context, _ []byte) error {
 				close(started)
 				<-responseContext.Done()
@@ -249,4 +264,157 @@ func TestEndpointExpiresIdleAssociationAndReleasesCapacity(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("released capacity was not reusable")
 	}
+}
+
+func TestForwardActivityCannotReviveExpiredAssociation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	current := &associationRuntime{cancel: cancel}
+	current.touch()
+	last := current.lastActivity
+	current.closeIfIdle(last.Add(-time.Nanosecond))
+	if ctx.Err() != nil {
+		t.Fatal("stale sweep cancelled active association")
+	}
+	current.closeIfIdle(last)
+	current.touch()
+	if ctx.Err() == nil || !current.lastActivity.Equal(last) {
+		t.Fatal("late activity revived an expired association")
+	}
+}
+
+func TestExpiredForwardAssociationDoesNotCaptureNextPacket(t *testing.T) {
+	configuration := config.DefaultUDPConfig()
+	limiter := proxyudp.NewLimiter(configuration)
+	endpoint, err := Listen(t.Context(), "127.0.0.1:0", "client", "forward", configuration, limiter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	visitor, err := net.Dial("udp", endpoint.Addr().String())
+	if err != nil {
+		endpoint.Close()
+		t.Fatal(err)
+	}
+	defer visitor.Close()
+	started := make(chan *Association, 2)
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	defer func() {
+		close(release)
+		endpoint.Close()
+		if err := <-done; !errors.Is(err, net.ErrClosed) {
+			t.Errorf("unexpected listener error: %v", err)
+		}
+		if stats := limiter.SnapshotStats(); stats != (proxyudp.Stats{}) {
+			t.Errorf("handoff retained resources: %+v", stats)
+		}
+	}()
+	go func() {
+		done <- endpoint.Serve(func(association *Association) {
+			started <- association
+			<-release
+		})
+	}()
+	send := func(message string) *Association {
+		t.Helper()
+		if _, err := visitor.Write([]byte(message)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case current := <-started:
+			return current
+		case <-time.After(time.Second):
+			t.Fatal("packet did not start a new association")
+			return nil
+		}
+	}
+	first := send("first")
+	// Keep the expired handler alive until the same source has been re-admitted.
+	endpoint.mutex.Lock()
+	for _, current := range endpoint.associations {
+		current.closeIfIdle(time.Now())
+	}
+	endpoint.mutex.Unlock()
+	second := send("second")
+	if first == second || first.Context.Err() == nil || second.Context.Err() != nil {
+		t.Fatal("unexpected association ownership")
+	}
+	select {
+	case packet := <-second.Packets:
+		second.ReleaseQueue(len(packet.Payload()))
+		if string(packet.Payload()) != "second" {
+			t.Fatalf("unexpected payload %q", packet.Payload())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("replacement did not receive packet")
+	}
+}
+
+func BenchmarkForwardDatagramQueue(b *testing.B) {
+	for _, size := range []int{64, 512, 1400, 8192} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			configuration := config.DefaultUDPConfig()
+			lease, ok := proxyudp.NewLimiter(configuration).AcquireWithoutSource("client", "forward", time.Now())
+			if !ok {
+				b.Fatal("lease rejected")
+			}
+			defer lease.Close()
+			current := &associationRuntime{
+				association: Association{Context: b.Context()},
+				queue:       proxyudp.NewDatagramQueue(32, lease),
+			}
+			payload := make([]byte, size)
+			b.ReportAllocs()
+			for b.Loop() {
+				if current.enqueue(payload) != packetAccepted {
+					b.Fatal("queue rejected")
+				}
+				packet := <-current.queue.Packets()
+				lease.ReleaseQueue(len(packet.Payload()))
+				if err := packet.Write(io.Discard, configuration.MaxDatagramSize); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestForwardSweepStopsAndRestarts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		configuration := config.DefaultUDPConfig()
+		configuration.AssociationIdleTimeout = time.Second
+		ctx, cancel := context.WithCancel(t.Context())
+		endpoint := &Endpoint{
+			context: ctx, configuration: configuration, queueSize: 1,
+			limiter: proxyudp.NewLimiter(configuration), associations: make(map[netip.AddrPort]*associationRuntime),
+		}
+		defer func() {
+			cancel()
+			endpoint.waitGroup.Wait()
+		}()
+		address := netip.MustParseAddrPort("192.0.2.1:1234")
+		check := func(active bool, count int) {
+			t.Helper()
+			endpoint.mutex.Lock()
+			defer endpoint.mutex.Unlock()
+			if endpoint.sweeping != active || len(endpoint.associations) != count {
+				t.Fatalf("sweeping=%v, associations=%d", endpoint.sweeping, len(endpoint.associations))
+			}
+		}
+		for range 2 {
+			if !endpoint.deliver(address, []byte("test"), func(current *Association) {
+				<-current.Context.Done()
+			}) {
+				t.Fatal("delivery rejected")
+			}
+			synctest.Wait()
+			check(true, 1)
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			check(false, 0)
+			if endpoint.limiter.SnapshotStats() != (proxyudp.Stats{}) {
+				t.Fatal("idle endpoint retained sweep or lease")
+			}
+		}
+	})
 }

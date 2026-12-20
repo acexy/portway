@@ -29,7 +29,7 @@ type Registry struct {
 	linkBroker            *link.Broker
 	mutex                 sync.Mutex
 	registrationMutex     sync.Mutex
-	tcpRetirements        sync.WaitGroup
+	endpointRetirements   sync.WaitGroup
 	mirrorVisitors        sync.WaitGroup
 	mirrorSessionCount    int
 	clients               map[string]*clientState
@@ -44,6 +44,7 @@ type Registry struct {
 	managedHTTPDomains    map[string]string
 	udpConfiguration      config.UDPConfig
 	udpLimiter            *proxyudp.Limiter
+	udpEndpointFailures   uint64
 	httpEnabled           bool
 	httpsEnabled          bool
 	httpConfiguration     config.HTTPConfig
@@ -85,16 +86,17 @@ type cachedSyncRequest struct {
 
 // Stats is a low-cardinality snapshot of registered proxy resources.
 type Stats struct {
-	TCPProxies         int
-	UDPProxies         int
-	TCPMirrorGroups    int
-	UDPMirrorGroups    int
-	TCPMirrorMembers   int
-	UDPMirrorMembers   int
-	HTTPProxies        int
-	HTTPActiveRequests int
-	HTTPActiveUpgrades int
-	UDP                proxyudp.Stats
+	TCPProxies          int
+	UDPProxies          int
+	UDPEndpointFailures uint64
+	TCPMirrorGroups     int
+	UDPMirrorGroups     int
+	TCPMirrorMembers    int
+	UDPMirrorMembers    int
+	HTTPProxies         int
+	HTTPActiveRequests  int
+	HTTPActiveUpgrades  int
+	UDP                 proxyudp.Stats
 }
 
 // SnapshotStats returns aggregate proxy and UDP resource counts.
@@ -124,16 +126,17 @@ func (manager *Registry) SnapshotStats() Stats {
 		udpMirrorMembers += len(group.udpMembers)
 	}
 	return Stats{
-		TCPProxies:         tcpProxies,
-		UDPProxies:         udpProxies,
-		TCPMirrorGroups:    len(tcpMirrorGroups),
-		UDPMirrorGroups:    len(udpMirrorGroups),
-		TCPMirrorMembers:   tcpMirrorMembers,
-		UDPMirrorMembers:   udpMirrorMembers,
-		HTTPProxies:        len(manager.httpDomains),
-		HTTPActiveRequests: manager.httpActiveRequests,
-		HTTPActiveUpgrades: manager.httpActiveUpgrades,
-		UDP:                manager.udpLimiter.SnapshotStats(),
+		TCPProxies:          tcpProxies,
+		UDPProxies:          udpProxies,
+		UDPEndpointFailures: manager.udpEndpointFailures,
+		TCPMirrorGroups:     len(tcpMirrorGroups),
+		UDPMirrorGroups:     len(udpMirrorGroups),
+		TCPMirrorMembers:    tcpMirrorMembers,
+		UDPMirrorMembers:    udpMirrorMembers,
+		HTTPProxies:         len(manager.httpDomains),
+		HTTPActiveRequests:  manager.httpActiveRequests,
+		HTTPActiveUpgrades:  manager.httpActiveUpgrades,
+		UDP:                 manager.udpLimiter.SnapshotStats(),
 	}
 }
 
@@ -250,6 +253,10 @@ func newRegistry(
 	if len(sourceFilters) > 0 {
 		sourceFilter = sourceFilters[0]
 	}
+	limiter := proxyhttp.NewConnectionLimiter(httpConfiguration.MaxIdleConnections)
+	if broker != nil && (httpEnabled || httpsEnabled) {
+		broker.SetIdleReclaimer(limiter.ReclaimIdle)
+	}
 	return &Registry{
 		logger:                logger,
 		proxyBindIP:           proxyBindIP,
@@ -258,7 +265,7 @@ func newRegistry(
 		httpEnabled:           httpEnabled,
 		httpsEnabled:          httpsEnabled,
 		httpConfiguration:     httpConfiguration,
-		httpConnectionLimiter: proxyhttp.NewConnectionLimiter(httpConfiguration.MaxIdleConnections),
+		httpConnectionLimiter: limiter,
 		httpFailureLogs:       logging.NewWindowCounter(time.Minute),
 		udpConfiguration:      udpConfiguration,
 		udpLimiter:            proxyudp.NewLimiter(udpConfiguration),

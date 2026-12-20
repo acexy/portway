@@ -63,7 +63,6 @@ func (s *Service) runControlSession(
 			}
 		}()
 	}
-	writer := control.NewWriter(connection)
 	if err := connection.SetDeadline(minDeadline(time.Now().Add(controlHelloTimeout), setupDeadline)); err != nil {
 		return "", false, false, fmt.Errorf("set proxy registration deadline: %w", err)
 	}
@@ -75,7 +74,7 @@ func (s *Service) runControlSession(
 	session := &controlSession{
 		hello:     serverHello,
 		logger:    sessionLogger,
-		writer:    writer,
+		writer:    control.NewSessionWriter(connection, sessionLogger),
 		transport: transportSession,
 		proxies:   s.configuration.Proxies,
 	}

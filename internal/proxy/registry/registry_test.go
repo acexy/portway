@@ -1123,3 +1123,38 @@ func TestFailedTCPMirrorEndpointRetiresAllMembers(t *testing.T) {
 		t.Fatal("failed to preserve replacement mirror group")
 	}
 }
+
+func TestFailedUDPEndpointRetiresOnlyCurrentGeneration(t *testing.T) {
+	for _, mirror := range []bool{false, true} {
+		manager := newTestTCPProxyManager(t)
+		port := reserveUDPPort(t)
+		if mirror {
+			if err := manager.ConfigureMirrorGroups(config.ProxyMirrorConfig{Governed: []config.ProxyMirrorGroupConfig{{
+				Name: "mirror", Type: protocol.ProxyTypeUDP, Public: mirrorPublic(port),
+				PrimaryClientID: "client", ClientIDs: []string{"client"},
+			}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		manager.AttachAuthenticated("client", "session", control.NewWriter(io.Discard),
+			authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client"}, 10)
+		request := SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{udpProxyDeclaration("proxy", port)}}
+		if result := manager.Sync("client", "session", "first", request); result.Status != SyncStatusApplied {
+			t.Fatal(result.Error)
+		}
+		old := manager.udpEndpoints[port]
+		old.Close()
+		manager.retireFailedUDPEndpoint(port, old)
+		if stats := manager.SnapshotStats(); stats.UDPProxies != 0 || stats.UDPMirrorMembers != 0 || stats.UDPEndpointFailures != 1 {
+			t.Fatalf("unexpected retirement stats %+v", stats)
+		}
+		request.Revision++
+		if result := manager.Sync("client", "session", "replace", request); result.Status != SyncStatusApplied {
+			t.Fatal(result.Error)
+		}
+		manager.retireFailedUDPEndpoint(port, old)
+		if replacement := manager.udpEndpoints[port]; replacement == nil || replacement == old || manager.SnapshotStats().UDPEndpointFailures != 1 {
+			t.Fatal("stale callback retired a new UDP endpoint")
+		}
+	}
+}

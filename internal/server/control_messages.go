@@ -140,6 +140,11 @@ func (s *Service) handleHeartbeat(session *controlSession, envelope protocol.Env
 	if err := writer.Write(protocol.MessagePong, heartbeat); err != nil {
 		return err
 	}
+	if reactivated && s.vnetRuntime != nil {
+		if err := s.vnetRuntime.resume(clientID, sessionID); err != nil {
+			return fmt.Errorf("resume VNet session: %w", err)
+		}
+	}
 	session.logger.TraceWithField(
 		"heartbeat pong sent",
 		"sequence",

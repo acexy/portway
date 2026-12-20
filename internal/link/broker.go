@@ -94,49 +94,44 @@ type Stats struct {
 func (broker *Broker) SnapshotStats() Stats {
 	broker.mutex.Lock()
 	defer broker.mutex.Unlock()
-	stats := Stats{Pending: len(broker.pending), Active: len(broker.active)}
-	for _, pending := range broker.pending {
-		if pending.target.Direction == protocol.LinkDirectionForward {
-			stats.ForwardPending++
-		}
+	return Stats{
+		Pending: len(broker.pending), Active: len(broker.active),
+		ForwardPending: broker.forwardPending, ForwardActive: broker.forwardActive,
 	}
-	for _, active := range broker.active {
-		if active.target.Direction == protocol.LinkDirectionForward {
-			stats.ForwardActive++
-		}
-	}
-	return stats
 }
 
 // Broker owns pending and active logical data links.
 type Broker struct {
-	mutex             sync.Mutex
-	pending           map[string]*brokerPendingLink
-	active            map[string]*brokerActiveLink
-	pendingClients    map[string]int
-	pendingBindings   map[string]int
-	activeClients     map[string]int
-	activeBindings    map[string]int
-	pendingDirections map[string]int
-	activeDirections  map[string]int
-	closed            bool
-	closeOnce         sync.Once
-	sendSlots         chan struct{}
-	sendWaitGroup     sync.WaitGroup
+	mutex                  sync.Mutex
+	reclaimIdle            func(string, func() bool)
+	forwardPending         int
+	forwardActive          int
+	pending                map[string]*brokerPendingLink
+	active                 map[string]*brokerActiveLink
+	pendingClients         map[string]int
+	pendingBindings        map[bindingKey]int
+	activeClients          map[string]int
+	activeBindings         map[bindingKey]int
+	forwardPendingByClient map[string]int
+	forwardActiveByClient  map[string]int
+	closed                 bool
+	closeOnce              sync.Once
+	sendSlots              chan struct{}
+	sendWaitGroup          sync.WaitGroup
 }
 
 // NewBroker creates a link broker.
 func NewBroker(ctx context.Context) *Broker {
 	broker := &Broker{
-		pending:           make(map[string]*brokerPendingLink),
-		active:            make(map[string]*brokerActiveLink),
-		pendingClients:    make(map[string]int),
-		pendingBindings:   make(map[string]int),
-		activeClients:     make(map[string]int),
-		activeBindings:    make(map[string]int),
-		pendingDirections: make(map[string]int),
-		activeDirections:  make(map[string]int),
-		sendSlots:         make(chan struct{}, maxPending),
+		pending:                make(map[string]*brokerPendingLink),
+		active:                 make(map[string]*brokerActiveLink),
+		pendingClients:         make(map[string]int),
+		pendingBindings:        make(map[bindingKey]int),
+		activeClients:          make(map[string]int),
+		activeBindings:         make(map[bindingKey]int),
+		forwardPendingByClient: make(map[string]int),
+		forwardActiveByClient:  make(map[string]int),
+		sendSlots:              make(chan struct{}, maxPending),
 	}
 	context.AfterFunc(ctx, broker.Close)
 	return broker
@@ -254,6 +249,32 @@ func (broker *Broker) request(
 	return offer.LinkID, nil
 }
 
+// SetIdleReclaimer installs the process HTTP pool owner. Reclamation never
+// runs under the broker lock, since closing a pooled link returns its quota.
+func (broker *Broker) SetIdleReclaimer(reclaim func(clientID string, available func() bool)) {
+	broker.mutex.Lock()
+	broker.reclaimIdle = reclaim
+	broker.mutex.Unlock()
+}
+
+// Keep the captured target off the normal admission path.
+func (broker *Broker) reclaimCapacity(target Target, limit capacityState, reclaim func(string, func() bool)) bool {
+	clientID := target.ClientID
+	if limit == capacityGlobal {
+		clientID = ""
+	}
+	reclaim(clientID, func() bool {
+		broker.mutex.Lock()
+		defer broker.mutex.Unlock()
+		return broker.capacityLocked(target) != limit
+	})
+	// Avoid generating credentials when no idle pool could free a slot.
+	// The final insertion still needs its own check against concurrent offers.
+	broker.mutex.Lock()
+	defer broker.mutex.Unlock()
+	return !broker.limitReachedLocked(target)
+}
+
 func (broker *Broker) createPending(
 	target Target,
 	onCancel func(string),
@@ -262,18 +283,20 @@ func (broker *Broker) createPending(
 	handlerFactory StreamHandlerFactory,
 ) (protocol.OpenLink, error) {
 	broker.mutex.Lock()
-	if broker.closed || broker.limitReachedLocked(target) {
-		broker.mutex.Unlock()
-		return protocol.OpenLink{}, ErrCapacityReached
-	}
+	limit, reclaim := broker.capacityLocked(target), broker.reclaimIdle
 	broker.mutex.Unlock()
+	if limit != capacityAvailable {
+		if reclaim == nil || limit == capacityBlocked || !broker.reclaimCapacity(target, limit, reclaim) {
+			return protocol.OpenLink{}, ErrCapacityReached
+		}
+	}
 
 	linkID, ticket, digest, err := newBrokerLinkCredentials()
 	if err != nil {
 		return protocol.OpenLink{}, err
 	}
 	broker.mutex.Lock()
-	if broker.closed || broker.limitReachedLocked(target) {
+	if broker.limitReachedLocked(target) {
 		broker.mutex.Unlock()
 		return protocol.OpenLink{}, ErrCapacityReached
 	}
@@ -362,13 +385,20 @@ func (broker *Broker) BindWithActivation(
 	linkContext, cancelLink := context.WithCancel(ctx)
 	managed := newManagedLinkConnection(connection)
 	managed.cancel = cancelLink
+	if pending.ready != nil {
+		// Pool eviction must return quota before another dial retries admission.
+		id := binding.LinkID
+		managed.release = func() { broker.finish(id) }
+	}
 	broker.active[binding.LinkID] = &brokerActiveLink{
 		target:     pending.target,
 		connection: managed,
 	}
 	broker.incrementActiveLocked(pending.target)
 	broker.mutex.Unlock()
-	defer broker.finish(binding.LinkID)
+	if pending.ready == nil {
+		defer broker.finish(binding.LinkID)
+	}
 	defer managed.Close()
 	stopContextClose := context.AfterFunc(linkContext, func() { managed.Close() })
 	defer stopContextClose()
@@ -544,6 +574,25 @@ func (broker *Broker) CancelBinding(bindingID string) {
 	broker.cancelLinks(func(target Target) bool { return target.BindingID == bindingID }, context.Canceled)
 }
 
+// CancelBindings retires one publication batch in a single pass over the broker.
+func (broker *Broker) CancelBindings(bindingIDs []string) {
+	switch len(bindingIDs) {
+	case 0:
+		return
+	case 1:
+		broker.CancelBinding(bindingIDs[0])
+		return
+	}
+	removed := make(map[string]struct{}, len(bindingIDs))
+	for _, id := range bindingIDs {
+		removed[id] = struct{}{}
+	}
+	broker.cancelLinks(func(target Target) bool {
+		_, found := removed[target.BindingID]
+		return found
+	}, context.Canceled)
+}
+
 // A nil selector closes admission and revokes all links in the same critical section.
 func (broker *Broker) cancelLinks(matches func(Target) bool, err error) {
 	var pendingLinks []*brokerPendingLink
@@ -619,60 +668,98 @@ func (broker *Broker) finish(linkID string) {
 	}
 }
 
+type capacityState uint8
+
+const (
+	capacityAvailable capacityState = iota
+	capacityBlocked
+	capacityClient
+	capacityGlobal
+)
+
 func (broker *Broker) limitReachedLocked(target Target) bool {
-	if len(broker.pending) >= maxPending ||
-		len(broker.pending)+len(broker.active) >= maxActive {
-		return true
+	return broker.capacityLocked(target) != capacityAvailable
+}
+
+func (broker *Broker) capacityLocked(target Target) capacityState {
+	pending := broker.pendingClients[target.ClientID]
+	key := brokerBindingKey(target)
+	binding := broker.pendingBindings[key]
+	if broker.closed || len(broker.pending) >= maxPending || pending >= maxPendingPerClient ||
+		binding >= maxPendingPerProxy || binding+broker.activeBindings[key] >= maxActivePerProxy {
+		return capacityBlocked
 	}
-	bindingKey := brokerBindingKey(target)
-	pendingClient := broker.pendingClients[target.ClientID]
-	pendingBinding := broker.pendingBindings[bindingKey]
-	activeClient := broker.activeClients[target.ClientID]
-	activeBinding := broker.activeBindings[bindingKey]
-	directionKey := brokerDirectionKey(target)
-	pendingDirection := broker.pendingDirections[directionKey]
-	activeDirection := broker.activeDirections[directionKey]
-	return pendingClient >= maxPendingPerClient ||
-		pendingBinding >= maxPendingPerProxy ||
-		(target.MaxActiveLinks > 0 &&
-			pendingDirection+activeDirection >= target.MaxActiveLinks) ||
-		pendingClient+activeClient >= maxActivePerClient ||
-		pendingBinding+activeBinding >= maxActivePerProxy
+	total := pending + broker.activeClients[target.ClientID]
+	if target.MaxActiveLinks > 0 {
+		forwardPending := broker.forwardPendingByClient[target.ClientID]
+		forward := forwardPending + broker.forwardActiveByClient[target.ClientID]
+		if target.Direction == protocol.LinkDirectionForward {
+			if forward >= target.MaxActiveLinks {
+				return capacityBlocked
+			}
+		} else if total-forward >= target.MaxActiveLinks {
+			// Idle HTTP links cannot free quota reserved by pending offers.
+			if pending-forwardPending >= target.MaxActiveLinks {
+				return capacityBlocked
+			}
+			return capacityClient
+		}
+	}
+	if total >= maxActivePerClient {
+		return capacityClient
+	}
+	if len(broker.pending)+len(broker.active) >= maxActive {
+		return capacityGlobal
+	}
+	return capacityAvailable
 }
 
 func (broker *Broker) incrementPendingLocked(target Target) {
+	if target.Direction == protocol.LinkDirectionForward {
+		broker.forwardPending++
+		broker.forwardPendingByClient[target.ClientID]++
+	}
 	broker.pendingClients[target.ClientID]++
 	broker.pendingBindings[brokerBindingKey(target)]++
-	broker.pendingDirections[brokerDirectionKey(target)]++
 }
 
 func (broker *Broker) decrementPendingLocked(target Target) {
+	if target.Direction == protocol.LinkDirectionForward {
+		broker.forwardPending--
+		decrementBrokerCount(broker.forwardPendingByClient, target.ClientID)
+	}
 	decrementBrokerCount(broker.pendingClients, target.ClientID)
 	decrementBrokerCount(broker.pendingBindings, brokerBindingKey(target))
-	decrementBrokerCount(broker.pendingDirections, brokerDirectionKey(target))
 }
 
 func (broker *Broker) incrementActiveLocked(target Target) {
+	if target.Direction == protocol.LinkDirectionForward {
+		broker.forwardActive++
+		broker.forwardActiveByClient[target.ClientID]++
+	}
 	broker.activeClients[target.ClientID]++
 	broker.activeBindings[brokerBindingKey(target)]++
-	broker.activeDirections[brokerDirectionKey(target)]++
 }
 
 func (broker *Broker) decrementActiveLocked(target Target) {
+	if target.Direction == protocol.LinkDirectionForward {
+		broker.forwardActive--
+		decrementBrokerCount(broker.forwardActiveByClient, target.ClientID)
+	}
 	decrementBrokerCount(broker.activeClients, target.ClientID)
 	decrementBrokerCount(broker.activeBindings, brokerBindingKey(target))
-	decrementBrokerCount(broker.activeDirections, brokerDirectionKey(target))
 }
 
-func brokerBindingKey(target Target) string {
-	return target.ClientID + "\x00" + target.BindingName
+type bindingKey struct {
+	clientID string
+	name     string
 }
 
-func brokerDirectionKey(target Target) string {
-	return target.ClientID + "\x00" + string(normalizeLinkDirection(target.Direction))
+func brokerBindingKey(target Target) bindingKey {
+	return bindingKey{target.ClientID, target.BindingName}
 }
 
-func decrementBrokerCount(counts map[string]int, key string) {
+func decrementBrokerCount[K comparable](counts map[K]int, key K) {
 	if counts[key] <= 1 {
 		delete(counts, key)
 		return
@@ -698,9 +785,10 @@ func newBrokerLinkCredentials() (string, string, [sha256.Size]byte, error) {
 
 type managedLinkConnection struct {
 	net.Conn
-	once   sync.Once
-	done   chan struct{}
-	cancel context.CancelFunc
+	once    sync.Once
+	done    chan struct{}
+	cancel  context.CancelFunc
+	release func()
 }
 
 func newManagedLinkConnection(connection net.Conn) *managedLinkConnection {
@@ -708,11 +796,17 @@ func newManagedLinkConnection(connection net.Conn) *managedLinkConnection {
 }
 
 func (connection *managedLinkConnection) Close() error {
-	if connection.cancel != nil {
-		connection.cancel()
-	}
-	err := connection.Conn.Close()
-	connection.once.Do(func() { close(connection.done) })
+	var err error
+	connection.once.Do(func() {
+		if connection.cancel != nil {
+			connection.cancel()
+		}
+		err = connection.Conn.Close()
+		if connection.release != nil {
+			connection.release()
+		}
+		close(connection.done)
+	})
 	return err
 }
 

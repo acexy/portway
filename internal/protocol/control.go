@@ -216,14 +216,28 @@ func WriteControlWithRequestID(
 	requestID string,
 	payload any,
 ) error {
+	frame, err := EncodeControl(messageType, requestID, payload)
+	if err != nil {
+		return err
+	}
+	return frame.Write(writer)
+}
+
+// EncodedControl is an immutable, size-checked envelope awaiting wire admission.
+type EncodedControl struct {
+	envelope []byte
+}
+
+// EncodeControl validates and encodes without holding the connection's write gate.
+func EncodeControl(messageType MessageType, requestID string, payload any) (EncodedControl, error) {
 	if requestID != "" {
 		if err := ValidateRequestID(requestID); err != nil {
-			return err
+			return EncodedControl{}, err
 		}
 	}
 	payloadBytes, err := json.ToBytesError(payload)
 	if err != nil {
-		return fmt.Errorf("encode control payload: %w", err)
+		return EncodedControl{}, fmt.Errorf("encode control payload: %w", err)
 	}
 	envelopeBytes, err := json.ToBytesError(Envelope{
 		Type:      messageType,
@@ -231,12 +245,29 @@ func WriteControlWithRequestID(
 		Payload:   payloadBytes,
 	})
 	if err != nil {
-		return fmt.Errorf("encode control envelope: %w", err)
+		return EncodedControl{}, fmt.Errorf("encode control envelope: %w", err)
 	}
 	if len(envelopeBytes) > maxControlPayloadBytes {
-		return fmt.Errorf("control payload exceeds %d bytes", maxControlPayloadBytes)
+		return EncodedControl{}, fmt.Errorf("control payload exceeds %d bytes", maxControlPayloadBytes)
 	}
 
+	return EncodedControl{envelope: envelopeBytes}, nil
+}
+
+// Size includes the header but excludes transport framing.
+func (frame EncodedControl) Size() int {
+	if len(frame.envelope) == 0 {
+		return 0
+	}
+	return controlHeaderSize + len(frame.envelope)
+}
+
+// Write emits both parts under the caller's exclusive stream ownership.
+func (frame EncodedControl) Write(writer io.Writer) error {
+	envelopeBytes := frame.envelope
+	if len(envelopeBytes) == 0 {
+		return ErrInvalidControlMessage
+	}
 	header := make([]byte, controlHeaderSize)
 	copy(header, Magic)
 	header[4] = CoreVersion

@@ -15,7 +15,7 @@ func (runtime *serverVNetRuntime) routeClientPacket(clientID, sessionID string, 
 	// Keep the session check and flow admission atomic with RemoveClient.
 	runtime.mutex.RLock()
 	session, exists := runtime.sessions[clientID]
-	if !exists || session.sessionID != sessionID || session.poolGeneration != generation {
+	if !exists || session.suspended || session.sessionID != sessionID || session.poolGeneration != generation {
 		runtime.mutex.RUnlock()
 		return net.ErrClosed
 	}

@@ -54,6 +54,7 @@ ok
 | `portway_links_active` | 已绑定的活跃 Data Link 数量 |
 | `portway_tcp_proxies` | 已注册 TCP Proxy 数量 |
 | `portway_udp_proxies` | 已注册 UDP Proxy 数量 |
+| `portway_udp_endpoint_failures_total` | 因永久读取错误而退役的 UDP Proxy socket 累计数 |
 | `portway_http_proxies` | 已注册 HTTP 域名 Proxy 数量 |
 | `portway_http_active_requests` | 活跃 HTTP/HTTPS 请求数量 |
 | `portway_http_active_upgrades` | 活跃 HTTP Upgrade 连接数量 |
@@ -101,7 +102,11 @@ ok
 指标不会使用 ClientID、SessionID、ProxyName、LinkID、域名或来源 IP 作为标签，
 从而保持基数有界，并避免通过监控接口暴露部署身份。
 
-Counter 在同一服务端 VNet Runtime 生命周期内累计，配置更新、Session 重连、Pool
+临时 UDP 读取错误会自动重试。永久错误按 socket 计入 `portway_udp_endpoint_failures_total`，
+多个 Mirror 成员共享的 socket 只计一次。请检查服务端日志，排除错误后发布新的配置修订以重新绑定端口。
+此计数在 Proxy Registry 重启时清零。
+
+VNet Counter 在同一服务端 VNet Runtime 生命周期内累计，配置更新、Session 重连、Pool
 重建和 VNet 禁用不会主动清零；新 Runtime 或进程重启可以重置。未创建的组件返回零。
 
 这些指标仅描述服务端观察到的资源与事件：Forward Active 不保证客户端 Listener 或
@@ -150,3 +155,8 @@ readinessProbe:
 30 秒，均加入 ±25% 抖动。首次建立连接后启用快速恢复；之后短暂连接保留退避，
 只有连接健康运行至少 60 秒并持续收到有效心跳响应才重置退避。这些时间参数
 当前为固定值。
+
+业务队列发生过阻塞时，客户端在会话结束后以 Debug 级别记录 `control_queue_summary`。
+如果心跳任务也失败，日志级别升至 Warn。结合断线原因查看阻塞次数 `blocked_count`、
+累计等待 `wait_us` 和最长等待 `max_wait_us`。Trace 日志中的 `heartbeat_pong` 记录
+从 Ping 申请写入到收到 Pong 的耗时 `elapsed_us`，包含本地排队和 I/O 等待。

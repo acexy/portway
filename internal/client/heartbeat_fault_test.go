@@ -113,6 +113,35 @@ func TestHeartbeatOneWayBlackhole(t *testing.T) {
 	}
 }
 
+func TestHeartbeatPongAfterBusinessBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := net.Pipe()
+		defer local.Close()
+		defer peer.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		state := newHeartbeatState(time.Now())
+		sequence, err := state.nextSequence()
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages := make(chan protocol.Envelope, businessQueueCapacity)
+		go readControlMessages(ctx, local, messages, make(chan error, 1), state)
+		for range cap(messages) {
+			if err := protocol.WriteControl(peer, protocol.MessageCloseAck, protocol.CloseAck{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := protocol.WriteControl(peer, protocol.MessagePong, protocol.Heartbeat{Sequence: sequence}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if state.acknowledged != sequence || len(messages) != cap(messages) {
+			t.Fatal("Pong waited for the business queue to drain")
+		}
+	})
+}
+
 func TestHeartbeatBusinessQueueCongestion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		local, peer := net.Pipe()
@@ -203,5 +232,44 @@ func TestRepeatedShortSessionsRequireHealthyPongsToResetBackoff(t *testing.T) {
 	backoff.sessionEstablished(state.stable())
 	if backoff.attempt != 0 || backoff.delay != initialRecoveryReconnectDelay {
 		t.Fatalf("healthy session did not restore fast recovery: %+v", backoff)
+	}
+}
+
+func TestControlQueueWaitIncludesCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		messages := make(chan protocol.Envelope, 1)
+		var stats controlQueueStats
+		if !stats.deliver(ctx, messages, protocol.Envelope{Type: protocol.MessageCloseAck}) || stats.blocked != 0 {
+			t.Fatal("immediate delivery counted as blocked")
+		}
+		done := make(chan bool, 1)
+		go func() { done <- stats.deliver(ctx, messages, protocol.Envelope{Type: protocol.MessageOpenLink}) }()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		if (<-messages).Type != protocol.MessageCloseAck || !<-done {
+			t.Fatal("queue order changed")
+		}
+		go func() { done <- stats.deliver(ctx, messages, protocol.Envelope{}) }()
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		cancel()
+		if <-done || stats.blocked != 2 || stats.total != 3*time.Second || stats.longest != 2*time.Second || stats.peak != 1 {
+			t.Fatalf("unexpected wait accounting: %+v", stats)
+		}
+	})
+}
+
+func BenchmarkControlQueueDelivery(b *testing.B) {
+	messages := make(chan protocol.Envelope, businessQueueCapacity)
+	var stats controlQueueStats
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		if !stats.deliver(ctx, messages, protocol.Envelope{Type: protocol.MessageOpenLink}) {
+			b.Fatal("delivery failed")
+		}
+		<-messages
 	}
 }

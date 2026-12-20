@@ -130,9 +130,7 @@ func (transaction *SyncTransaction) CommitWith(companion func() bool) bool {
 	registry.sessions[transaction.session] = transaction.next
 	transaction.registry = nil
 	transaction.retire = func() {
-		for _, previous := range transaction.previous.bindings {
-			registry.broker.CancelBinding(previous.bindingID)
-		}
+		registry.broker.CancelBindings(transaction.previous.appendIDs(nil))
 	}
 	registry.mutex.Unlock()
 	return true

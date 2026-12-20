@@ -3,6 +3,7 @@ package udp
 import (
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -16,10 +17,10 @@ type rateCounter struct {
 // Limiter owns global UDP association, rate, and queued-byte accounting.
 type Limiter struct {
 	configuration     config.UDPConfig
-	mutex             sync.Mutex
+	mutex             sync.RWMutex
 	total             int
 	pending           int
-	queuedBytes       int
+	queuedBytes       atomic.Int64
 	clients           map[string]int
 	pendingClients    map[string]int
 	proxies           map[string]int
@@ -45,7 +46,7 @@ func (limiter *Limiter) SnapshotStats() Stats {
 	return Stats{
 		Associations:        limiter.total,
 		PendingAssociations: limiter.pending,
-		QueuedBytes:         limiter.queuedBytes,
+		QueuedBytes:         int(limiter.queuedBytes.Load()),
 	}
 }
 
@@ -203,18 +204,23 @@ func (lease *AssociationLease) Activate() {
 func (lease *AssociationLease) ReserveQueue(size int) bool {
 	lease.mutex.Lock()
 	defer lease.mutex.Unlock()
-	lease.limiter.mutex.Lock()
-	defer lease.limiter.mutex.Unlock()
-	if lease.closed ||
-		lease.queued+size > lease.limiter.configuration.MaxQueuedBytesPerAssociation {
+	// A read lock fences configuration publication, not other associations.
+	limiter := lease.limiter
+	limiter.mutex.RLock()
+	defer limiter.mutex.RUnlock()
+	if lease.closed || size < 0 || size > limiter.configuration.MaxQueuedBytesPerAssociation-lease.queued {
 		return false
 	}
-	if lease.limiter.queuedBytes+size > lease.limiter.configuration.MaxQueuedBytes {
-		return false
+	for {
+		used := limiter.queuedBytes.Load()
+		if int64(size) > int64(limiter.configuration.MaxQueuedBytes)-used {
+			return false
+		}
+		if limiter.queuedBytes.CompareAndSwap(used, used+int64(size)) {
+			lease.queued += size
+			return true
+		}
 	}
-	lease.queued += size
-	lease.limiter.queuedBytes += size
-	return true
 }
 
 // ReleaseQueue releases queued payload bytes.
@@ -224,10 +230,8 @@ func (lease *AssociationLease) ReleaseQueue(size int) {
 		lease.mutex.Unlock()
 		return
 	}
-	lease.limiter.mutex.Lock()
 	lease.queued -= size
-	lease.limiter.queuedBytes -= size
-	lease.limiter.mutex.Unlock()
+	lease.limiter.queuedBytes.Add(-int64(size))
 	lease.mutex.Unlock()
 }
 
@@ -256,7 +260,7 @@ func (lease *AssociationLease) Close() {
 		decrement(lease.limiter.pendingClients, lease.clientID)
 		decrement(lease.limiter.pendingProxies, lease.proxyKey)
 	}
-	lease.limiter.queuedBytes -= queued
+	lease.limiter.queuedBytes.Add(-int64(queued))
 	lease.limiter.mutex.Unlock()
 }
 

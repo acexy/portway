@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
@@ -34,8 +35,9 @@ type secureConnection struct {
 	writeError           error
 	readBuffer           []byte
 	readCiphertextBuffer []byte
-	readPlaintextBuffer  []byte
 	writeBuffer          []byte
+	readUsage            recordUsage
+	writeUsage           recordUsage
 }
 
 func newSecureConnection(
@@ -147,7 +149,10 @@ func (connection *secureConnection) readRecord() (err error) {
 		ciphertextLength > maxCiphertextLength {
 		return fmt.Errorf("%w: invalid record length %d", ErrProtocol, ciphertextLength)
 	}
-	connection.readCiphertextBuffer = resizeRecordBuffer(
+	// The last slice was consumed before readRecord was entered. Drop even
+	// the empty view so it cannot retain a replaced buffer on read failure.
+	connection.readBuffer = nil
+	connection.readCiphertextBuffer = connection.readUsage.resize(
 		connection.readCiphertextBuffer,
 		int(ciphertextLength),
 	)
@@ -159,8 +164,10 @@ func (connection *secureConnection) readRecord() (err error) {
 		return err
 	}
 	nonce := recordNonce(connection.readSequence)
+	// The previous record has been fully consumed under readMutex. Open
+	// permits exact overlap and no plaintext is published on failure.
 	plaintext, err := connection.readAEAD.Open(
-		connection.readPlaintextBuffer[:0], nonce[:], ciphertext, header[:],
+		ciphertext[:0], nonce[:], ciphertext, header[:],
 	)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrRecordAuthentication, err)
@@ -169,7 +176,6 @@ func (connection *secureConnection) readRecord() (err error) {
 		return fmt.Errorf("%w: read sequence exhausted", ErrProtocol)
 	}
 	connection.readSequence++
-	connection.readPlaintextBuffer = plaintext
 	connection.readBuffer = plaintext
 	return nil
 }
@@ -179,7 +185,7 @@ func (connection *secureConnection) writeRecord(plaintext []byte) error {
 		return fmt.Errorf("%w: write sequence exhausted", ErrProtocol)
 	}
 	ciphertextLength := len(plaintext) + connection.writeAEAD.Overhead()
-	connection.writeBuffer = resizeRecordBuffer(
+	connection.writeBuffer = connection.writeUsage.resize(
 		connection.writeBuffer,
 		recordHeaderSize+ciphertextLength,
 	)
@@ -203,7 +209,39 @@ func recordNonce(sequence uint64) [12]byte {
 	return nonce
 }
 
-func resizeRecordBuffer(buffer []byte, length int) []byte {
+const (
+	largeRecordBuffer = 32 * 1024
+	smallRecordBuffer = 4 * 1024
+	smallRecordCount  = 16
+	smallRecordPeriod = 30 * time.Second
+)
+
+// Each direction observes its own usage under the existing record lock.
+type recordUsage struct {
+	since time.Time
+	count uint8
+}
+
+func (usage *recordUsage) resize(buffer []byte, length int) []byte {
+	if cap(buffer) >= largeRecordBuffer {
+		switch {
+		case length > smallRecordBuffer:
+			if usage.count != 0 {
+				*usage = recordUsage{}
+			}
+		case usage.count == 0:
+			usage.since = time.Now()
+			usage.count = 1
+		default:
+			if usage.count < smallRecordCount {
+				usage.count++
+			}
+			if usage.count == smallRecordCount && time.Since(usage.since) >= smallRecordPeriod {
+				*usage = recordUsage{}
+				return make([]byte, length, smallRecordBuffer)
+			}
+		}
+	}
 	if cap(buffer) < length {
 		return make([]byte, length)
 	}

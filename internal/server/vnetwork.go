@@ -42,6 +42,7 @@ type serverVNetSession struct {
 	poolGeneration         uint64
 	configGeneration       uint64
 	channelsOffered        bool
+	suspended              bool
 	lifecycleMutex         *sync.Mutex
 	peerRegistrationSecret []byte
 	peerFingerprint        string
@@ -233,6 +234,50 @@ func (runtime *serverVNetRuntime) lockSession(clientID, sessionID string) func()
 	return mutex.Unlock
 }
 
+// Serialize heartbeat transitions with pool preparation and replacement.
+func (runtime *serverVNetRuntime) suspend(clientID, sessionID string, active func(string, string) bool) {
+	unlock := runtime.lockSession(clientID, sessionID)
+	defer unlock()
+	if active(clientID, sessionID) {
+		return
+	}
+	runtime.mutex.Lock()
+	session, exists := runtime.sessions[clientID]
+	if !exists || session.sessionID != sessionID || session.suspended {
+		runtime.mutex.Unlock()
+		return
+	}
+	session.suspended = true
+	session.channelsOffered = false
+	session.poolGeneration = 0
+	session.peerRegistrationSecret = nil
+	session.peerFingerprint = ""
+	session.peerCandidates = nil
+	session.peerAddress = ""
+	runtime.sessions[clientID] = session
+	if runtime.router != nil {
+		runtime.router.RemoveClient(clientID)
+	}
+	runtime.revokePeersLocked(clientID, "session_closed")
+	runtime.mutex.Unlock()
+	runtime.broker.Remove(clientID, sessionID)
+}
+
+func (runtime *serverVNetRuntime) resume(clientID, sessionID string) error {
+	unlock := runtime.lockSession(clientID, sessionID)
+	defer unlock()
+	runtime.mutex.Lock()
+	session := runtime.sessions[clientID]
+	if session.sessionID != sessionID || !session.suspended {
+		runtime.mutex.Unlock()
+		return nil
+	}
+	session.suspended = false
+	runtime.sessions[clientID] = session
+	runtime.mutex.Unlock()
+	return runtime.assignLocked(clientID, sessionID)
+}
+
 func (runtime *serverVNetRuntime) assign(clientID string, sessionID string) error {
 	unlock := runtime.lockSession(clientID, sessionID)
 	defer unlock()
@@ -251,7 +296,7 @@ func (runtime *serverVNetRuntime) assignLocked(clientID string, sessionID string
 		return errors.New("VNet session is no longer current")
 	}
 	node, configured := config.VNetNode(configuration, clientID)
-	if !configured {
+	if !configured || session.suspended {
 		return nil
 	}
 	state := protocol.VNetStateDisabled
@@ -471,7 +516,7 @@ func (runtime *serverVNetRuntime) poolIsCurrent(clientID string, sessionID strin
 	runtime.mutex.RLock()
 	defer runtime.mutex.RUnlock()
 	session, exists := runtime.sessions[clientID]
-	return exists && session.sessionID == sessionID && session.poolGeneration == generation
+	return exists && !session.suspended && session.sessionID == sessionID && session.poolGeneration == generation
 }
 
 func (runtime *serverVNetRuntime) detach(clientID string, sessionID string) {

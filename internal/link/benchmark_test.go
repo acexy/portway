@@ -149,3 +149,28 @@ func BenchmarkBrokerBindLifecycle(b *testing.B) {
 		clientData.Close()
 	}
 }
+
+func BenchmarkBrokerSaturated(b *testing.B) {
+	for _, state := range []string{"Pending", "Active"} {
+		b.Run(state, func(b *testing.B) {
+			broker := NewBroker(b.Context())
+			defer broker.Close()
+			target := Target{ClientID: "client", BindingName: "proxy", MaxActiveLinks: 1}
+			broker.SetIdleReclaimer(func(string, func() bool) {})
+			// Keep quota occupied without the expiration timer skewing long runs.
+			broker.mutex.Lock()
+			if state == "Pending" {
+				broker.incrementPendingLocked(target)
+			} else {
+				broker.incrementActiveLocked(target)
+			}
+			broker.mutex.Unlock()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := broker.OfferStream(target, nil); err != ErrCapacityReached {
+					b.Fatalf("unexpected admission result: %v", err)
+				}
+			}
+		})
+	}
+}

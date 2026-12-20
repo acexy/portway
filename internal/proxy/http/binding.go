@@ -88,6 +88,7 @@ type Binding struct {
 func NewBinding(
 	parent context.Context,
 	configuration config.HTTPConfig,
+	clientID string,
 	bindingID string,
 	domain string,
 	broker *link.Broker,
@@ -131,7 +132,7 @@ func NewBinding(
 	binding.proxy = &httputil.ReverseProxy{
 		BufferPool: connectionLimiter.responseBuffers,
 		Transport: routingTransport{
-			regular: connectionLimiter.track(binding.transport),
+			regular: connectionLimiter.track(binding.transport, clientID),
 			upgrade: binding.upgradeTransport,
 		},
 		Rewrite: func(request *httputil.ProxyRequest) {
@@ -278,12 +279,14 @@ func (binding *Binding) ServeHTTPResult(
 	stopBindingCancel := context.AfterFunc(binding.context, func() { cancelRequest(context.Canceled) })
 	defer stopBindingCancel()
 	defer cancelRequest(context.Canceled)
-	if request.Body != nil {
+	if request.Body != nil && request.Body != stdhttp.NoBody && request.ContentLength != 0 {
 		if binding.maxRequestBodyBytes > 0 {
 			request.Body = stdhttp.MaxBytesReader(statusWriter, request.Body, binding.maxRequestBodyBytes)
 		}
 		if binding.requestBodyTimeout > 0 {
-			request.Body = newTimedRequestBody(request.Body, binding.requestBodyTimeout, cancelRequest)
+			body := newTimedRequestBody(request.Body, binding.requestBodyTimeout, cancelRequest)
+			defer body.stopTimer()
+			request.Body = body
 		}
 	}
 	requestContext = context.WithValue(requestContext, requestResultContextKey{}, &result)
@@ -334,7 +337,7 @@ func newTimedRequestBody(
 	body io.ReadCloser,
 	timeout time.Duration,
 	cancel context.CancelCauseFunc,
-) io.ReadCloser {
+) *timedRequestBody {
 	timedBody := &timedRequestBody{ReadCloser: body}
 	timedBody.timer = time.AfterFunc(timeout, func() {
 		timedBody.once.Do(func() {

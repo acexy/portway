@@ -3,10 +3,12 @@ package control
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/acexy/portway/internal/protocol"
 )
@@ -110,4 +112,72 @@ func benchmarkOpenLink() protocol.OpenLink {
 		ProxyType: protocol.ProxyTypeTCP, BindingID: "benchmark-binding",
 		Ticket: "benchmark-ticket", ExpiresAtUnixMS: 1,
 	}
+}
+
+func BenchmarkControlStages(b *testing.B) {
+	payload := benchmarkOpenLink()
+	frame, err := protocol.EncodeControl(protocol.MessageOpenLink, "", payload)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Encode", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := protocol.EncodeControl(protocol.MessageOpenLink, "", payload); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("WriteEncoded", func(b *testing.B) {
+		for b.Loop() {
+			if err := frame.Write(io.Discard); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Admission", func(b *testing.B) {
+		writer := NewWriter(io.Discard)
+		deadline := time.Now().Add(time.Hour)
+		for b.Loop() {
+			if !enterBefore(writer.ordinary, deadline) || !enterBefore(writer.gate, deadline) {
+				b.Fatal("admission failed")
+			}
+			<-writer.gate
+			<-writer.ordinary
+		}
+	})
+	b.Run("NewWriter", func(b *testing.B) {
+		for b.Loop() {
+			NewWriter(io.Discard)
+		}
+	})
+}
+
+// Time Ping separately from the ordinary frame's encoding and pipe setup.
+func BenchmarkHeartbeatBehindFrame(b *testing.B) {
+	large := json.RawMessage(append(append([]byte{'"'}, bytes.Repeat([]byte{'x'}, 800*1024)...), '"'))
+	var elapsed time.Duration
+	for b.Loop() {
+		local, remote := net.Pipe()
+		observed := &firstWriteObserver{Conn: local, started: make(chan struct{})}
+		writer := NewWriter(observed)
+		sent := make(chan error, 1)
+		go func() {
+			sent <- writer.Write(protocol.MessageManagedConfigPrepare, large)
+		}()
+		<-observed.started
+		drained := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			_, err := io.Copy(io.Discard, remote)
+			drained <- err
+		}()
+		err := writer.Write(protocol.MessagePing, protocol.Heartbeat{Sequence: 1})
+		elapsed += time.Since(start)
+		local.Close()
+		if err := errors.Join(err, <-sent, <-drained); err != nil {
+			b.Fatal(err)
+		}
+		remote.Close()
+	}
+	b.ReportMetric(float64(elapsed.Nanoseconds())/float64(b.N), "ns/ping")
 }

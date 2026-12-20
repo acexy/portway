@@ -3,6 +3,7 @@ package vnet
 import (
 	"errors"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -330,5 +331,47 @@ func TestRouterRefreshesChannelIndexWhenChannelCountChanges(t *testing.T) {
 	got, err := router.RouteClientPacket("client-a", packet, now)
 	if err != nil || got.ChannelIndex != want {
 		t.Fatalf("after channel change: index %d, want %d, error %v", got.ChannelIndex, want, err)
+	}
+}
+
+func TestRouterConcurrentRefreshAndRevocation(t *testing.T) {
+	router := testRouter(t)
+	now := time.Now()
+	first, second := [4]byte{172, 20, 0, 2}, [4]byte{172, 20, 0, 3}
+	request := testpacket.IPv4(packetdata.ProtocolTCP, first, 50000, second, 8080)
+	reply := testpacket.IPv4(packetdata.ProtocolTCP, second, 8080, first, 50000)
+	reply[33] = 0x10
+	destination, err := router.RouteClientPacket("client-a", request, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request[33] = 0x10
+	var workers sync.WaitGroup
+	for index := range 32 {
+		workers.Go(func() {
+			clientID, packet := "client-a", request
+			if index%2 == 1 {
+				clientID, packet = "client-b", reply
+			}
+			if _, err := router.RouteClientPacket(clientID, packet, now.Add(time.Duration(index)*time.Millisecond)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	workers.Wait()
+	if _, err := router.RouteClientPacket("client-a", request, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range router.flows {
+		if !state.expiresAt.Equal(now.Add(31*time.Millisecond + router.tcpIdle)) {
+			t.Fatal("out-of-order packet shortened flow lifetime")
+		}
+	}
+	if _, err := router.RouteClientPacket("client-b", request, now); !errors.Is(err, ErrSourceRejected) {
+		t.Fatal("established flow skipped source validation")
+	}
+	router.RemoveClient("client-a")
+	if router.IsCurrent(destination) || router.Statistics().Active != 0 {
+		t.Fatal("old flow survived revocation")
 	}
 }
