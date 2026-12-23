@@ -11,6 +11,28 @@ import (
 	"github.com/acexy/portway/internal/transport"
 )
 
+func TestProxyResultsMatchCompleteDeclaration(t *testing.T) {
+	declarations := []protocol.ProxyDeclaration{
+		{Name: "web", Type: protocol.ProxyTypeHTTP, Domain: "web.example.com"},
+		{Name: "tcp", Type: protocol.ProxyTypeTCP, RemotePort: 8080},
+	}
+	web := protocol.ProxyResult{Name: "web", Status: protocol.ProxyStatusActive, Domain: "web.example.com"}
+	tcp := protocol.ProxyResult{Name: "tcp", Status: protocol.ProxyStatusUnchanged, RemotePort: 8080}
+	if !matchesProxyResults(declarations, []protocol.ProxyResult{tcp, web}) {
+		t.Fatal("valid result was rejected")
+	}
+	for _, results := range [][]protocol.ProxyResult{
+		{web}, {web, web}, {web, tcp, tcp},
+		{web, {Name: "tcp", Status: protocol.ProxyStatusActive, RemotePort: 8081}},
+		{web, {Name: "tcp", RemotePort: 8080}},
+		{tcp, {Name: "web", Status: protocol.ProxyStatusActive, Domain: "other.example.com"}},
+	} {
+		if matchesProxyResults(declarations, results) {
+			t.Fatalf("inconsistent proxy results accepted: %+v", results)
+		}
+	}
+}
+
 func TestConfigurationRejectionRetryPolicy(t *testing.T) {
 	for _, test := range []struct {
 		name          string

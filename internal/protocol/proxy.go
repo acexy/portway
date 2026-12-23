@@ -14,6 +14,16 @@ const (
 	ProxyTypeUDP ProxyType = "udp"
 )
 
+// Negotiated accepts only proxy capabilities, even if another negotiated
+// capability has the same string as an untrusted proxy type.
+func (kind ProxyType) Negotiated(capabilities []Capability) bool {
+	switch kind {
+	case ProxyTypeTCP, ProxyTypeUDP, ProxyTypeHTTP:
+		return coll.SliceContains(capabilities, Capability(kind))
+	}
+	return false
+}
+
 // HTTPPublicScheme identifies one public listener allowed for an HTTP proxy.
 type HTTPPublicScheme string
 

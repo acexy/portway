@@ -67,8 +67,6 @@ type clientState struct {
 	fingerprint        [sha256.Size]byte
 	lastRequestID      string
 	lastResult         SyncResult
-	requestCache       map[string]cachedSyncRequest
-	requestOrder       []string
 	authentication     authentication.Context
 	maxActiveLinks     int
 	httpActiveRequests int
@@ -76,12 +74,6 @@ type clientState struct {
 	tcpProxies         map[string]*tcpProxyBinding
 	udpProxies         map[string]*udpProxyBinding
 	httpProxies        map[string]*httpProxyBinding
-}
-
-type cachedSyncRequest struct {
-	revision    uint64
-	fingerprint [sha256.Size]byte
-	result      SyncResult
 }
 
 // Stats is a low-cardinality snapshot of registered proxy resources.
@@ -325,10 +317,9 @@ func (manager *Registry) TransferSession(
 	state, exists := manager.clients[clientID]
 	if !exists {
 		state = &clientState{
-			tcpProxies:   make(map[string]*tcpProxyBinding),
-			udpProxies:   make(map[string]*udpProxyBinding),
-			httpProxies:  make(map[string]*httpProxyBinding),
-			requestCache: make(map[string]cachedSyncRequest),
+			tcpProxies:  make(map[string]*tcpProxyBinding),
+			udpProxies:  make(map[string]*udpProxyBinding),
+			httpProxies: make(map[string]*httpProxyBinding),
 		}
 		manager.clients[clientID] = state
 	} else if state.sessionID != sessionID {
@@ -343,8 +334,6 @@ func (manager *Registry) TransferSession(
 	state.fingerprint = [sha256.Size]byte{}
 	state.lastRequestID = ""
 	state.lastResult = SyncResult{}
-	state.requestCache = make(map[string]cachedSyncRequest)
-	state.requestOrder = nil
 	state.authentication = authenticationContext
 	state.maxActiveLinks = maxActiveLinks
 	return retire

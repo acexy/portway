@@ -118,7 +118,21 @@ func TestTCPProxyEndToEnd(t *testing.T) {
 	}
 }
 
+func runTransportCases(t *testing.T, run func(*testing.T, config.ServerConfig, config.ClientConfig)) {
+	t.Helper()
+	for _, kind := range []transport.Type{transport.TypeTCP, transport.TypeQUIC} {
+		t.Run(string(kind), func(t *testing.T) {
+			server, client := benchmarkTransportConfigurations(t, kind)
+			run(t, server, client)
+		})
+	}
+}
+
 func TestTCPMirrorProxyEndToEnd(t *testing.T) {
+	runTransportCases(t, runTCPMirrorProxyEndToEnd)
+}
+
+func runTCPMirrorProxyEndToEnd(t *testing.T, serverConfiguration config.ServerConfig, clientConfiguration config.ClientConfig) {
 	primaryListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -170,13 +184,10 @@ func TestTCPMirrorProxyEndToEnd(t *testing.T) {
 		}
 	}()
 
-	serverAddress := reserveTCPAddress(t)
 	proxyAddress := reserveTCPAddress(t)
 	proxyPort := uint16(proxyAddress.Port)
 	primaryToken := "primary-token-with-at-least-32-random-bytes"
 	mirrorToken := "mirror-token-with-at-least-32-random-bytes"
-	serverConfiguration := config.DefaultServer()
-	serverConfiguration.Transport.ListenAddress = serverAddress.String()
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
 	serverConfiguration.Authentication.SharedToken = nil
 	permission := func(clientID string, token string) config.GovernedClientConfig {
@@ -211,8 +222,7 @@ func TestTCPMirrorProxyEndToEnd(t *testing.T) {
 	startClient := func(clientID string, token string, localPort uint16) runningMirrorClient {
 		clientContext, cancel := context.WithCancel(context.Background())
 		errors := make(chan error, 1)
-		configuration := config.DefaultClient()
-		configuration.Transport.ServerAddress = serverAddress.String()
+		configuration := clientConfiguration
 		configuration.Authentication = config.ClientAuthenticationConfig{ClientID: clientID, Token: token}
 		configuration.Proxies = []config.ProxyConfig{{
 			Name: clientID + "-proxy", Type: "tcp",

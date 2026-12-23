@@ -14,6 +14,10 @@ import (
 )
 
 func TestTCPForwardEndToEnd(t *testing.T) {
+	runTransportCases(t, runTCPForwardEndToEnd)
+}
+
+func runTCPForwardEndToEnd(t *testing.T, serverConfiguration config.ServerConfig, clientConfiguration config.ClientConfig) {
 	target, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -23,17 +27,9 @@ func TestTCPForwardEndToEnd(t *testing.T) {
 	defer cancelTarget()
 	go runEchoServer(targetContext, target)
 
-	serverAddress := reserveTCPAddress(t)
 	listenAddress := reserveTCPAddress(t)
-	token := "test-token-with-at-least-32-random-bytes"
-	serverConfiguration := config.DefaultServer()
-	serverConfiguration.Transport.ListenAddress = serverAddress.String()
-	serverConfiguration.Authentication.SharedToken = &token
 	serverConfiguration.Forwards = loopbackForwardPolicy()
-	clientConfiguration := config.DefaultClient()
 	clientConfiguration.Authentication.ClientID = "tcp-forward-client"
-	clientConfiguration.Transport.ServerAddress = serverAddress.String()
-	clientConfiguration.Authentication.Token = token
 	clientConfiguration.Forwards = []config.ForwardConfig{{
 		Name: "server-echo", Type: protocol.ForwardTypeTCP,
 		Listen: config.EndpointConfig{IP: "127.0.0.1", Port: uint16(listenAddress.Port)},
@@ -60,6 +56,10 @@ func TestTCPForwardEndToEnd(t *testing.T) {
 }
 
 func TestUDPForwardEndToEnd(t *testing.T) {
+	runTransportCases(t, runUDPForwardEndToEnd)
+}
+
+func runUDPForwardEndToEnd(t *testing.T, serverConfiguration config.ServerConfig, clientConfiguration config.ClientConfig) {
 	target, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatal(err)
@@ -69,17 +69,9 @@ func TestUDPForwardEndToEnd(t *testing.T) {
 	defer cancelTarget()
 	go runUDPEchoServer(targetContext, target)
 
-	serverAddress := reserveTCPAddress(t)
 	listenAddress := reserveUDPAddress(t)
-	token := "test-token-with-at-least-32-random-bytes"
-	serverConfiguration := config.DefaultServer()
-	serverConfiguration.Transport.ListenAddress = serverAddress.String()
-	serverConfiguration.Authentication.SharedToken = &token
 	serverConfiguration.Forwards = loopbackForwardPolicy()
-	clientConfiguration := config.DefaultClient()
 	clientConfiguration.Authentication.ClientID = "udp-forward-client"
-	clientConfiguration.Transport.ServerAddress = serverAddress.String()
-	clientConfiguration.Authentication.Token = token
 	clientConfiguration.Forwards = []config.ForwardConfig{{
 		Name: "server-dns", Type: protocol.ForwardTypeUDP,
 		Listen: config.EndpointConfig{IP: "127.0.0.1", Port: uint16(listenAddress.Port)},

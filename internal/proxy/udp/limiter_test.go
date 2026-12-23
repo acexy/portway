@@ -125,6 +125,10 @@ func TestLimiterEnforcesAssociationCreationRate(t *testing.T) {
 		t.Fatal("first association was rejected")
 	}
 	first.Close()
+	if late, ok := limiter.AcquireWithoutSource("client", "proxy", now.Add(-time.Second)); ok {
+		late.Close()
+		t.Fatal("delayed acquisition reset the rate window")
+	}
 	if _, allowed := limiter.Acquire(
 		"client",
 		"proxy",

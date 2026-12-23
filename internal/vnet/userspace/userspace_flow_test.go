@@ -42,6 +42,43 @@ func TestUserspaceReturnsHostUDPRepliesToTUN(t *testing.T) {
 	}
 }
 
+func TestHostTCPResetReleasesBothDirections(t *testing.T) {
+	local, remote := [4]byte{172, 20, 0, 2}, [4]byte{172, 20, 0, 3}
+	runtime := &UserspaceTCP{localIP: netip.AddrFrom4(local)}
+	syn := testpacket.IPv4(packetdata.ProtocolTCP, local, 50000, remote, 80)
+	syn[33] = 2
+	reply := testpacket.IPv4(packetdata.ProtocolTCP, remote, 80, local, 50000)
+	reply[33] = packetdata.TCPResetFlag
+	if !runtime.ObserveHostPacket(syn) || runtime.Handle(reply) || runtime.hostFlows.Len() != 0 {
+		t.Fatal("inbound reset was swallowed or retained host ownership")
+	}
+	if !runtime.ObserveHostPacket(syn) {
+		t.Fatal("new host connection rejected")
+	}
+	syn[33] = packetdata.TCPResetFlag
+	if !runtime.ObserveHostPacket(syn) || runtime.hostFlows.Len() != 0 || runtime.ObserveHostPacket(syn) {
+		t.Fatal("outbound reset retained or recreated host ownership")
+	}
+}
+
+func TestExpiredHostFlowReleasesCapacityBeforeReadmission(t *testing.T) {
+	runtime := &UserspaceTCP{localIP: netip.MustParseAddr("172.20.0.2")}
+	flow := packetdata.Flow{Protocol: packetdata.ProtocolUDP, SourceIP: runtime.localIP, SourcePort: 50000,
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), DestinationPort: 53}
+	for index := range userspaceTCPMaximumFlows - 1 {
+		runtime.hostFlows.Set(packetdata.Key{FirstPort: uint16(index)}, time.Now().Add(time.Hour))
+	}
+	key := packetdata.MakeKey(flow)
+	runtime.hostFlows.Set(key, time.Now().Add(-time.Second))
+	if !runtime.ObserveHostFlow(flow) || runtime.hostFlows.Len() != userspaceTCPMaximumFlows {
+		t.Fatal("expired host flow occupied its own capacity slot")
+	}
+	flow.SourcePort++
+	if runtime.ObserveHostFlow(flow) {
+		t.Fatal("another flow exceeded the shared capacity")
+	}
+}
+
 func TestUserspaceCapacityRejectsWithoutTUNFallback(t *testing.T) {
 	runtime, err := NewUserspaceTCP(context.Background(), netip.MustParseAddr("172.20.0.2"), 16, 1280, func([]byte) error { return nil })
 	if err != nil {

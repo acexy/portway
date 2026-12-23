@@ -60,6 +60,16 @@ func TestValidateProxyDeclarationsRequiresAvailablePublicSchemes(t *testing.T) {
 	}{
 		{name: "missing defaults to HTTP", httpEnabled: true},
 		{
+			name:     "duplicate scheme",
+			schemes:  []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTPS, protocol.HTTPPublicSchemeHTTPS},
+			wantCode: ErrorInvalidProxy,
+		},
+		{
+			name:     "too many schemes",
+			schemes:  []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS, protocol.HTTPPublicSchemeHTTP},
+			wantCode: ErrorInvalidProxy,
+		},
+		{
 			name:     "HTTP unavailable",
 			schemes:  []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP},
 			wantCode: ErrorPublicSchemeUnavailable,

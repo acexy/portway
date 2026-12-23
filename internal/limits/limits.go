@@ -6,4 +6,6 @@ const (
 	HardMaxBindingsPerClient = 128
 	// HardMaxActiveLinksPerClient bounds active links owned by one client.
 	HardMaxActiveLinksPerClient = 512
+	// HardMaxPeersPerNode includes pending and active VNet peer offers.
+	HardMaxPeersPerNode = 64
 )

@@ -321,13 +321,15 @@ func (pool *Pool) Send(packet []byte, index uint8) error {
 	return err
 }
 
-// RunReaders reads every channel until one fails or the pool is closed.
+// RunReaders calls handler concurrently across channels. Each packet is
+// borrowed only for the duration of its handler call.
 func (pool *Pool) RunReaders(handler func([]byte) error) error {
 	errorsChannel := make(chan error, len(pool.channels))
 	for _, connection := range pool.channels {
 		go func(channel net.Conn) {
+			reader := NewPacketReader(channel, pool.spec.MTU)
 			for {
-				packet, err := ReadPacket(channel, pool.spec.MTU)
+				packet, err := reader.Read()
 				if err == nil {
 					err = handler(packet)
 				}

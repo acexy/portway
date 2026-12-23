@@ -15,6 +15,7 @@ import (
 
 	quicgo "github.com/quic-go/quic-go"
 
+	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet/internal/flowcontrol"
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
@@ -55,6 +56,8 @@ func PeerUDPAddress(address string, wildcard bool) (string, error) {
 }
 
 type peerOfferState struct {
+	probeContext        context.Context
+	cancelProbes        context.CancelFunc
 	flowWrites          sync.Mutex
 	offer               protocol.VNetPeerOffer
 	secret              []byte
@@ -102,7 +105,7 @@ type PeerEndpoint struct {
 	fallbacks        uint64
 	offers           map[uint64]*peerOfferState
 	activeByIP       map[netip.Addr]*peerOfferState
-	flows            flowcontrol.Table[[13]byte, peerFlowRoute]
+	flows            flowcontrol.Table[packetdata.Key, peerFlowRoute]
 	waitGroup        sync.WaitGroup
 	closeOnce        sync.Once
 }
@@ -264,6 +267,11 @@ func (endpoint *PeerEndpoint) ApplyOffer(offer protocol.VNetPeerOffer) error {
 		endpoint.mutex.Unlock()
 		return errors.New("duplicate VNet peer offer")
 	}
+	if len(endpoint.offers) >= limits.HardMaxPeersPerNode {
+		endpoint.mutex.Unlock()
+		return errors.New("VNet peer capacity reached")
+	}
+	state.probeContext, state.cancelProbes = context.WithDeadline(endpoint.context, time.UnixMilli(offer.ExpiresAtUnixMS))
 	// Keep shutdown waiting until every task for this offer has been scheduled.
 	endpoint.waitGroup.Add(1)
 	defer endpoint.waitGroup.Done()
@@ -283,7 +291,7 @@ func (endpoint *PeerEndpoint) ApplyOffer(offer protocol.VNetPeerOffer) error {
 		timer := time.NewTimer(peerReflexiveProbeDelay)
 		defer timer.Stop()
 		select {
-		case <-endpoint.context.Done():
+		case <-state.probeContext.Done():
 			return
 		case <-timer.C:
 		}
@@ -295,12 +303,9 @@ func (endpoint *PeerEndpoint) ApplyOffer(offer protocol.VNetPeerOffer) error {
 		}
 	})
 	endpoint.waitGroup.Go(func() {
-		timer := time.NewTimer(time.Until(time.UnixMilli(offer.ExpiresAtUnixMS)))
-		defer timer.Stop()
-		select {
-		case <-endpoint.context.Done():
+		<-state.probeContext.Done()
+		if state.probeContext.Err() != context.DeadlineExceeded {
 			return
-		case <-timer.C:
 		}
 		endpoint.mutex.Lock()
 		ready := state.connection != nil
@@ -325,7 +330,7 @@ func (endpoint *PeerEndpoint) startProbeChecks(
 			connected := state.connection != nil || endpoint.offers[state.offer.PeerGeneration] != state ||
 				time.Now().UnixMilli() >= state.offer.ExpiresAtUnixMS
 			endpoint.mutex.Unlock()
-			if connected || endpoint.context.Err() != nil {
+			if connected || state.probeContext.Err() != nil {
 				return
 			}
 			endpoint.sendProbes(state, candidates)
@@ -334,7 +339,7 @@ func (endpoint *PeerEndpoint) startProbeChecks(
 			}
 			timer := time.NewTimer(peerProbeRetryInterval)
 			select {
-			case <-endpoint.context.Done():
+			case <-state.probeContext.Done():
 				timer.Stop()
 				return
 			case <-timer.C:
@@ -354,8 +359,8 @@ func (endpoint *PeerEndpoint) sendProbes(state *peerOfferState, candidates []pro
 		}
 		state.probeAttempts[candidate.Address]++
 		endpoint.mutex.Unlock()
-		address, resolveError := net.ResolveUDPAddr("udp4", candidate.Address)
-		if resolveError != nil {
+		address, err := netip.ParseAddrPort(candidate.Address)
+		if err != nil || !address.Addr().Is4() || address.Port() == 0 {
 			continue
 		}
 		message, encodeError := EncodePeerSignal(PeerSignal{
@@ -363,7 +368,7 @@ func (endpoint *PeerEndpoint) sendProbes(state *peerOfferState, candidates []pro
 			PeerGeneration: state.offer.PeerGeneration,
 		}, state.secret)
 		if encodeError == nil {
-			_, _ = endpoint.transport.WriteTo(message, address)
+			_, _ = endpoint.transport.WriteTo(message, net.UDPAddrFromAddrPort(address))
 		}
 	}
 }
@@ -386,20 +391,30 @@ func (endpoint *PeerEndpoint) Activate(activation protocol.VNetPeerActivate) err
 func (endpoint *PeerEndpoint) Revoke(revocation protocol.VNetPeerRevoke) {
 	endpoint.mutex.Lock()
 	state := endpoint.offers[revocation.PeerGeneration]
-	var connection *quicgo.Conn
-	if state != nil && state.offer.PeerClientID == revocation.PeerClientID {
-		connection = state.connection
-		state.active = false
-		endpoint.relayFlowsLocked(revocation.PeerGeneration)
-		delete(endpoint.offers, revocation.PeerGeneration)
-		peerIP, _ := netip.ParseAddr(state.offer.PeerVirtualIP)
-		if endpoint.activeByIP[peerIP] == state {
-			delete(endpoint.activeByIP, peerIP)
-		}
+	if state == nil || state.offer.PeerClientID != revocation.PeerClientID {
+		endpoint.mutex.Unlock()
+		return
 	}
+	endpoint.detachOfferLocked(state)
 	endpoint.mutex.Unlock()
-	if connection != nil {
-		_ = connection.CloseWithError(peerApplicationErrorClose, "peer path revoked")
+	if state.connection != nil {
+		_ = state.connection.CloseWithError(peerApplicationErrorClose, "peer path revoked")
+	}
+}
+
+// Only the first retirement owns cancellation and the connection close.
+func (endpoint *PeerEndpoint) detachOfferLocked(state *peerOfferState) {
+	if state.cancelProbes != nil {
+		state.cancelProbes()
+	}
+	delete(endpoint.offers, state.offer.PeerGeneration)
+	if state.active {
+		state.active = false
+		endpoint.relayFlowsLocked(state.offer.PeerGeneration)
+	}
+	peerIP, _ := netip.ParseAddr(state.offer.PeerVirtualIP)
+	if endpoint.activeByIP[peerIP] == state {
+		delete(endpoint.activeByIP, peerIP)
 	}
 }
 
@@ -414,7 +429,7 @@ func (endpoint *PeerEndpoint) readSignals() {
 			}
 			return
 		}
-		data := append([]byte(nil), buffer[:length]...)
+		data := buffer[:length]
 		signal, err := ParsePeerSignal(data)
 		if err != nil || signal.Kind == PeerSignalRegister || signal.PeerClientID != endpoint.clientID {
 			continue
@@ -422,7 +437,7 @@ func (endpoint *PeerEndpoint) readSignals() {
 		endpoint.mutex.Lock()
 		state := endpoint.offers[signal.PeerGeneration]
 		endpoint.mutex.Unlock()
-		if state == nil || state.offer.PeerClientID != signal.ClientID || VerifyPeerSignal(data, state.secret) != nil {
+		if state == nil || state.probeContext.Err() != nil || state.offer.PeerClientID != signal.ClientID || VerifyPeerSignal(data, state.secret) != nil {
 			continue
 		}
 		if signal.Kind == PeerSignalProbe {
@@ -468,9 +483,7 @@ func (endpoint *PeerEndpoint) startDial(state *peerOfferState, address net.Addr)
 	state.dialing = true
 	endpoint.mutex.Unlock()
 	endpoint.waitGroup.Go(func() {
-		ctx, cancel := context.WithDeadline(endpoint.context, time.UnixMilli(state.offer.ExpiresAtUnixMS))
-		defer cancel()
-		connection, err := endpoint.transport.Dial(ctx, address, endpoint.clientTLS(state), endpoint.quicConfig())
+		connection, err := endpoint.transport.Dial(state.probeContext, address, endpoint.clientTLS(state), endpoint.quicConfig())
 		if err != nil {
 			endpoint.mutex.Lock()
 			state.dialing = false
@@ -524,6 +537,7 @@ func (endpoint *PeerEndpoint) publishConnection(state *peerOfferState, connectio
 		return
 	}
 	state.connection = connection
+	state.cancelProbes()
 	endpoint.mutex.Unlock()
 	if endpoint.status != nil {
 		_ = endpoint.status(protocol.VNetPeerStatus{
@@ -572,16 +586,14 @@ func (endpoint *PeerEndpoint) failPath(state *peerOfferState, code string) {
 		endpoint.mutex.Unlock()
 		return
 	}
-	peerIP, _ := netip.ParseAddr(state.offer.PeerVirtualIP)
-	if endpoint.activeByIP[peerIP] == state {
-		delete(endpoint.activeByIP, peerIP)
-	}
 	if state.active {
 		endpoint.fallbacks++
 	}
-	state.active = false
-	endpoint.relayFlowsLocked(state.offer.PeerGeneration)
+	endpoint.detachOfferLocked(state)
 	endpoint.mutex.Unlock()
+	if state.connection != nil {
+		_ = state.connection.CloseWithError(peerApplicationErrorClose, "peer path failed")
+	}
 	if endpoint.status != nil && endpoint.context.Err() == nil {
 		_ = endpoint.status(protocol.VNetPeerStatus{
 			PeerGeneration: state.offer.PeerGeneration, PeerClientID: state.offer.PeerClientID,
@@ -593,7 +605,7 @@ func (endpoint *PeerEndpoint) failPath(state *peerOfferState, code string) {
 func (endpoint *PeerEndpoint) relayFlowsLocked(generation uint64) {
 	for key, route := range endpoint.flows.All() {
 		if route.direct && route.generation == generation {
-			endpoint.admission.Release(netip.AddrFrom4([4]byte(key[1:5])), netip.AddrFrom4([4]byte(key[7:11])))
+			endpoint.admission.Release(netip.AddrFrom4(key.FirstIP), netip.AddrFrom4(key.SecondIP))
 			route.direct = false
 			route.generation = 0
 			endpoint.flows.Set(key, route)

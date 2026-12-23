@@ -174,13 +174,10 @@ func TestNewEndpointRechecksMirrorMembershipAtCommit(t *testing.T) {
 				clientID: "client", sessionID: "session", requestID: "request",
 				request: SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{declaration}},
 			}
-			if result := manager.snapshotSync(&plan, false, nil); result != nil {
+			if result := manager.snapshotSync(&plan, false); result != nil {
 				t.Fatalf("snapshot: %+v", result.Error)
 			}
 			defer plan.resources.rollback()
-			if result := manager.prepareSyncEndpoints(&plan); result != nil {
-				t.Fatalf("listen: %+v", result.Error)
-			}
 			if result := manager.prepareBindings(&plan); result != nil {
 				t.Fatalf("prepare: %+v", result.Error)
 			}

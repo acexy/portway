@@ -296,14 +296,10 @@ func validateForwardCapabilities(
 	capabilities []protocol.Capability,
 ) error {
 	for _, forward := range forwards {
-		required := protocol.CapabilityTCPForward
-		if forward.Type == protocol.ForwardTypeUDP {
-			required = protocol.CapabilityUDPForward
-		}
-		if !coll.SliceContains(capabilities, required) {
+		if !forward.Type.Negotiated(capabilities) {
 			return transport.Permanent(fmt.Errorf(
-				"server did not negotiate %s for Forward %q",
-				required,
+				"server did not negotiate %s Forward %q",
+				forward.Type,
 				forward.Name,
 			))
 		}

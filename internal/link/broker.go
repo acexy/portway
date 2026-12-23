@@ -718,18 +718,18 @@ func (broker *Broker) CancelForwardLink(clientID, sessionID, linkID string) {
 	})
 }
 
-func (broker *Broker) ReportFailure(
-	clientID string,
-	sessionID string,
-	failure protocol.LinkFailed,
-) {
+// ReportFailure retires only a pending link in the reporting direction.
+func (broker *Broker) ReportFailure(clientID, sessionID string, direction protocol.LinkDirection, failure protocol.LinkFailed) {
 	broker.mutex.Lock()
 	pending := broker.pending[failure.LinkID]
-	broker.mutex.Unlock()
-	if pending != nil && pending.target.ClientID == clientID &&
-		pending.target.SessionID == sessionID {
-		broker.cancel(failure.LinkID, false, errors.New(string(failure.Code)))
+	if pending == nil || pending.target.ClientID != clientID ||
+		pending.target.SessionID != sessionID || pending.target.Direction != direction {
+		broker.mutex.Unlock()
+		return
 	}
+	broker.removePendingLocked(pending)
+	broker.mutex.Unlock()
+	pending.finishCancellation(errors.New(string(failure.Code)))
 }
 
 func (broker *Broker) Close() {

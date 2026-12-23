@@ -70,8 +70,9 @@ func (manager *clientVNetManager) readChannel(
 	assignment protocol.VNetAssignment,
 	channel transport.Stream,
 ) {
+	reader := vnet.NewPacketReader(channel, assignment.MTU)
 	for {
-		packet, err := vnet.ReadPacket(channel, assignment.MTU)
+		packet, err := reader.Read()
 		if err != nil {
 			manager.failPool(assignment.PoolGeneration, vnetFailureChannelReadFailed)
 			return
@@ -123,7 +124,6 @@ func (manager *clientVNetManager) sendPacket(flow packetdata.Flow, packet []byte
 		if sent, sendError := peerEndpoint.Send(flow, packet, time.Now()); sent {
 			return sendError
 		}
-		peerEndpoint.MarkRelay(flow, time.Now())
 	}
 	index, err := packetdata.ChannelIndex(flow, assignment.PacketChannels)
 	if err != nil || int(index) >= len(channels) {

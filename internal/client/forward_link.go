@@ -175,10 +175,7 @@ func (manager *forwardManager) bindForwardStream(
 	stream transport.Stream,
 	offer protocol.ForwardLinkOffer,
 ) protocol.LinkErrorCode {
-	if err := stream.SetDeadline(time.Now().Add(dataBindTimeout)); err != nil {
-		return protocol.LinkErrorTransportFailed
-	}
-	if err := protocol.WriteControl(stream, protocol.MessageBindLink, protocol.BindLink{
+	return bindStream(stream, protocol.BindLink{
 		ClientID:  manager.clientID,
 		SessionID: manager.sessionID,
 		LinkID:    offer.LinkID,
@@ -186,36 +183,32 @@ func (manager *forwardManager) bindForwardStream(
 		BindingID: offer.BindingID,
 		Ticket:    offer.Ticket,
 		Direction: protocol.LinkDirectionForward,
-	}); err != nil {
-		return protocol.LinkErrorTransportFailed
-	}
-	envelope, err := protocol.ReadControl(stream)
-	if err != nil || envelope.Type != protocol.MessageBindResult {
-		return protocol.LinkErrorTransportFailed
-	}
-	return completeLinkBinding(stream, envelope, offer.LinkID)
+	})
 }
 
 func (manager *forwardManager) deliverOffer(offer protocol.ForwardLinkOffer) {
 	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
 	request := manager.offers[offer.RequestID]
+	// An orphaned ticket can be retired immediately. Never cancel an ID
+	// already owned by another waiter or an active stream.
+	unclaimed := offer.Error == nil && offer.LinkID != "" && offer.Ticket != "" &&
+		manager.links[offer.LinkID] == nil && offer.ExpiresAtUnixMS > time.Now().UnixMilli()
 	if request != nil && !request.delivered {
 		request.delivered = true
-		if offer.Error == nil && offer.LinkID != "" && offer.Ticket != "" &&
+		if unclaimed && request.context.Err() == nil &&
 			offer.BindingID == request.runtime.bindingID && offer.Type == request.runtime.configuration.Type &&
-			offer.Name == request.runtime.configuration.Name && offer.ExpiresAtUnixMS > time.Now().UnixMilli() {
-			if _, exists := manager.links[offer.LinkID]; exists {
-				return
-			}
+			offer.Name == request.runtime.configuration.Name {
 			ctx, cancel := context.WithCancel(request.context)
 			request.link = &forwardLink{context: ctx, cancel: cancel, offer: offer}
 			manager.links[offer.LinkID] = request.link
+			unclaimed = false
 		}
-		select {
-		case request.ready <- offer:
-		default:
-		}
+		// Exactly one delivery per request, including invalid or duplicate IDs.
+		request.ready <- offer
+	}
+	manager.mutex.Unlock()
+	if unclaimed {
+		manager.cancelForwardOffer(offer.LinkID)
 	}
 }
 
@@ -237,7 +230,7 @@ func (manager *forwardManager) reportForwardFailure(linkID string, code protocol
 		fields["forward_name"], fields["forward_type"] = current.offer.Name, current.offer.Type
 	}
 	manager.logger.DebugWithFields("Forward Link establishment failed", fields)
-	_ = manager.writer.Write(protocol.MessageForwardLinkFailed, protocol.ForwardLinkFailed{
+	_ = manager.writer.Write(protocol.MessageForwardLinkFailed, protocol.LinkFailed{
 		LinkID: linkID,
 		Code:   code,
 	})

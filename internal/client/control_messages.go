@@ -18,6 +18,10 @@ func (session *controlSession) dispatch(ctx context.Context, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &request); err != nil {
 			return classifyControlProtocolError(err)
 		}
+		if request.LinkID == "" || request.BindingID == "" || request.Ticket == "" ||
+			!request.ProxyType.Negotiated(session.hello.Capabilities) {
+			return fmt.Errorf("%w: invalid or unnegotiated Proxy link", transport.ErrProtocol)
+		}
 		request.ExpiresAtUnixMS = session.localExpiry(request.ExpiresAtUnixMS, 10*time.Second)
 		session.links.open(request)
 		session.logger.WithField("link_id", request.LinkID).Trace(
@@ -27,6 +31,9 @@ func (session *controlSession) dispatch(ctx context.Context, envelope protocol.E
 		var cancellation protocol.CancelLink
 		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
 			return classifyControlProtocolError(err)
+		}
+		if cancellation.LinkID == "" {
+			return fmt.Errorf("%w: empty Proxy cancellation link ID", transport.ErrProtocol)
 		}
 		session.links.cancelLink(cancellation.LinkID)
 	case protocol.MessageForwardLinkOffer, protocol.MessageForwardBindingRevoked,
@@ -69,18 +76,30 @@ func (session *controlSession) handleForward(envelope protocol.Envelope) error {
 		if err := protocol.DecodePayload(envelope, &offer); err != nil {
 			return classifyControlProtocolError(err)
 		}
-		offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, 10*time.Second)
+		if err := protocol.ValidateRequestID(offer.RequestID); err != nil {
+			return fmt.Errorf("%w: invalid Forward offer request ID", transport.ErrProtocol)
+		}
+		if !offer.Type.Negotiated(session.hello.Capabilities) {
+			return fmt.Errorf("%w: unnegotiated Forward offer", transport.ErrProtocol)
+		}
+		offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, forwardLinkOfferTimeout)
 		session.forwards.deliverOffer(offer)
 	case protocol.MessageForwardBindingRevoked:
 		var revocation protocol.ForwardBindingRevoked
 		if err := protocol.DecodePayload(envelope, &revocation); err != nil {
 			return classifyControlProtocolError(err)
 		}
+		if !revocation.Type.Negotiated(session.hello.Capabilities) {
+			return fmt.Errorf("%w: unnegotiated Forward revocation", transport.ErrProtocol)
+		}
 		session.forwards.revoke(revocation)
 	case protocol.MessageForwardBindingActivated:
 		var activation protocol.ForwardBindingActivated
 		if err := protocol.DecodePayload(envelope, &activation); err != nil {
 			return classifyControlProtocolError(err)
+		}
+		if !activation.Type.Negotiated(session.hello.Capabilities) {
+			return fmt.Errorf("%w: unnegotiated Forward activation", transport.ErrProtocol)
 		}
 		if err := session.forwards.activate(activation); err != nil {
 			return fmt.Errorf("activate Forward: %w", err)
@@ -89,6 +108,9 @@ func (session *controlSession) handleForward(envelope protocol.Envelope) error {
 		var cancellation protocol.CancelForwardLink
 		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
 			return classifyControlProtocolError(err)
+		}
+		if !protocol.SupportsForward(session.hello.Capabilities) || cancellation.LinkID == "" {
+			return fmt.Errorf("%w: invalid Forward cancellation", transport.ErrProtocol)
 		}
 		session.forwards.cancelLink(cancellation.LinkID)
 	}

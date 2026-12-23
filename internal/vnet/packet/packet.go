@@ -18,7 +18,7 @@ const (
 // ErrInvalidPacket identifies malformed or unsupported VNet input.
 var ErrInvalidPacket = errors.New("invalid VNet packet")
 
-// Flow identifies the direction-independent TCP or UDP five-tuple of one packet.
+// Flow contains the directional TCP or UDP endpoints and flags of one packet.
 type Flow struct {
 	Protocol        uint8
 	SourceIP        netip.Addr
@@ -103,19 +103,15 @@ func ChannelIndex(flow Flow, channelCount uint8) (uint8, error) {
 		(flow.Protocol != ProtocolTCP && flow.Protocol != ProtocolUDP) {
 		return 0, errors.New("VNet flow must contain IPv4 TCP or UDP endpoints")
 	}
-	firstIP, firstPort := flow.SourceIP, flow.SourcePort
-	secondIP, secondPort := flow.DestinationIP, flow.DestinationPort
-	if endpointLess(secondIP, secondPort, firstIP, firstPort) {
-		firstIP, secondIP = secondIP, firstIP
-		firstPort, secondPort = secondPort, firstPort
+	if channelCount == 1 {
+		return 0, nil
 	}
-	first := firstIP.As4()
-	second := secondIP.As4()
-	encoded := [13]byte{flow.Protocol}
-	copy(encoded[1:5], first[:])
-	binary.BigEndian.PutUint16(encoded[5:7], firstPort)
-	copy(encoded[7:11], second[:])
-	binary.BigEndian.PutUint16(encoded[11:13], secondPort)
+	key := MakeKey(flow)
+	encoded := [13]byte{key.Protocol}
+	copy(encoded[1:5], key.FirstIP[:])
+	binary.BigEndian.PutUint16(encoded[5:7], key.FirstPort)
+	copy(encoded[7:11], key.SecondIP[:])
+	binary.BigEndian.PutUint16(encoded[11:13], key.SecondPort)
 	digest := sha256.Sum256(encoded[:])
 	return uint8(binary.BigEndian.Uint64(digest[:8]) % uint64(channelCount)), nil
 }

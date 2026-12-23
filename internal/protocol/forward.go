@@ -1,6 +1,10 @@
 package protocol
 
-import "time"
+import (
+	"time"
+
+	"github.com/acexy/golang-toolkit/util/coll"
+)
 
 // ForwardType identifies client-listener to server-target data semantics.
 type ForwardType string
@@ -31,6 +35,22 @@ const (
 	// ForwardTypeUDP identifies a UDP datagram Forward.
 	ForwardTypeUDP ForwardType = "udp"
 )
+
+// Negotiated rejects unknown types even when both transports are supported.
+func (kind ForwardType) Negotiated(capabilities []Capability) bool {
+	switch kind {
+	case ForwardTypeTCP:
+		return coll.SliceContains(capabilities, CapabilityTCPForward)
+	case ForwardTypeUDP:
+		return coll.SliceContains(capabilities, CapabilityUDPForward)
+	}
+	return false
+}
+
+// SupportsForward checks messages that identify a link without repeating its type.
+func SupportsForward(capabilities []Capability) bool {
+	return ForwardTypeTCP.Negotiated(capabilities) || ForwardTypeUDP.Negotiated(capabilities)
+}
 
 // ForwardDeclaration contains the server-visible part of one Forward.
 type ForwardDeclaration struct {
@@ -89,15 +109,9 @@ type ForwardLinkOffer struct {
 	Error           *ForwardError `json:"error,omitempty"`
 }
 
-// CancelForwardLink cancels a client-originated pending Link.
+// CancelForwardLink also covers a binding that raced with cancellation.
 type CancelForwardLink struct {
 	LinkID string `json:"link_id"`
-}
-
-// ForwardLinkFailed reports a client-side setup failure.
-type ForwardLinkFailed struct {
-	LinkID string        `json:"link_id"`
-	Code   LinkErrorCode `json:"code"`
 }
 
 // ForwardBindingRevoked deactivates one client-side Forward endpoint.

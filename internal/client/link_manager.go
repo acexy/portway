@@ -250,10 +250,7 @@ func (manager *linkManager) bindDataStream(
 	dataConnection transport.Stream,
 	request protocol.OpenLink,
 ) protocol.LinkErrorCode {
-	if err := dataConnection.SetDeadline(time.Now().Add(dataBindTimeout)); err != nil {
-		return protocol.LinkErrorTransportFailed
-	}
-	if err := protocol.WriteControl(dataConnection, protocol.MessageBindLink, protocol.BindLink{
+	return bindStream(dataConnection, protocol.BindLink{
 		Direction: protocol.LinkDirectionProxy,
 		ClientID:  manager.clientID,
 		SessionID: manager.sessionID,
@@ -261,17 +258,7 @@ func (manager *linkManager) bindDataStream(
 		ProxyType: request.ProxyType,
 		BindingID: request.BindingID,
 		Ticket:    request.Ticket,
-	}); err != nil {
-		return protocol.LinkErrorTransportFailed
-	}
-	envelope, err := protocol.ReadControl(dataConnection)
-	if err != nil {
-		return protocol.LinkErrorTransportFailed
-	}
-	if envelope.Type != protocol.MessageBindResult {
-		return protocol.LinkErrorInvalidBinding
-	}
-	return completeLinkBinding(dataConnection, envelope, request.LinkID)
+	})
 }
 
 func (manager *linkManager) runUDP(

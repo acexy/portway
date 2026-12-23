@@ -48,7 +48,8 @@ func TestHTTPSCertificateManagerSelectsExactAndWildcardSNI(t *testing.T) {
 	if err != nil || wildcard.Leaf.DNSNames[0] != "*.apps.example.com" {
 		t.Fatalf("select wildcard certificate: certificate=%v error=%v", wildcard, err)
 	}
-	for _, serverName := range []string{"", "unknown.example.com", "deep.one.apps.example.com"} {
+	for _, serverName := range []string{"", "unknown.example.com", "deep.one.apps.example.com",
+		"service:443.apps.example.com", "-invalid.apps.example.com", "K.apps.example.com"} {
 		if _, err := manager.getCertificate(&tls.ClientHelloInfo{ServerName: serverName}); err == nil {
 			t.Fatalf("SNI %q unexpectedly selected a certificate", serverName)
 		}

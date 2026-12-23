@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -126,6 +127,59 @@ func TestForwardCancellationBetweenOfferAndBind(t *testing.T) {
 	}
 }
 
+func TestControlRejectsUnnegotiatedLinksBeforeDispatch(t *testing.T) {
+	session := &controlSession{
+		hello:    protocol.ServerHello{Capabilities: []protocol.Capability{protocol.CapabilityTCPForward}},
+		forwards: newForwardManager(t.Context(), logging.New("test"), "client", "session", nil, nil, nil),
+	}
+	defer session.closeForwards()
+	for _, test := range []struct {
+		kind    protocol.MessageType
+		payload any
+	}{
+		{protocol.MessageOpenLink, protocol.OpenLink{ProxyType: protocol.ProxyTypeTCP, LinkID: "link", BindingID: "binding", Ticket: "test-ticket"}},
+		{protocol.MessageForwardLinkOffer, protocol.ForwardLinkOffer{Type: protocol.ForwardTypeUDP}},
+		{protocol.MessageForwardBindingRevoked, protocol.ForwardBindingRevoked{Type: protocol.ForwardTypeUDP}},
+		{protocol.MessageForwardBindingActivated, protocol.ForwardBindingActivated{Type: "unknown"}},
+	} {
+		var buffer bytes.Buffer
+		if err := protocol.WriteControl(&buffer, test.kind, test.payload); err != nil {
+			t.Fatal(err)
+		}
+		envelope, err := protocol.ReadControl(&buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := session.dispatch(t.Context(), envelope); !errors.Is(err, transport.ErrProtocol) {
+			t.Fatalf("%s: unexpected error %v", test.kind, err)
+		}
+	}
+}
+
+func TestForwardLateAndDuplicateOffers(t *testing.T) {
+	var output bytes.Buffer
+	manager := newForwardManager(t.Context(), logging.New("test"), "client", "session", control.NewWriter(&output), nil, nil)
+	defer manager.close()
+	offer := protocol.ForwardLinkOffer{RequestID: "late", LinkID: "link", Ticket: "test-ticket",
+		Name: "tcp", Type: protocol.ForwardTypeTCP, BindingID: "binding", ExpiresAtUnixMS: time.Now().Add(time.Minute).UnixMilli()}
+	manager.deliverOffer(offer)
+	envelope, err := protocol.ReadControl(&output)
+	var cancellation protocol.CancelForwardLink
+	if err != nil || envelope.Type != protocol.MessageCancelForwardLink ||
+		protocol.DecodePayload(envelope, &cancellation) != nil || cancellation.LinkID != offer.LinkID {
+		t.Fatal("late offer was not released")
+	}
+	ctx, cancel := context.WithCancel(manager.context)
+	manager.links[offer.LinkID] = &forwardLink{context: ctx, cancel: cancel}
+	request := &forwardOfferRequest{context: manager.context, ready: make(chan protocol.ForwardLinkOffer, 1),
+		runtime: &forwardRuntime{bindingID: offer.BindingID, configuration: config.ForwardConfig{Name: offer.Name, Type: offer.Type}}}
+	manager.offers[offer.RequestID] = request
+	manager.deliverOffer(offer)
+	if request.link != nil || len(request.ready) != 1 || output.Len() != 0 || ctx.Err() != nil {
+		t.Fatal("duplicate link did not reject its waiter independently")
+	}
+}
+
 func TestForwardCancellationInterruptsBind(t *testing.T) {
 	for _, kind := range []protocol.ForwardType{protocol.ForwardTypeTCP, protocol.ForwardTypeUDP} {
 		t.Run(string(kind), func(t *testing.T) {
@@ -226,7 +280,7 @@ func TestForwardListenerRebindsAfterUnexpectedClose(t *testing.T) {
 					break
 				}
 			}
-			manager.revoke(protocol.ForwardBindingRevoked{Name: binding.Name, BindingID: binding.BindingID})
+			manager.revoke(protocol.ForwardBindingRevoked{Name: binding.Name, Type: binding.Type, BindingID: binding.BindingID})
 			manager.waitGroup.Wait()
 			if current.state != forwardDisabled || current.tcp != nil || current.udp != nil {
 				t.Fatal("listener restarted after revocation")
@@ -248,11 +302,50 @@ func TestForwardBindingsRejectDuplicateWithoutPartialApplication(t *testing.T) {
 		t.Fatal("invalid result partially applied")
 	}
 	second := result
-	second.Name, second.BindingID = "two", "second"
+	second.Name = "two"
+	if err := manager.applyBindings([]protocol.ForwardResult{result, second}); err == nil {
+		t.Fatal("duplicate binding ID accepted")
+	}
+	second.BindingID = "second"
+	second.UDP = config.ForwardUDPProtocolConfig(config.DefaultUDPConfig())
+	if err := manager.applyBindings([]protocol.ForwardResult{result, second}); err == nil {
+		t.Fatal("UDP limits accepted on a TCP binding")
+	}
+	second.UDP = nil
 	if err := manager.applyBindings([]protocol.ForwardResult{second, result}); err != nil {
 		t.Fatal(err)
 	}
 	if manager.runtimes["one"].bindingID != "first" || manager.runtimes["two"].bindingID != "second" {
 		t.Fatal("bindings must match by name")
+	}
+}
+
+func TestForwardUDPUsesOneBudgetAcrossUpdates(t *testing.T) {
+	manager := newForwardManager(t.Context(), logging.New("test"), "client", "session", nil, nil, []config.ForwardConfig{
+		{Name: "one", Type: protocol.ForwardTypeUDP}, {Name: "two", Type: protocol.ForwardTypeUDP},
+	})
+	defer manager.close()
+	configuration := config.DefaultUDPConfig()
+	results := []protocol.ForwardResult{
+		{Name: "one", Type: protocol.ForwardTypeUDP, BindingID: "first", UDP: config.ForwardUDPProtocolConfig(configuration)},
+		{Name: "two", Type: protocol.ForwardTypeUDP, BindingID: "second", UDP: config.ForwardUDPProtocolConfig(configuration)},
+	}
+	results[1].UDP.LinkWriteTimeout++
+	if err := manager.applyBindings(results); err == nil || manager.udpLimiter != nil {
+		t.Fatal("inconsistent budgets were published")
+	}
+	results[1].UDP.LinkWriteTimeout--
+	if err := manager.applyBindings(results); err != nil {
+		t.Fatal(err)
+	}
+	lease, ok := manager.udpLimiter.AcquireWithoutSource("client", "one", time.Now())
+	if !ok || !lease.ReserveQueue(64) {
+		t.Fatal("failed to create existing reservation")
+	}
+	defer lease.Close()
+	configuration.LinkWriteTimeout += time.Second
+	manager.applyUDPConfig(manager.runtimes["two"], configuration)
+	if stats := manager.udpLimiter.SnapshotStats(); stats.Associations != 1 || stats.QueuedBytes != 64 {
+		t.Fatalf("live reservation lost after reload: %+v", stats)
 	}
 }

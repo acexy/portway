@@ -22,6 +22,10 @@ func TestUDPProxyOverQUICTransportEndToEnd(t *testing.T) {
 }
 
 func TestUDPMirrorProxyEndToEnd(t *testing.T) {
+	runTransportCases(t, runUDPMirrorProxyEndToEnd)
+}
+
+func runUDPMirrorProxyEndToEnd(t *testing.T, serverConfiguration config.ServerConfig, clientConfiguration config.ClientConfig) {
 	primaryConnection, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	if err != nil {
 		t.Fatal(err)
@@ -49,13 +53,10 @@ func TestUDPMirrorProxyEndToEnd(t *testing.T) {
 		}
 	}()
 
-	serverAddress := reserveTCPAddress(t).String()
 	proxyAddress := reserveUDPAddress(t)
 	proxyPort := uint16(proxyAddress.Port)
 	primaryToken := "udp-primary-token-with-at-least-32-random-bytes"
 	mirrorToken := "udp-mirror-token-with-at-least-32-random-bytes"
-	serverConfiguration := config.DefaultServer()
-	serverConfiguration.Transport.ListenAddress = serverAddress
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
 	serverConfiguration.Authentication.SharedToken = nil
 	permission := func(clientID string, token string) config.GovernedClientConfig {
@@ -88,8 +89,7 @@ func TestUDPMirrorProxyEndToEnd(t *testing.T) {
 	startClient := func(clientID string, token string, localPort uint16) runningClient {
 		ctx, cancel := context.WithCancel(context.Background())
 		errors := make(chan error, 1)
-		configuration := config.DefaultClient()
-		configuration.Transport.ServerAddress = serverAddress
+		configuration := clientConfiguration
 		configuration.Authentication = config.ClientAuthenticationConfig{ClientID: clientID, Token: token}
 		configuration.Proxies = []config.ProxyConfig{{
 			Name: clientID + "-udp", Type: "udp",

@@ -250,6 +250,10 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 
 func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.Envelope) error {
 	clientID, sessionID, writer := session.clientID, session.sessionID, session.writer
+	if (envelope.Type == protocol.MessageCancelForwardLink || envelope.Type == protocol.MessageForwardLinkFailed) &&
+		!protocol.SupportsForward(session.capabilities) {
+		return errors.New("Forward notification without negotiated capability")
+	}
 	switch envelope.Type {
 	case protocol.MessageRequestForwardLink:
 		var request protocol.RequestForwardLink
@@ -259,11 +263,10 @@ func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.E
 		if s.forwardRegistry == nil {
 			return errors.New("Forward Registry is unavailable")
 		}
-		capability := protocol.CapabilityTCPForward
-		if request.Type == protocol.ForwardTypeUDP {
-			capability = protocol.CapabilityUDPForward
+		if err := protocol.ValidateRequestID(request.RequestID); err != nil {
+			return err
 		}
-		if !coll.SliceContains(session.capabilities, capability) {
+		if !request.Type.Negotiated(session.capabilities) {
 			return errors.New("Forward request without negotiated capability")
 		}
 		s.authenticationBarrier.RLock()
@@ -277,28 +280,26 @@ func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
 			return err
 		}
-		s.linkBroker.CancelForwardLink(clientID, sessionID, cancellation.LinkID)
-	case protocol.MessageForwardLinkFailed:
-		var failure protocol.ForwardLinkFailed
-		if err := protocol.DecodePayload(envelope, &failure); err != nil {
-			return err
+		if cancellation.LinkID == "" {
+			return errors.New("empty Forward cancellation link ID")
 		}
-		s.linkBroker.ReportFailure(clientID, sessionID, protocol.LinkFailed{
-			LinkID: failure.LinkID,
-			Code:   failure.Code,
-		})
-	case protocol.MessageLinkFailed:
+		s.linkBroker.CancelForwardLink(clientID, sessionID, cancellation.LinkID)
+	case protocol.MessageForwardLinkFailed, protocol.MessageLinkFailed:
 		var failure protocol.LinkFailed
 		if err := protocol.DecodePayload(envelope, &failure); err != nil {
 			return err
 		}
-		s.linkBroker.ReportFailure(clientID, sessionID, failure)
+		if failure.LinkID == "" || !failure.Code.Valid() {
+			return errors.New("invalid link failure report")
+		}
+		direction := protocol.LinkDirectionProxy
+		if envelope.Type == protocol.MessageForwardLinkFailed {
+			direction = protocol.LinkDirectionForward
+		}
+		s.linkBroker.ReportFailure(clientID, sessionID, direction, failure)
 		session.logger.WithField("link_id", failure.LinkID).TraceWithField(
-			"proxy link setup failed",
-			"error_code",
-			failure.Code,
+			"link setup failed", "error_code", failure.Code,
 		)
-
 	}
 	return nil
 }

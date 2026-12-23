@@ -178,7 +178,7 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 				localConnections <- local
 				continue
 			}
-			manager.linkBroker.ReportFailure("client-a", "session-a", protocol.LinkFailed{
+			manager.linkBroker.ReportFailure("client-a", "session-a", protocol.LinkDirectionProxy, protocol.LinkFailed{
 				LinkID: request.LinkID, Code: protocol.LinkErrorLocalDialFailed,
 			})
 			attempts <- struct{}{}

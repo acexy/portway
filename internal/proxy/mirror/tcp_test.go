@@ -190,11 +190,27 @@ func TestTCPSessionReplacementWaitsForPreviousGeneration(t *testing.T) {
 	go func() { defer close(done); session.Serve([]link.Target{previous}) }()
 	t.Cleanup(func() { unblock(); session.Cancel(); waitSignal(t, done) })
 	waitSignal(t, oldOpened)
+	intermediate := link.Target{ClientID: previous.ClientID, SessionID: "intermediate", BindingID: "intermediate"}
+	guard.Lock()
+	guard.targets[previous.ClientID] = intermediate
+	guard.Unlock()
+	superseded := session.AddTarget(intermediate)
+	waitSignal(t, oldCancelled)
 	guard.Lock()
 	guard.targets[current.ClientID] = current
 	guard.Unlock()
 	session.AddTarget(current)
-	waitSignal(t, oldCancelled)
+	select {
+	case <-superseded:
+	default:
+		t.Fatal("superseded target retained its initial waiter")
+	}
+	session.mutex.Lock()
+	running := session.workers[current.ClientID].running
+	session.mutex.Unlock()
+	if running {
+		t.Fatal("third generation bypassed the original dial")
+	}
 	select {
 	case <-newOpened:
 		t.Fatal("replacement opened before the old task released its resources")

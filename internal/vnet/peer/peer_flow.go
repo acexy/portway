@@ -3,7 +3,6 @@ package peer
 import (
 	"encoding/binary"
 	"errors"
-	"net"
 	"net/netip"
 	"time"
 
@@ -20,18 +19,24 @@ func (endpoint *PeerEndpoint) MarkRelay(flow packetdata.Flow, now time.Time) {
 		return
 	}
 	endpoint.mutex.Lock()
-	if flow.IsTCPReset() {
-		endpoint.removeFlowLocked(key)
-	} else if route, exists := endpoint.flowLocked(key, now); exists {
-		route.expiresAt = peerFlowExpiry(flow, now)
-		endpoint.flows.Set(key, route)
-	} else if endpoint.flows.Len() < peerMaximumTrackedFlows {
-		endpoint.flows.Set(key, peerFlowRoute{expiresAt: peerFlowExpiry(flow, now)})
-	}
+	route, exists := endpoint.flowLocked(key, now)
+	endpoint.markRelayLocked(key, flow, route, exists, now)
 	endpoint.mutex.Unlock()
 }
 
-// Send sends a packet directly when its flow is assigned to an active peer path.
+func (endpoint *PeerEndpoint) markRelayLocked(key packetdata.Key, flow packetdata.Flow, route peerFlowRoute, exists bool, now time.Time) {
+	if !exists && (flow.IsTCPReset() || (flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart())) {
+		return
+	}
+	if !exists && endpoint.flows.Len() >= peerMaximumTrackedFlows {
+		endpoint.capacityRejected++
+		return
+	}
+	endpoint.recordActivityLocked(key, route, flow, now)
+}
+
+// Send pins the first relay packet before unlocking. A true result means
+// the caller must not replay the packet over the relay.
 func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time.Time) (bool, error) {
 	key, ok := peerFlowKey(flow)
 	if !ok || len(packet) == 0 || len(packet) > int(endpoint.mtu) {
@@ -40,18 +45,8 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 	endpoint.mutex.Lock()
 	route, exists := endpoint.flowLocked(key, now)
 	state := endpoint.activeByIP[flow.DestinationIP]
-	if exists && !route.direct {
-		if flow.IsTCPReset() {
-			endpoint.removeFlowLocked(key)
-			endpoint.mutex.Unlock()
-			return false, nil
-		}
-		route.expiresAt = peerFlowExpiry(flow, now)
-		endpoint.flows.Set(key, route)
-		endpoint.mutex.Unlock()
-		return false, nil
-	}
-	if state == nil || !state.active || state.connection == nil {
+	if (exists && !route.direct) || state == nil || !state.active || state.connection == nil {
+		endpoint.markRelayLocked(key, flow, route, exists, now)
 		endpoint.mutex.Unlock()
 		return false, nil
 	}
@@ -73,35 +68,27 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 		route = peerFlowRoute{instance: endpoint.nextFlow, direct: true, generation: state.offer.PeerGeneration, opener: flow, expiresAt: peerFlowExpiry(flow, now)}
 		endpoint.flows.Set(key, route)
 	}
-	if !route.direct || route.generation != state.offer.PeerGeneration {
+	if route.generation != state.offer.PeerGeneration {
 		endpoint.mutex.Unlock()
 		return false, nil
 	}
-	if err := endpoint.updateFlowLocked(state, key, &route, now, flow.IsTCPReset()); err != nil {
+	current, present, err := endpoint.updateFlowLocked(state, key, route, now, flow.IsTCPReset())
+	if err != nil {
 		endpoint.mutex.Unlock()
 		endpoint.failPath(state, "flow_registration_failed")
 		return false, err
 	}
-	if current, present := endpoint.flowLocked(key, now); present {
-		if current.instance != route.instance {
-			endpoint.mutex.Unlock()
-			return true, nil
-		}
-		if !current.direct || current.generation != route.generation {
-			endpoint.mutex.Unlock()
-			return false, nil
-		}
-	} else {
+	if !present {
 		endpoint.mutex.Unlock()
 		return true, nil
 	}
-	route.expiresAt = peerFlowExpiry(flow, now)
-	endpoint.flows.Set(key, route)
+	if !current.direct || current.generation != route.generation {
+		endpoint.mutex.Unlock()
+		return false, nil
+	}
 	connection := state.connection
 	generation := state.offer.PeerGeneration
-	if flow.IsTCPReset() {
-		endpoint.removeFlowLocked(key)
-	}
+	endpoint.recordActivityLocked(key, current, flow, now)
 	endpoint.mutex.Unlock()
 	frame := make([]byte, peerDatagramHeaderSize+len(packet))
 	frame[0] = peerDatagramVersion
@@ -121,7 +108,13 @@ func (endpoint *PeerEndpoint) authorizeInbound(state *peerOfferState, flow packe
 		return false
 	}
 	endpoint.mutex.Lock()
-	defer endpoint.mutex.Unlock()
+	var registrationError error
+	defer func() {
+		endpoint.mutex.Unlock()
+		if registrationError != nil {
+			endpoint.failPath(state, "flow_registration_failed")
+		}
+	}()
 	if endpoint.offers[state.offer.PeerGeneration] != state || !state.active {
 		return false
 	}
@@ -138,24 +131,34 @@ func (endpoint *PeerEndpoint) authorizeInbound(state *peerOfferState, flow packe
 		if !endpoint.admitFlowLocked(flow, now) {
 			return false
 		}
-		route = peerFlowRoute{direct: true, generation: state.offer.PeerGeneration, expiresAt: peerFlowExpiry(flow, now)}
+		endpoint.nextFlow++
+		route = peerFlowRoute{instance: endpoint.nextFlow, direct: true, generation: state.offer.PeerGeneration, expiresAt: peerFlowExpiry(flow, now)}
 		endpoint.flows.Set(key, route)
 	}
 	if !route.direct || route.generation != state.offer.PeerGeneration {
 		return false
 	}
-	if endpoint.updateFlowLocked(state, key, &route, now, flow.IsTCPReset()) != nil {
+	current, present, registrationError := endpoint.updateFlowLocked(state, key, route, now, flow.IsTCPReset())
+	if registrationError != nil || !present || !current.direct || current.generation != route.generation {
 		return false
 	}
-	if current, present := endpoint.flows.Get(key); !present || !current.direct || current.instance != route.instance || current.generation != route.generation {
-		return false
-	}
-	route.expiresAt = peerFlowExpiry(flow, now)
-	endpoint.flows.Set(key, route)
+	endpoint.recordActivityLocked(key, current, flow, now)
+	return true
+}
+
+func (endpoint *PeerEndpoint) recordActivityLocked(key packetdata.Key, route peerFlowRoute, flow packetdata.Flow, now time.Time) {
 	if flow.IsTCPReset() {
 		endpoint.removeFlowLocked(key)
+		return
 	}
-	return true
+	route.extend(flow, now)
+	endpoint.flows.Set(key, route)
+}
+
+func (route *peerFlowRoute) extend(flow packetdata.Flow, now time.Time) {
+	if expires := peerFlowExpiry(flow, now); expires.After(route.expiresAt) {
+		route.expiresAt = expires
+	}
 }
 
 func peerPortAllowed(offer protocol.VNetPeerOffer, networkProtocol uint8, port uint16) bool {
@@ -168,21 +171,12 @@ func peerPortAllowed(offer protocol.VNetPeerOffer, networkProtocol uint8, port u
 	})
 }
 
-func peerFlowKey(flow packetdata.Flow) ([13]byte, bool) {
+func peerFlowKey(flow packetdata.Flow) (packetdata.Key, bool) {
 	if !flow.SourceIP.Is4() || !flow.DestinationIP.Is4() ||
 		(flow.Protocol != packetdata.ProtocolTCP && flow.Protocol != packetdata.ProtocolUDP) {
-		return [13]byte{}, false
+		return packetdata.Key{}, false
 	}
-	canonical := packetdata.MakeKey(flow)
-	firstIP, firstPort := netip.AddrFrom4(canonical.FirstIP), canonical.FirstPort
-	secondIP, secondPort := netip.AddrFrom4(canonical.SecondIP), canonical.SecondPort
-	key := [13]byte{flow.Protocol}
-	first, second := firstIP.As4(), secondIP.As4()
-	copy(key[1:5], first[:])
-	binary.BigEndian.PutUint16(key[5:7], firstPort)
-	copy(key[7:11], second[:])
-	binary.BigEndian.PutUint16(key[11:13], secondPort)
-	return key, true
+	return packetdata.MakeKey(flow), true
 }
 
 func peerFlowExpiry(flow packetdata.Flow, now time.Time) time.Time {
@@ -192,7 +186,7 @@ func peerFlowExpiry(flow packetdata.Flow, now time.Time) time.Time {
 	return now.Add(peerTCPFlowIdle)
 }
 
-func (endpoint *PeerEndpoint) flowLocked(key [13]byte, now time.Time) (peerFlowRoute, bool) {
+func (endpoint *PeerEndpoint) flowLocked(key packetdata.Key, now time.Time) (peerFlowRoute, bool) {
 	route, exists := endpoint.flows.Get(key)
 	if exists && !now.Before(route.expiresAt) {
 		endpoint.removeFlowLocked(key)
@@ -201,26 +195,28 @@ func (endpoint *PeerEndpoint) flowLocked(key [13]byte, now time.Time) (peerFlowR
 	return route, exists
 }
 
-func (endpoint *PeerEndpoint) updateFlowLocked(state *peerOfferState, key [13]byte, route *peerFlowRoute, now time.Time, reset bool) error {
+// updateFlowLocked returns the current instance after any unlocked control I/O.
+// An absent instance must not be revived or sent using a replacement route.
+func (endpoint *PeerEndpoint) updateFlowLocked(
+	state *peerOfferState, key packetdata.Key, route peerFlowRoute, now time.Time, reset bool,
+) (peerFlowRoute, bool, error) {
 	if route.opener.SourceIP != endpoint.virtualIP || (!reset && now.Before(route.renewAt)) || endpoint.openFlow == nil {
-		return nil
+		return route, true, nil
 	}
-	// Keep one ordered stream of registrations and resets per pair. Never wait
-	// for the writer while holding the endpoint lock needed by revocation.
+	// Never wait for the pair writer while holding the revocation lock.
 	endpoint.mutex.Unlock()
 	state.flowWrites.Lock()
 	defer state.flowWrites.Unlock()
 	endpoint.mutex.Lock()
 	current, exists := endpoint.flows.Get(key)
-	if !exists || !current.direct || current.instance != route.instance ||
-		endpoint.offers[state.offer.PeerGeneration] != state || !state.active {
-		return nil
+	if !exists || current.instance != route.instance {
+		return peerFlowRoute{}, false, nil
 	}
-	*route = current
-	if endpoint.openFlow == nil || (!reset && now.Before(route.renewAt)) {
-		return nil
+	if !current.direct || endpoint.offers[state.offer.PeerGeneration] != state || !state.active ||
+		endpoint.openFlow == nil || (!reset && now.Before(current.renewAt)) {
+		return current, true, nil
 	}
-	metadata := route.opener
+	metadata := current.opener
 	if reset {
 		metadata.TCPFlags = packetdata.TCPResetFlag
 	}
@@ -228,18 +224,18 @@ func (endpoint *PeerEndpoint) updateFlowLocked(state *peerOfferState, key [13]by
 	endpoint.mutex.Unlock()
 	err := opener(state.offer.PeerGeneration, state.offer.PeerClientID, metadata)
 	endpoint.mutex.Lock()
-	if err != nil {
-		return err
+	current, exists = endpoint.flows.Get(key)
+	if !exists || current.instance != route.instance {
+		return peerFlowRoute{}, false, nil
 	}
-	if endpoint.offers[state.offer.PeerGeneration] != state || !state.active {
-		return net.ErrClosed
+	if err == nil && current.direct {
+		current.renewAt = now.Add(peerFlowRenewInterval)
 	}
-	route.renewAt = now.Add(peerFlowRenewInterval)
-	return nil
+	return current, true, err
 }
 
 func (endpoint *PeerEndpoint) expireFlowsAt(now time.Time) {
-	endpoint.flows.Sweep(&endpoint.mutex, now, func(key [13]byte, route peerFlowRoute) {
+	endpoint.flows.Sweep(&endpoint.mutex, now, func(key packetdata.Key, route peerFlowRoute) {
 		if !now.Before(route.expiresAt) {
 			endpoint.removeFlowLocked(key)
 		}
@@ -260,9 +256,9 @@ func (endpoint *PeerEndpoint) admitFlowLocked(flow packetdata.Flow, now time.Tim
 	return err == nil
 }
 
-func (endpoint *PeerEndpoint) removeFlowLocked(key [13]byte) {
+func (endpoint *PeerEndpoint) removeFlowLocked(key packetdata.Key) {
 	if route, exists := endpoint.flows.Get(key); exists && route.direct {
-		endpoint.admission.Release(netip.AddrFrom4([4]byte(key[1:5])), netip.AddrFrom4([4]byte(key[7:11])))
+		endpoint.admission.Release(netip.AddrFrom4(key.FirstIP), netip.AddrFrom4(key.SecondIP))
 	}
 	endpoint.flows.Delete(key)
 }

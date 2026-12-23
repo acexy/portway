@@ -3,8 +3,6 @@ package server
 import (
 	"errors"
 
-	"github.com/acexy/golang-toolkit/util/coll"
-
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/protocol"
 	proxyregistry "github.com/acexy/portway/internal/proxy/registry"
@@ -179,7 +177,7 @@ func validateConfigurationCapabilities(
 	capabilities []protocol.Capability,
 ) *protocol.SyncConfigurationResult {
 	for _, declaration := range request.Proxies {
-		if !coll.SliceContains(capabilities, protocol.Capability(declaration.Type)) {
+		if !declaration.Type.Negotiated(capabilities) {
 			return &protocol.SyncConfigurationResult{
 				Revision: request.Revision,
 				Status:   protocol.ConfigurationSyncStatusRejected,
@@ -193,11 +191,7 @@ func validateConfigurationCapabilities(
 		}
 	}
 	for _, declaration := range request.Forwards {
-		capability := protocol.CapabilityTCPForward
-		if declaration.Type == protocol.ForwardTypeUDP {
-			capability = protocol.CapabilityUDPForward
-		}
-		if !coll.SliceContains(capabilities, capability) {
+		if !declaration.Type.Negotiated(capabilities) {
 			return &protocol.SyncConfigurationResult{
 				Revision: request.Revision,
 				Status:   protocol.ConfigurationSyncStatusRejected,

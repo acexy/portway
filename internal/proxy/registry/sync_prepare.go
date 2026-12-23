@@ -10,81 +10,21 @@ import (
 	proxyudp "github.com/acexy/portway/internal/proxy/udp"
 )
 
-func (manager *Registry) prepareSyncEndpoints(plan *syncCommitPreparation) *SyncResult {
-	request, resources := plan.request, plan.resources
-	newEndpoints := resources.newEndpoints
-	for _, declaration := range request.Proxies {
-		if declaration.Type != protocol.ProxyTypeTCP ||
-			plan.reusableEndpoints[declaration.RemotePort] != nil {
-			continue
-		}
-		listenAddress := net.JoinHostPort(
-			manager.proxyBindIP,
-			strconv.Itoa(int(declaration.RemotePort)),
-		)
-		endpoint, err := proxytcp.Listen(
-			manager.context,
-			manager.logger.WithComponent("proxy_tcp"),
-			listenAddress,
-			manager.sourceFilter,
-		)
-		if err != nil {
-			return plan.reject(ErrorPortConflict, declaration.Name, "remote port is unavailable")
-		}
-		newEndpoints[declaration.RemotePort] = endpoint
-	}
-
-	newUDPEndpoints := resources.newUDPEndpoints
-	for _, declaration := range request.Proxies {
-		if declaration.Type != protocol.ProxyTypeUDP ||
-			plan.reusableUDPEndpoints[declaration.RemotePort] != nil {
-			continue
-		}
-		listenAddress := net.JoinHostPort(
-			manager.proxyBindIP,
-			strconv.Itoa(int(declaration.RemotePort)),
-		)
-		endpoint, err := proxyudp.Listen(
-			manager.context,
-			manager.logger.WithComponent("proxy_udp"),
-			listenAddress,
-			manager.sourceFilter,
-			manager.udpConfiguration.MaxDatagramSize,
-		)
-		if err != nil {
-			return plan.reject(ErrorPortConflict, declaration.Name, "UDP remote port is unavailable")
-		}
-		newUDPEndpoints[declaration.RemotePort] = endpoint
-	}
-	return nil
-}
-
 func (manager *Registry) prepareBindings(plan *syncCommitPreparation) *SyncResult {
 	plan.nextProxies = make(map[string]*tcpProxyBinding, len(plan.declarationsByPort))
 	plan.results = make([]protocol.ProxyResult, 0, len(plan.request.Proxies))
-	// Preserve the established TCP, UDP, HTTP result order within a full sync.
 	for _, declaration := range plan.request.Proxies {
-		if declaration.Type == protocol.ProxyTypeTCP {
-			if rejection := plan.prepareTCP(declaration); rejection != nil {
-				return rejection
-			}
+		var rejection *SyncResult
+		switch declaration.Type {
+		case protocol.ProxyTypeTCP:
+			rejection = manager.prepareTCP(plan, declaration)
+		case protocol.ProxyTypeUDP:
+			rejection = manager.prepareUDP(plan, declaration)
+		case protocol.ProxyTypeHTTP:
+			rejection = manager.prepareHTTP(plan, declaration)
 		}
-	}
-	for _, declaration := range plan.request.Proxies {
-		if declaration.Type == protocol.ProxyTypeUDP {
-			if rejection := manager.prepareUDP(plan, declaration); rejection != nil {
-				return rejection
-			}
-		}
-	}
-	if rejection := manager.checkHTTPDomains(plan); rejection != nil {
-		return rejection
-	}
-	for _, declaration := range plan.request.Proxies {
-		if declaration.Type == protocol.ProxyTypeHTTP {
-			if rejection := manager.prepareHTTP(plan, declaration); rejection != nil {
-				return rejection
-			}
+		if rejection != nil {
+			return rejection
 		}
 	}
 	return nil
@@ -101,14 +41,20 @@ func (plan *syncCommitPreparation) record(declaration protocol.ProxyDeclaration,
 	})
 }
 
-func (plan *syncCommitPreparation) prepareTCP(declaration protocol.ProxyDeclaration) *SyncResult {
+func (manager *Registry) prepareTCP(plan *syncCommitPreparation, declaration protocol.ProxyDeclaration) *SyncResult {
 	existing := plan.existingProxies[declaration.Name]
 	endpoint := plan.reusableEndpoints[declaration.RemotePort]
 	unchanged := existing != nil && existing.endpoint == endpoint && sameProxyDeclaration(existing.declaration, declaration)
 	binding := existing
 	if !unchanged || existing.sessionID != plan.sessionID {
 		if endpoint == nil {
-			endpoint = plan.resources.newEndpoints[declaration.RemotePort]
+			address := net.JoinHostPort(manager.proxyBindIP, strconv.Itoa(int(declaration.RemotePort)))
+			var err error
+			endpoint, err = proxytcp.Listen(manager.context, manager.logger.WithComponent("proxy_tcp"), address, manager.sourceFilter)
+			if err != nil {
+				return plan.reject(ErrorPortConflict, declaration.Name, "remote port is unavailable")
+			}
+			plan.resources.newEndpoints[declaration.RemotePort] = endpoint
 		}
 		bindingID, err := control.NewID()
 		if err != nil {
@@ -130,10 +76,16 @@ func (manager *Registry) prepareUDP(plan *syncCommitPreparation, declaration pro
 	unchanged := binding != nil && binding.endpoint == endpoint &&
 		binding.sessionID == plan.sessionID && sameProxyDeclaration(binding.declaration, declaration)
 	if !unchanged {
-		if endpoint == nil {
-			endpoint = plan.resources.newUDPEndpoints[declaration.RemotePort]
-		}
 		var err error
+		if endpoint == nil {
+			address := net.JoinHostPort(manager.proxyBindIP, strconv.Itoa(int(declaration.RemotePort)))
+			endpoint, err = proxyudp.Listen(manager.context, manager.logger.WithComponent("proxy_udp"),
+				address, manager.sourceFilter, manager.udpConfiguration.MaxDatagramSize)
+			if err != nil {
+				return plan.reject(ErrorPortConflict, declaration.Name, "UDP remote port is unavailable")
+			}
+			plan.resources.newUDPEndpoints[declaration.RemotePort] = endpoint
+		}
 		binding, err = manager.newUDPBinding(plan.clientID, plan.sessionID, declaration, endpoint)
 		if err != nil {
 			return plan.reject(ErrorInvalidRequest, declaration.Name, "create UDP proxy binding")
@@ -141,21 +93,6 @@ func (manager *Registry) prepareUDP(plan *syncCommitPreparation, declaration pro
 	}
 	plan.resources.nextUDPProxies[declaration.Name] = binding
 	plan.record(declaration, unchanged)
-	return nil
-}
-
-func (manager *Registry) checkHTTPDomains(plan *syncCommitPreparation) *SyncResult {
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	for _, declaration := range plan.request.Proxies {
-		if declaration.Type != protocol.ProxyTypeHTTP {
-			continue
-		}
-		owner := manager.httpDomains[declaration.Domain]
-		if owner != nil && plan.resources.existingHTTPProxies[owner.declaration.Name] != owner {
-			return plan.reject(ErrorDomainConflict, declaration.Name, "HTTP domain is unavailable")
-		}
-	}
 	return nil
 }
 

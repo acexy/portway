@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
@@ -151,6 +152,52 @@ func TestReverseProxyRejectsOversizedRequestBody(t *testing.T) {
 	if result.StatusCode != stdhttp.StatusRequestEntityTooLarge ||
 		result.ErrorCode != "request_body_too_large" || result.Err == nil {
 		t.Fatalf("request result = %+v, want body limit failure", result)
+	}
+}
+
+func TestNormalizeRequestHost(t *testing.T) {
+	for _, host := range []string{"app.example.com", "APP.EXAMPLE.COM.:443", "app.example.com:65535"} {
+		if got, err := NormalizeRequestHost(host); err != nil || got != "app.example.com" {
+			t.Fatalf("host %q normalized to %q: %v", host, got, err)
+		}
+	}
+	for _, host := range []string{"app.example.com:", "app.example.com:0", "app.example.com:65536",
+		"app.example.com:http", "[app.example.com]:443", "app.example.com:80:80", "K.example.com"} {
+		if _, err := NormalizeRequestHost(host); err == nil {
+			t.Fatalf("invalid host %q accepted", host)
+		}
+	}
+}
+
+func TestRequestBodyTimeoutInterruptsPublicSocketRead(t *testing.T) {
+	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
+	configuration.RequestBodyTimeout = 50 * time.Millisecond
+	binding, cleanup := newTestBinding(t, configuration)
+	defer cleanup()
+	binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+		_, err := io.Copy(io.Discard, request.Body)
+		return nil, err
+	})
+	server := httptest.NewServer(binding)
+	defer server.Close()
+	connection, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	if err := connection.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(connection, "POST / HTTP/1.1\r\nHost: app.example.com\r\nContent-Length: 10\r\n\r\na"); err != nil {
+		t.Fatal(err)
+	}
+	response, err := stdhttp.ReadResponse(bufio.NewReader(connection), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != stdhttp.StatusRequestTimeout {
+		t.Fatalf("stalled upload returned %d", response.StatusCode)
 	}
 }
 

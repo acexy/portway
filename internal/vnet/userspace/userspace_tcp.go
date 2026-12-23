@@ -129,8 +129,8 @@ func (runtime *UserspaceTCP) ObserveHostFlow(flow packetdata.Flow) bool {
 		return false
 	}
 	key := packetdata.MakeKey(flow)
-	now := time.Now()
 	runtime.mutex.Lock()
+	now := time.Now()
 	defer runtime.mutex.Unlock()
 	if expires, exists := runtime.flows.Get(key); exists {
 		if now.Before(expires) {
@@ -139,14 +139,26 @@ func (runtime *UserspaceTCP) ObserveHostFlow(flow packetdata.Flow) bool {
 		runtime.removeFlowLocked(key)
 	}
 	expires, exists := runtime.hostFlows.Get(key)
-	if !exists || !now.Before(expires) {
+	if exists && !now.Before(expires) {
+		runtime.hostFlows.Delete(key)
+		exists = false
+	}
+	if !exists {
 		if (flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart()) ||
 			runtime.flows.Len()+runtime.hostFlows.Len() >= userspaceTCPMaximumFlows {
 			return false
 		}
 	}
-	runtime.hostFlows.Set(key, now.Add(userspaceFlowIdle(flow.Protocol)))
+	runtime.updateHostFlowLocked(key, flow, now)
 	return true
+}
+
+func (runtime *UserspaceTCP) updateHostFlowLocked(key packetdata.Key, flow packetdata.Flow, now time.Time) {
+	if flow.IsTCPReset() {
+		runtime.hostFlows.Delete(key)
+		return
+	}
+	runtime.hostFlows.Set(key, now.Add(userspaceFlowIdle(flow.Protocol)))
 }
 
 func userspaceFlowIdle(protocol uint8) time.Duration {
@@ -165,11 +177,11 @@ func (runtime *UserspaceTCP) Handle(packet []byte) bool {
 		return true
 	}
 	key := packetdata.MakeKey(flow)
-	now := time.Now()
 	runtime.mutex.Lock()
+	now := time.Now()
 	if expires, exists := runtime.hostFlows.Get(key); exists {
 		if now.Before(expires) {
-			runtime.hostFlows.Set(key, now.Add(userspaceFlowIdle(flow.Protocol)))
+			runtime.updateHostFlowLocked(key, flow, now)
 			runtime.mutex.Unlock()
 			return false
 		}
@@ -392,8 +404,8 @@ func (runtime *UserspaceTCP) observeOutput(packet []byte) {
 		return
 	}
 	key := packetdata.MakeKey(flow)
-	now := time.Now()
 	runtime.mutex.Lock()
+	now := time.Now()
 	if expires, exists := runtime.flows.Get(key); exists {
 		if flow.IsTCPReset() || !now.Before(expires) {
 			runtime.removeFlowLocked(key)

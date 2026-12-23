@@ -127,7 +127,12 @@ func TestAsyncStreamSendRetainsCapacityUntilWriterExits(t *testing.T) {
 		t.Fatal("control writer did not start")
 	}
 	// Releasing the Pending reservation must not admit another blocked sender.
-	broker.ReportFailure(target.ClientID, "", protocol.LinkFailed{LinkID: linkID})
+	failure := protocol.LinkFailed{LinkID: linkID, Code: protocol.LinkErrorTransportFailed}
+	broker.ReportFailure(target.ClientID, "", protocol.LinkDirectionForward, failure)
+	if broker.SnapshotStats().Pending != 1 {
+		t.Fatal("Forward failure cancelled a Proxy link")
+	}
+	broker.ReportFailure(target.ClientID, "", protocol.LinkDirectionProxy, failure)
 	if _, err := broker.ServeStreamAsync(target, nil, nil); !errors.Is(err, ErrCapacityReached) {
 		t.Fatalf("send capacity was released prematurely: %v", err)
 	}

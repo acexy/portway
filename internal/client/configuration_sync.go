@@ -50,6 +50,9 @@ func (s *Service) syncConfiguration(
 		if result.Error != nil {
 			return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: applied configuration contains an error", transport.ErrProtocol)
 		}
+		if !matchesProxyResults(request.Proxies, result.Proxies) {
+			return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: Proxy results do not match declarations", transport.ErrProtocol)
+		}
 		return result, nil
 	case protocol.ConfigurationSyncStatusRejected:
 		if result.Error == nil {
@@ -71,4 +74,23 @@ func (s *Service) syncConfiguration(
 	default:
 		return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: unknown configuration status %q", transport.ErrProtocol, result.Status)
 	}
+}
+
+func matchesProxyResults(declarations []protocol.ProxyDeclaration, results []protocol.ProxyResult) bool {
+	if len(declarations) != len(results) {
+		return false
+	}
+	remaining := make(map[string]protocol.ProxyDeclaration, len(declarations))
+	for _, declaration := range declarations {
+		remaining[declaration.Name] = declaration
+	}
+	for _, result := range results {
+		declaration, exists := remaining[result.Name]
+		if !exists || result.RemotePort != declaration.RemotePort || result.Domain != declaration.Domain ||
+			(result.Status != protocol.ProxyStatusActive && result.Status != protocol.ProxyStatusUnchanged) {
+			return false
+		}
+		delete(remaining, result.Name)
+	}
+	return true
 }

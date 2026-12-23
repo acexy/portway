@@ -32,24 +32,27 @@ func (stream *bindingTestStream) SetDeadline(deadline time.Time) error {
 
 func TestLinkBindingPreservesProxyAndForwardResults(t *testing.T) {
 	rejection := protocol.LinkErrorLocalDialFailed
+	emptyCode := protocol.LinkErrorCode("")
 	for _, test := range []struct {
 		name           string
 		message        protocol.MessageType
 		result         protocol.BindResult
 		empty          bool
 		failDeadline   int
-		proxyFailure   protocol.LinkErrorCode
-		forwardFailure protocol.LinkErrorCode
+		failure        protocol.LinkErrorCode
 		clearsDeadline bool
 	}{
 		{name: "accepted", result: protocol.BindResult{LinkID: "link", Status: protocol.LinkStatusAccepted}, clearsDeadline: true},
-		{name: "wrong message", message: protocol.MessagePong, proxyFailure: protocol.LinkErrorInvalidBinding, forwardFailure: protocol.LinkErrorTransportFailed},
-		{name: "read failure", empty: true, proxyFailure: protocol.LinkErrorTransportFailed, forwardFailure: protocol.LinkErrorTransportFailed},
-		{name: "wrong link", result: protocol.BindResult{LinkID: "other", Status: protocol.LinkStatusAccepted}, proxyFailure: protocol.LinkErrorInvalidBinding, forwardFailure: protocol.LinkErrorInvalidBinding},
-		{name: "rejected without code", result: protocol.BindResult{LinkID: "link"}, proxyFailure: protocol.LinkErrorInvalidBinding, forwardFailure: protocol.LinkErrorInvalidBinding},
-		{name: "rejected with code", result: protocol.BindResult{LinkID: "link", Error: &rejection}, proxyFailure: rejection, forwardFailure: rejection},
-		{name: "set deadline failure", failDeadline: 1, proxyFailure: protocol.LinkErrorTransportFailed, forwardFailure: protocol.LinkErrorTransportFailed},
-		{name: "clear deadline failure", result: protocol.BindResult{LinkID: "link", Status: protocol.LinkStatusAccepted}, failDeadline: 2, proxyFailure: protocol.LinkErrorTransportFailed, forwardFailure: protocol.LinkErrorTransportFailed, clearsDeadline: true},
+		{name: "wrong message", message: protocol.MessagePong, failure: protocol.LinkErrorInvalidBinding},
+		{name: "read failure", empty: true, failure: protocol.LinkErrorTransportFailed},
+		{name: "wrong link", result: protocol.BindResult{LinkID: "other", Status: protocol.LinkStatusAccepted}, failure: protocol.LinkErrorInvalidBinding},
+		{name: "rejected without code", result: protocol.BindResult{LinkID: "link"}, failure: protocol.LinkErrorInvalidBinding},
+		{name: "rejected with code", result: protocol.BindResult{LinkID: "link", Status: protocol.LinkStatusRejected, Error: &rejection}, failure: rejection},
+		{name: "missing status", result: protocol.BindResult{LinkID: "link", Error: &rejection}, failure: protocol.LinkErrorInvalidBinding},
+		{name: "empty code", result: protocol.BindResult{LinkID: "link", Status: protocol.LinkStatusRejected, Error: &emptyCode}, failure: protocol.LinkErrorInvalidBinding},
+		{name: "conflicting status", result: protocol.BindResult{LinkID: "link", Status: protocol.LinkStatusAccepted, Error: &rejection}, failure: protocol.LinkErrorInvalidBinding},
+		{name: "set deadline failure", failDeadline: 1, failure: protocol.LinkErrorTransportFailed},
+		{name: "clear deadline failure", result: protocol.BindResult{LinkID: "link", Status: protocol.LinkStatusAccepted}, failDeadline: 2, failure: protocol.LinkErrorTransportFailed, clearsDeadline: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			for _, forward := range []bool{false, true} {
@@ -64,13 +67,12 @@ func TestLinkBindingPreservesProxyAndForwardResults(t *testing.T) {
 					}
 				}
 				stream := &bindingTestStream{response: bytes.NewReader(response.Bytes()), failDeadline: test.failDeadline}
-				expected := test.proxyFailure
+				expected := test.failure
 				var failure protocol.LinkErrorCode
 				if forward {
-					expected = test.forwardFailure
-					failure = (&forwardManager{}).bindForwardStream(stream, protocol.ForwardLinkOffer{LinkID: "link"})
+					failure = (&forwardManager{}).bindForwardStream(stream, protocol.ForwardLinkOffer{LinkID: "link", BindingID: "binding", Ticket: "test-ticket"})
 				} else {
-					failure = (&linkManager{}).bindDataStream(stream, protocol.OpenLink{LinkID: "link"})
+					failure = (&linkManager{}).bindDataStream(stream, protocol.OpenLink{LinkID: "link", BindingID: "binding", Ticket: "test-ticket"})
 				}
 				if failure != expected {
 					t.Fatalf("forward=%v: failure=%q, want %q", forward, failure, expected)

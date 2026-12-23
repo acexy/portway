@@ -85,7 +85,7 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	if request.TLS != nil {
-		serverName, serverNameError := proxyhttp.NormalizeRequestHost(request.TLS.ServerName)
+		serverName, serverNameError := proxyhttp.NormalizeServerName(request.TLS.ServerName)
 		if serverNameError != nil || serverName != domain {
 			manager.logHTTPRequest(request, "rejected", "sni_host_mismatch", domain)
 			http.Error(writer, "Misdirected Request", http.StatusMisdirectedRequest)

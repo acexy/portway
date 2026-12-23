@@ -7,13 +7,6 @@ func (manager *Registry) SyncCoordinated(clientID, sessionID, requestID string, 
 	return manager.sync(clientID, sessionID, requestID, request, true, coordinate)
 }
 
-func coordinateCachedSync(result SyncResult, coordinate func(func() bool) bool) SyncResult {
-	if coordinate != nil && !coordinate(func() bool { return true }) {
-		return rejectedSyncResult(result.Revision, ErrorSessionInactive, "", "companion generation changed during registration")
-	}
-	return result
-}
-
 func (manager *Registry) commitSync(preparation syncCommitPreparation, coordinate func(func() bool) bool) SyncResult {
 	var result SyncResult
 	var retire func()

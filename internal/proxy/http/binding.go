@@ -9,6 +9,7 @@ import (
 	"net"
 	stdhttp "net/http"
 	"net/http/httputil"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -284,7 +285,12 @@ func (binding *Binding) ServeHTTPResult(
 			request.Body = stdhttp.MaxBytesReader(statusWriter, request.Body, binding.maxRequestBodyBytes)
 		}
 		if binding.requestBodyTimeout > 0 {
-			body := newTimedRequestBody(request.Body, binding.requestBodyTimeout, cancelRequest)
+			body := newTimedRequestBody(request.Body, binding.requestBodyTimeout, func() {
+				cancelRequest(errRequestBodyTimeout)
+				// Closing a server body may wait for a blocked Read. Interrupt
+				// the socket (or HTTP/2 stream) before waiting for that read.
+				_ = stdhttp.NewResponseController(writer).SetReadDeadline(time.Now())
+			})
 			defer body.stopTimer()
 			request.Body = body
 		}
@@ -336,12 +342,12 @@ type timedRequestBody struct {
 func newTimedRequestBody(
 	body io.ReadCloser,
 	timeout time.Duration,
-	cancel context.CancelCauseFunc,
+	expire func(),
 ) *timedRequestBody {
 	timedBody := &timedRequestBody{ReadCloser: body}
 	timedBody.timer = time.AfterFunc(timeout, func() {
 		timedBody.once.Do(func() {
-			cancel(errRequestBodyTimeout)
+			expire()
 			_ = body.Close()
 		})
 	})
@@ -371,7 +377,7 @@ func IsUpgradeRequest(request *stdhttp.Request) bool {
 		return false
 	}
 	for _, value := range request.Header.Values("Connection") {
-		for _, token := range strings.Split(value, ",") {
+		for token := range strings.SplitSeq(value, ",") {
 			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
 				return true
 			}
@@ -382,13 +388,21 @@ func IsUpgradeRequest(request *stdhttp.Request) bool {
 
 // NormalizeRequestHost validates and canonicalizes a routing Host.
 func NormalizeRequestHost(host string) (string, error) {
-	if host == "" {
-		return "", errors.New("Host is required")
+	name, port, hasPort := strings.Cut(host, ":")
+	if hasPort {
+		if number, err := strconv.ParseUint(port, 10, 16); err != nil || number == 0 {
+			return "", errors.New("Host contains an invalid port")
+		}
 	}
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
-	} else if strings.Contains(host, ":") {
-		return "", errors.New("Host contains an invalid port")
+	return NormalizeServerName(name)
+}
+
+// NormalizeServerName accepts a DNS name without an authority port.
+func NormalizeServerName(host string) (string, error) {
+	for i := range len(host) {
+		if host[i] >= 128 {
+			return "", errors.New("server name must be ASCII")
+		}
 	}
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if err := config.ValidateHTTPDomain(host); err != nil {

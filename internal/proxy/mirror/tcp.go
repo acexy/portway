@@ -29,7 +29,7 @@ type tcpWorker struct {
 	context     context.Context
 	cancel      context.CancelFunc
 	initialDone chan struct{}
-	done        chan struct{}
+	running     bool
 }
 
 // TCPSession owns one Visitor connection and its dynamically changing
@@ -177,15 +177,8 @@ waitInitial:
 	for _, member := range members {
 		close(member.queue)
 	}
-	finished := make(chan struct{})
-	go func() {
-		session.waitGroup.Wait()
-		close(finished)
-	}()
-	select {
-	case <-finished:
-	case <-ctx.Done():
-	}
+	// Let the Primary finish its response before deferred session cancellation.
+	session.waitGroup.Wait()
 }
 
 // AddTarget starts or replaces one authorized member generation. The returned
@@ -201,7 +194,7 @@ func (session *TCPSession) AddTarget(target link.Target) <-chan struct{} {
 	session.mutex.Lock()
 	defer session.mutex.Unlock()
 	previous := session.workers[target.ClientID]
-	if previous != nil && previous.target.BindingID == target.BindingID &&
+	if previous != nil && previous.context.Err() == nil && previous.target.BindingID == target.BindingID &&
 		previous.target.SessionID == target.SessionID &&
 		previous.target.Writer == target.Writer {
 		return previous.initialDone
@@ -209,7 +202,7 @@ func (session *TCPSession) AddTarget(target link.Target) <-chan struct{} {
 	ctx, cancel := context.WithCancel(session.context)
 	worker := &tcpWorker{
 		target: target, context: ctx, cancel: cancel,
-		initialDone: make(chan struct{}), done: make(chan struct{}),
+		initialDone: make(chan struct{}),
 	}
 	if session.closed || session.context.Err() != nil {
 		cancel()
@@ -219,41 +212,46 @@ func (session *TCPSession) AddTarget(target link.Target) <-chan struct{} {
 	session.workers[target.ClientID] = worker
 	if previous != nil {
 		previous.cancel()
+		if !previous.running {
+			close(previous.initialDone)
+		}
+		return worker.initialDone
 	}
-	session.waitGroup.Go(func() { session.runWorker(worker, previous) })
+	worker.running = true
+	session.waitGroup.Go(func() { session.serveMember(worker) })
 	return worker.initialDone
 }
 
-func (session *TCPSession) runWorker(worker, previous *tcpWorker) {
-	var initialOnce sync.Once
-	initialDone := func() { initialOnce.Do(func() { close(worker.initialDone) }) }
-	defer initialDone()
-	defer close(worker.done)
-	defer worker.cancel()
-	defer func() {
+// One goroutine per client drains the old generation before picking up the
+// latest target. Intermediate replacements never own a dial or a stream.
+func (session *TCPSession) serveMember(worker *tcpWorker) {
+	clientID := worker.target.ClientID
+	for {
+		session.runWorker(worker)
 		session.mutex.Lock()
-		if session.workers[worker.target.ClientID] == worker {
-			delete(session.workers, worker.target.ClientID)
-		}
-		session.mutex.Unlock()
-	}()
-	if previous != nil {
-		select {
-		case <-previous.done:
-		case <-worker.context.Done():
+		next := session.workers[clientID]
+		if next == worker {
+			delete(session.workers, clientID)
+			session.mutex.Unlock()
 			return
 		}
+		next.running = true
+		worker = next
+		session.mutex.Unlock()
 	}
+}
+
+func (session *TCPSession) runWorker(worker *tcpWorker) {
+	initialDone := sync.OnceFunc(func() { close(worker.initialDone) })
+	defer initialDone()
+	defer worker.cancel()
 	delay := mirrorTCPRetryInterval
 	for {
 		session.guard.Lock()
 		valid := session.guard.IsCurrent(worker.target)
 		if !valid {
-			session.mutex.Lock()
-			if session.workers[worker.target.ClientID] == worker {
-				delete(session.workers, worker.target.ClientID)
-			}
-			session.mutex.Unlock()
+			// Reactivation of the same binding must schedule a new attempt.
+			worker.cancel()
 		}
 		session.guard.Unlock()
 		if !valid || worker.context.Err() != nil {

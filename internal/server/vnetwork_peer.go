@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/acexy/portway/internal/config"
+	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet"
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
@@ -19,7 +20,7 @@ const (
 	vnetPeerOfferLifetime = 15 * time.Second
 	vnetPeerRetryDelay    = 10 * time.Second
 	vnetMaximumPeerPairs  = 4096
-	vnetMaximumNodePeers  = 64
+	vnetMaximumNodePeers  = limits.HardMaxPeersPerNode
 )
 
 type serverVNetPeerPair struct {

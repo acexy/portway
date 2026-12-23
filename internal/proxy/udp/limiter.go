@@ -9,9 +9,9 @@ import (
 	"github.com/acexy/portway/internal/config"
 )
 
-type rateCounter struct {
-	window time.Time
-	count  int
+type proxyKey struct {
+	clientID string
+	name     string
 }
 
 // A visitor consumes one source slot across the copies on one public socket.
@@ -22,21 +22,21 @@ type mirrorVisitor struct {
 
 // Limiter owns global UDP association, rate, and queued-byte accounting.
 type Limiter struct {
-	configuration     config.UDPConfig
-	mutex             sync.RWMutex
-	total             int
-	pending           int
-	queuedBytes       atomic.Int64
-	clients           map[string]int
-	pendingClients    map[string]int
-	proxies           map[string]int
-	pendingProxies    map[string]int
-	sources           map[netip.Addr]int
-	visitors          map[mirrorVisitor]int
-	globalRate        rateCounter
-	clientRates       map[string]rateCounter
-	proxyRates        map[string]rateCounter
-	rateCleanupWindow time.Time
+	configuration  config.UDPConfig
+	mutex          sync.RWMutex
+	total          int
+	pending        int
+	queuedBytes    atomic.Int64
+	clients        map[string]int
+	pendingClients map[string]int
+	proxies        map[proxyKey]int
+	pendingProxies map[proxyKey]int
+	sources        map[netip.Addr]int
+	visitors       map[mirrorVisitor]int
+	rateWindow     time.Time
+	globalRate     int
+	clientRates    map[string]int
+	proxyRates     map[proxyKey]int
 }
 
 // Stats is a low-cardinality snapshot of UDP resource accounting.
@@ -63,12 +63,12 @@ func NewLimiter(configuration config.UDPConfig) *Limiter {
 		configuration:  configuration,
 		clients:        make(map[string]int),
 		pendingClients: make(map[string]int),
-		proxies:        make(map[string]int),
-		pendingProxies: make(map[string]int),
+		proxies:        make(map[proxyKey]int),
+		pendingProxies: make(map[proxyKey]int),
 		sources:        make(map[netip.Addr]int),
 		visitors:       make(map[mirrorVisitor]int),
-		clientRates:    make(map[string]rateCounter),
-		proxyRates:     make(map[string]rateCounter),
+		clientRates:    make(map[string]int),
+		proxyRates:     make(map[proxyKey]int),
 	}
 }
 
@@ -83,8 +83,7 @@ func (limiter *Limiter) UpdateConfiguration(configuration config.UDPConfig) {
 // AssociationLease owns all accounting for one UDP association.
 type AssociationLease struct {
 	limiter  *Limiter
-	clientID string
-	proxyKey string
+	proxyKey proxyKey
 	source   netip.Addr
 	visitor  mirrorVisitor
 	mutex    sync.Mutex
@@ -111,32 +110,39 @@ func (limiter *Limiter) AcquireWithoutSource(clientID, name string, now time.Tim
 
 func (limiter *Limiter) acquire(clientID, proxyName string, source netip.Addr, visitor mirrorVisitor, now time.Time) (*AssociationLease, bool) {
 	source = source.Unmap()
-	proxyKey := clientID + "\x00" + proxyName
+	key := proxyKey{clientID: clientID, name: proxyName}
 	limiter.mutex.Lock()
 	defer limiter.mutex.Unlock()
-	limiter.cleanupRates(now)
+	// All tiers share one monotonic window. A delayed caller cannot
+	// reset the counters by presenting an older timestamp.
+	if limiter.rateWindow.IsZero() || now.Sub(limiter.rateWindow) >= time.Second {
+		limiter.rateWindow = now
+		limiter.globalRate = 0
+		clear(limiter.clientRates)
+		clear(limiter.proxyRates)
+	}
 	chargeSource := source.IsValid() && (visitor.endpoint == nil || limiter.visitors[visitor] == 0)
 	if limiter.total >= limiter.configuration.MaxAssociations ||
 		limiter.clients[clientID] >= limiter.configuration.MaxAssociationsPerClient ||
-		limiter.proxies[proxyKey] >= limiter.configuration.MaxAssociationsPerProxy ||
+		limiter.proxies[key] >= limiter.configuration.MaxAssociationsPerProxy ||
 		(chargeSource && limiter.sources[source] >= limiter.configuration.MaxAssociationsPerSourceIP) ||
 		limiter.pending >= limiter.configuration.MaxPendingAssociations ||
 		limiter.pendingClients[clientID] >= limiter.configuration.MaxPendingAssociationsPerClient ||
-		limiter.pendingProxies[proxyKey] >= limiter.configuration.MaxPendingAssociationsPerProxy ||
-		!rateAllowed(limiter.globalRate, now, limiter.configuration.MaxNewAssociationsPerSecond) ||
-		!mapRateAllowed(limiter.clientRates, clientID, now, limiter.configuration.MaxNewAssociationsPerSecondPerClient) ||
-		!mapRateAllowed(limiter.proxyRates, proxyKey, now, limiter.configuration.MaxNewAssociationsPerSecondPerProxy) {
+		limiter.pendingProxies[key] >= limiter.configuration.MaxPendingAssociationsPerProxy ||
+		limiter.globalRate >= limiter.configuration.MaxNewAssociationsPerSecond ||
+		limiter.clientRates[clientID] >= limiter.configuration.MaxNewAssociationsPerSecondPerClient ||
+		limiter.proxyRates[key] >= limiter.configuration.MaxNewAssociationsPerSecondPerProxy {
 		return nil, false
 	}
-	limiter.globalRate = incrementRate(limiter.globalRate, now)
-	limiter.clientRates[clientID] = incrementRate(limiter.clientRates[clientID], now)
-	limiter.proxyRates[proxyKey] = incrementRate(limiter.proxyRates[proxyKey], now)
+	limiter.globalRate++
+	limiter.clientRates[clientID]++
+	limiter.proxyRates[key]++
 	limiter.total++
 	limiter.pending++
 	limiter.clients[clientID]++
 	limiter.pendingClients[clientID]++
-	limiter.proxies[proxyKey]++
-	limiter.pendingProxies[proxyKey]++
+	limiter.proxies[key]++
+	limiter.pendingProxies[key]++
 	if visitor.endpoint != nil {
 		limiter.visitors[visitor]++
 	}
@@ -145,56 +151,11 @@ func (limiter *Limiter) acquire(clientID, proxyName string, source netip.Addr, v
 	}
 	return &AssociationLease{
 		limiter:  limiter,
-		clientID: clientID,
-		proxyKey: proxyKey,
+		proxyKey: key,
 		source:   source,
 		visitor:  visitor,
 		pending:  true,
 	}, true
-}
-
-func (limiter *Limiter) cleanupRates(now time.Time) {
-	window := now.Truncate(time.Second)
-	if limiter.rateCleanupWindow.Equal(window) {
-		return
-	}
-	limiter.rateCleanupWindow = window
-	for key, counter := range limiter.clientRates {
-		if !counter.window.Equal(window) {
-			delete(limiter.clientRates, key)
-		}
-	}
-	for key, counter := range limiter.proxyRates {
-		if !counter.window.Equal(window) {
-			delete(limiter.proxyRates, key)
-		}
-	}
-}
-
-func rateAllowed(counter rateCounter, now time.Time, limit int) bool {
-	window := now.Truncate(time.Second)
-	if !counter.window.Equal(window) {
-		return limit > 0
-	}
-	return counter.count < limit
-}
-
-func mapRateAllowed(
-	counters map[string]rateCounter,
-	key string,
-	now time.Time,
-	limit int,
-) bool {
-	return rateAllowed(counters[key], now, limit)
-}
-
-func incrementRate(counter rateCounter, now time.Time) rateCounter {
-	window := now.Truncate(time.Second)
-	if !counter.window.Equal(window) {
-		return rateCounter{window: window, count: 1}
-	}
-	counter.count++
-	return counter
 }
 
 // Activate transitions a pending association to active accounting.
@@ -209,7 +170,7 @@ func (lease *AssociationLease) Activate() {
 
 	lease.limiter.mutex.Lock()
 	lease.limiter.pending--
-	decrement(lease.limiter.pendingClients, lease.clientID)
+	decrement(lease.limiter.pendingClients, lease.proxyKey.clientID)
 	decrement(lease.limiter.pendingProxies, lease.proxyKey)
 	lease.limiter.mutex.Unlock()
 }
@@ -264,7 +225,7 @@ func (lease *AssociationLease) Close() {
 
 	lease.limiter.mutex.Lock()
 	lease.limiter.total--
-	decrement(lease.limiter.clients, lease.clientID)
+	decrement(lease.limiter.clients, lease.proxyKey.clientID)
 	decrement(lease.limiter.proxies, lease.proxyKey)
 	if lease.visitor.endpoint != nil {
 		decrement(lease.limiter.visitors, lease.visitor)
@@ -274,7 +235,7 @@ func (lease *AssociationLease) Close() {
 	}
 	if pending {
 		lease.limiter.pending--
-		decrement(lease.limiter.pendingClients, lease.clientID)
+		decrement(lease.limiter.pendingClients, lease.proxyKey.clientID)
 		decrement(lease.limiter.pendingProxies, lease.proxyKey)
 	}
 	lease.limiter.queuedBytes.Add(-int64(queued))

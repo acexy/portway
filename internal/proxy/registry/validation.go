@@ -26,28 +26,20 @@ func validateProxyDeclarations(
 			return &result
 		}
 		switch declaration.Type {
-		case protocol.ProxyTypeTCP:
-			if declaration.RemotePort == 0 || declaration.Domain != "" ||
-				len(declaration.PublicSchemes) != 0 {
-				result := rejectedSyncResult(revision, ErrorInvalidProxy, declaration.Name, "invalid TCP proxy declaration")
+		case protocol.ProxyTypeTCP, protocol.ProxyTypeUDP:
+			ports, network := tcpPorts, "TCP"
+			if declaration.Type == protocol.ProxyTypeUDP {
+				ports, network = udpPorts, "UDP"
+			}
+			if declaration.RemotePort == 0 || declaration.Domain != "" || len(declaration.PublicSchemes) != 0 {
+				result := rejectedSyncResult(revision, ErrorInvalidProxy, declaration.Name, "invalid "+network+" proxy declaration")
 				return &result
 			}
-			if _, duplicate := tcpPorts[declaration.RemotePort]; duplicate {
-				result := rejectedSyncResult(revision, ErrorInvalidProxy, declaration.Name, "duplicate TCP remote port")
+			if _, duplicate := ports[declaration.RemotePort]; duplicate {
+				result := rejectedSyncResult(revision, ErrorInvalidProxy, declaration.Name, "duplicate "+network+" remote port")
 				return &result
 			}
-			tcpPorts[declaration.RemotePort] = struct{}{}
-		case protocol.ProxyTypeUDP:
-			if declaration.RemotePort == 0 || declaration.Domain != "" ||
-				len(declaration.PublicSchemes) != 0 {
-				result := rejectedSyncResult(revision, ErrorInvalidProxy, declaration.Name, "invalid UDP proxy declaration")
-				return &result
-			}
-			if _, duplicate := udpPorts[declaration.RemotePort]; duplicate {
-				result := rejectedSyncResult(revision, ErrorInvalidProxy, declaration.Name, "duplicate UDP remote port")
-				return &result
-			}
-			udpPorts[declaration.RemotePort] = struct{}{}
+			ports[declaration.RemotePort] = struct{}{}
 		case protocol.ProxyTypeHTTP:
 			if declaration.RemotePort != 0 ||
 				config.ValidateHTTPDomain(declaration.Domain) != nil ||
@@ -91,19 +83,15 @@ func validateProxyDeclarations(
 }
 
 func validPublicSchemes(schemes []protocol.HTTPPublicScheme) bool {
-	if len(schemes) == 0 {
-		return true
+	// Only HTTP and HTTPS are defined. Reject oversized input without
+	// allocating a set proportional to the untrusted declaration.
+	if len(schemes) > 2 || (len(schemes) == 2 && schemes[0] == schemes[1]) {
+		return false
 	}
-	seen := make(map[protocol.HTTPPublicScheme]struct{}, len(schemes))
 	for _, scheme := range schemes {
-		if scheme != protocol.HTTPPublicSchemeHTTP &&
-			scheme != protocol.HTTPPublicSchemeHTTPS {
+		if scheme != protocol.HTTPPublicSchemeHTTP && scheme != protocol.HTTPPublicSchemeHTTPS {
 			return false
 		}
-		if _, duplicate := seen[scheme]; duplicate {
-			return false
-		}
-		seen[scheme] = struct{}{}
 	}
 	return true
 }

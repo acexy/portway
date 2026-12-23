@@ -67,7 +67,6 @@ func (manager *Registry) publishSync(plan syncCommitPreparation) (SyncResult, fu
 	state.fingerprint = plan.fingerprint
 	state.lastRequestID = plan.requestID
 	state.lastResult = result
-	state.cacheSyncRequest(plan.requestID, plan.request.Revision, plan.fingerprint, result)
 	manager.mutex.Unlock()
 
 	return result, func() {

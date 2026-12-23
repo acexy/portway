@@ -20,6 +20,17 @@ import (
 	"github.com/acexy/portway/internal/session"
 )
 
+func TestForwardNotificationsRequireForwardCapability(t *testing.T) {
+	service := &Service{}
+	session := &controlSession{capabilities: []protocol.Capability{protocol.CapabilityTCP}}
+	for _, kind := range []protocol.MessageType{protocol.MessageCancelForwardLink, protocol.MessageForwardLinkFailed} {
+		envelope := protocol.Envelope{Type: kind, Payload: []byte(`{"link_id":"link"}`)}
+		if err := service.handleLinkMessage(session, envelope); err == nil || !strings.Contains(err.Error(), "capability") {
+			t.Fatalf("%s: expected capability rejection, got %v", kind, err)
+		}
+	}
+}
+
 func TestServeControlMessagesAcceptsGracefulClose(t *testing.T) {
 	t.Parallel()
 

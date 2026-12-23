@@ -414,7 +414,7 @@ func TestProxySyncRejectsOversizedRequestIDWithoutCaching(t *testing.T) {
 	}
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
-	if len(manager.clients["client-a"].requestCache) != 0 {
+	if manager.clients["client-a"].lastRequestID != "" {
 		t.Fatal("invalid request ID entered the replay cache")
 	}
 }
@@ -480,7 +480,7 @@ func TestProxySyncRejectsReusedRequestIDWithDifferentPayload(t *testing.T) {
 	}
 }
 
-func TestProxySyncReturnsBoundedCachedResultForHistoricalRequest(t *testing.T) {
+func TestProxySyncReplaysOnlyCurrentStandaloneRevision(t *testing.T) {
 	t.Parallel()
 
 	manager := newTestTCPProxyManager(t)
@@ -512,8 +512,19 @@ func TestProxySyncReturnsBoundedCachedResultForHistoricalRequest(t *testing.T) {
 			Proxies:  []protocol.ProxyDeclaration{declaration},
 		},
 	)
-	if !reflect.DeepEqual(replayed, first) {
-		t.Fatalf("historical idempotent request did not return its cached result: %+v", replayed)
+	if replayed.Error == nil || replayed.Error.Code != ErrorInvalidRequest {
+		t.Fatalf("historical request returned a stale result: %+v", replayed)
+	}
+	current := SyncRequest{Revision: 2, Proxies: []protocol.ProxyDeclaration{declaration}}
+	if got := manager.Sync("client-one", "session-one", "retry", current); !reflect.DeepEqual(got, second) {
+		t.Fatalf("current replay changed the result: %+v", got)
+	}
+	result := manager.SyncCoordinated("client-one", "session-one", "retry", current, func(func() bool) bool {
+		t.Fatal("replay reached the companion publication")
+		return false
+	})
+	if result.Status != SyncStatusRejected {
+		t.Fatal("coordinated replay was accepted")
 	}
 	if manager.clients["client-one"].revision != 2 {
 		t.Fatal("historical idempotent request changed the active revision")
