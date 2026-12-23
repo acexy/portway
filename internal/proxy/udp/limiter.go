@@ -14,6 +14,12 @@ type rateCounter struct {
 	count  int
 }
 
+// A visitor consumes one source slot across the copies on one public socket.
+type mirrorVisitor struct {
+	endpoint *Endpoint
+	source   netip.AddrPort
+}
+
 // Limiter owns global UDP association, rate, and queued-byte accounting.
 type Limiter struct {
 	configuration     config.UDPConfig
@@ -26,6 +32,7 @@ type Limiter struct {
 	proxies           map[string]int
 	pendingProxies    map[string]int
 	sources           map[netip.Addr]int
+	visitors          map[mirrorVisitor]int
 	globalRate        rateCounter
 	clientRates       map[string]rateCounter
 	proxyRates        map[string]rateCounter
@@ -59,6 +66,7 @@ func NewLimiter(configuration config.UDPConfig) *Limiter {
 		proxies:        make(map[string]int),
 		pendingProxies: make(map[string]int),
 		sources:        make(map[netip.Addr]int),
+		visitors:       make(map[mirrorVisitor]int),
 		clientRates:    make(map[string]rateCounter),
 		proxyRates:     make(map[string]rateCounter),
 	}
@@ -78,6 +86,7 @@ type AssociationLease struct {
 	clientID string
 	proxyKey string
 	source   netip.Addr
+	visitor  mirrorVisitor
 	mutex    sync.Mutex
 	pending  bool
 	queued   int
@@ -91,25 +100,26 @@ func (limiter *Limiter) Acquire(
 	source netip.Addr,
 	now time.Time,
 ) (*AssociationLease, bool) {
-	return limiter.acquire(clientID, proxyName, source, now)
+	return limiter.acquire(clientID, proxyName, source, mirrorVisitor{}, now)
 }
 
 // AcquireWithoutSource enforces aggregate limits where the remote visitor IP is
 // unavailable. It deliberately does not invent a shared source-IP identity.
 func (limiter *Limiter) AcquireWithoutSource(clientID, name string, now time.Time) (*AssociationLease, bool) {
-	return limiter.acquire(clientID, name, netip.Addr{}, now)
+	return limiter.acquire(clientID, name, netip.Addr{}, mirrorVisitor{}, now)
 }
 
-func (limiter *Limiter) acquire(clientID, proxyName string, source netip.Addr, now time.Time) (*AssociationLease, bool) {
+func (limiter *Limiter) acquire(clientID, proxyName string, source netip.Addr, visitor mirrorVisitor, now time.Time) (*AssociationLease, bool) {
 	source = source.Unmap()
 	proxyKey := clientID + "\x00" + proxyName
 	limiter.mutex.Lock()
 	defer limiter.mutex.Unlock()
 	limiter.cleanupRates(now)
+	chargeSource := source.IsValid() && (visitor.endpoint == nil || limiter.visitors[visitor] == 0)
 	if limiter.total >= limiter.configuration.MaxAssociations ||
 		limiter.clients[clientID] >= limiter.configuration.MaxAssociationsPerClient ||
 		limiter.proxies[proxyKey] >= limiter.configuration.MaxAssociationsPerProxy ||
-		(source.IsValid() && limiter.sources[source] >= limiter.configuration.MaxAssociationsPerSourceIP) ||
+		(chargeSource && limiter.sources[source] >= limiter.configuration.MaxAssociationsPerSourceIP) ||
 		limiter.pending >= limiter.configuration.MaxPendingAssociations ||
 		limiter.pendingClients[clientID] >= limiter.configuration.MaxPendingAssociationsPerClient ||
 		limiter.pendingProxies[proxyKey] >= limiter.configuration.MaxPendingAssociationsPerProxy ||
@@ -127,7 +137,10 @@ func (limiter *Limiter) acquire(clientID, proxyName string, source netip.Addr, n
 	limiter.pendingClients[clientID]++
 	limiter.proxies[proxyKey]++
 	limiter.pendingProxies[proxyKey]++
-	if source.IsValid() {
+	if visitor.endpoint != nil {
+		limiter.visitors[visitor]++
+	}
+	if chargeSource {
 		limiter.sources[source]++
 	}
 	return &AssociationLease{
@@ -135,6 +148,7 @@ func (limiter *Limiter) acquire(clientID, proxyName string, source netip.Addr, n
 		clientID: clientID,
 		proxyKey: proxyKey,
 		source:   source,
+		visitor:  visitor,
 		pending:  true,
 	}, true
 }
@@ -252,7 +266,10 @@ func (lease *AssociationLease) Close() {
 	lease.limiter.total--
 	decrement(lease.limiter.clients, lease.clientID)
 	decrement(lease.limiter.proxies, lease.proxyKey)
-	if lease.source.IsValid() {
+	if lease.visitor.endpoint != nil {
+		decrement(lease.limiter.visitors, lease.visitor)
+	}
+	if lease.source.IsValid() && lease.limiter.visitors[lease.visitor] == 0 {
 		decrement(lease.limiter.sources, lease.source)
 	}
 	if pending {

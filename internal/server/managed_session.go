@@ -70,6 +70,7 @@ func newManagedSession(
 ) *managedSession {
 	return &managedSession{
 		sessionID:      sessionID,
+		done:           make(chan struct{}),
 		connection:     connection,
 		writer:         writer,
 		prepared:       make(chan protocol.ManagedConfigStatus, 1),
@@ -151,9 +152,12 @@ func (s *Service) rolloutManagedConfiguration(
 	if err != nil {
 		return fmt.Errorf("build managed rollout: %w", err)
 	}
+	if validateConfigurationCapabilities(declarations, current.capabilities) != nil {
+		return errors.New("managed rollout requires a fresh capability negotiation")
+	}
 	rolloutContext, cancel := context.WithTimeout(ctx, managedRolloutTimeout)
 	defer cancel()
-	return s.applyManagedGeneration(
+	if err := s.applyManagedGeneration(
 		rolloutContext,
 		clientID,
 		current.sessionID,
@@ -162,7 +166,11 @@ func (s *Service) rolloutManagedConfiguration(
 		current.authentication,
 		onlineManagedExchange{session: current},
 		true,
-	)
+	); err != nil {
+		return err
+	}
+	current.effectiveRevision.Store(preparation.Revision)
+	return nil
 }
 
 func drainManagedStatus(statuses chan protocol.ManagedConfigStatus) {
@@ -174,7 +182,8 @@ func drainManagedStatus(statuses chan protocol.ManagedConfigStatus) {
 		}
 	}
 }
-func waitManagedStatus(
+
+func (session *managedSession) waitStatus(
 	ctx context.Context,
 	statuses <-chan protocol.ManagedConfigStatus,
 	expected protocol.ManagedConfigStatus,
@@ -185,6 +194,8 @@ func waitManagedStatus(
 			return errors.New("managed configuration status does not match")
 		}
 		return nil
+	case <-session.done:
+		return net.ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}

@@ -104,13 +104,21 @@ func (manager *Registry) retireFailedUDPEndpoint(port uint16, endpoint *proxyudp
 		group.udpEndpoint = nil
 		clear(group.udpMembers)
 	}
+	var owners []*control.Writer
 	for _, binding := range retired {
 		state := manager.clients[binding.clientID]
 		if state != nil && state.udpProxies[binding.declaration.Name] == binding {
 			delete(state.udpProxies, binding.declaration.Name)
+			if state.sessionID == binding.sessionID && state.writer != nil {
+				owners = append(owners, state.writer)
+			}
 		}
 	}
 	manager.mutex.Unlock()
+	// Capture the exact writer before unlocking so a replacement is never closed.
+	for _, writer := range owners {
+		_ = writer.Close()
+	}
 	for _, binding := range retired {
 		manager.linkBroker.CancelBinding(binding.bindingID)
 		binding.close()

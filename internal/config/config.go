@@ -2,11 +2,11 @@
 package config
 
 import (
+	"errors"
 	"regexp"
 
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
-	"gopkg.in/yaml.v3"
 )
 
 // LogLevel selects the minimum severity emitted by the process logger.
@@ -111,6 +111,32 @@ type ForwardIPRule struct {
 	IPRange string                `yaml:"ip_range"`
 	TCP     ForwardPortPermission `yaml:"tcp"`
 	UDP     ForwardPortPermission `yaml:"udp"`
+}
+
+// UnmarshalYAML distinguishes an omitted protocol from an empty permission.
+func (rule *ForwardIPRule) UnmarshalYAML(decode func(any) error) error {
+	var decoded struct {
+		IPRange string                 `yaml:"ip_range"`
+		TCP     *ForwardPortPermission `yaml:"tcp"`
+		UDP     *ForwardPortPermission `yaml:"udp"`
+	}
+	if err := decode(&decoded); err != nil {
+		return err
+	}
+	*rule = ForwardIPRule{IPRange: decoded.IPRange}
+	if decoded.TCP != nil {
+		if len(decoded.TCP.PortRanges) == 0 {
+			return errors.New("tcp.port_ranges must not be empty")
+		}
+		rule.TCP = *decoded.TCP
+	}
+	if decoded.UDP != nil {
+		if len(decoded.UDP.PortRanges) == 0 {
+			return errors.New("udp.port_ranges must not be empty")
+		}
+		rule.UDP = *decoded.UDP
+	}
+	return nil
 }
 
 // ForwardRules narrows the server-wide Forward target allowlist.
@@ -353,10 +379,12 @@ type ForwardServerConfig struct {
 }
 
 // UnmarshalYAML records that the optional forwards section was explicitly configured.
-func (configuration *ForwardServerConfig) UnmarshalYAML(node *yaml.Node) error {
+// The decoder callback preserves KnownFields and alias resolution. Node.Decode
+// would create a new decoder without the outer decoder's strict settings.
+func (configuration *ForwardServerConfig) UnmarshalYAML(decode func(any) error) error {
 	type plain ForwardServerConfig
 	decoded := plain(*configuration)
-	if err := node.Decode(&decoded); err != nil {
+	if err := decode(&decoded); err != nil {
 		return err
 	}
 	*configuration = ForwardServerConfig(decoded)

@@ -70,6 +70,15 @@ func (binding *Binding) SetResponseEnabled(enabled bool) {
 
 // HandleDatagram routes one public datagram to its association.
 func (binding *Binding) HandleDatagram(source netip.AddrPort, payload []byte) {
+	binding.handleDatagram(source, payload, mirrorVisitor{})
+}
+
+// HandleMirrorDatagram shares only the visitor source charge across members.
+func (binding *Binding) HandleMirrorDatagram(source netip.AddrPort, payload []byte) {
+	binding.handleDatagram(source, payload, mirrorVisitor{binding.endpoint, source})
+}
+
+func (binding *Binding) handleDatagram(source netip.AddrPort, payload []byte, visitor mirrorVisitor) {
 	binding.mutex.Lock()
 	if binding.context.Err() != nil {
 		binding.mutex.Unlock()
@@ -102,10 +111,10 @@ func (binding *Binding) HandleDatagram(source netip.AddrPort, payload []byte) {
 	}
 	target.MaxDatagramSize = binding.configuration.MaxDatagramSize
 	target.WriteTimeout = binding.configuration.LinkWriteTimeout
-	lease, allowed := binding.limiter.Acquire(
+	lease, allowed := binding.limiter.acquire(
 		target.ClientID,
 		target.BindingName,
-		source.Addr(),
+		source.Addr(), visitor,
 		time.Now(),
 	)
 	if !allowed {

@@ -38,7 +38,7 @@ authentication:
 	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	configuration, err := LoadClient(path, false)
+	configuration, err := LoadClient(path)
 	if err != nil {
 		t.Fatalf("load client configuration: %v", err)
 	}

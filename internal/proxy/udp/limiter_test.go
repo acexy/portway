@@ -9,6 +9,30 @@ import (
 	"github.com/acexy/portway/internal/config"
 )
 
+func TestMirrorCopiesShareOnlyVisitorSourceQuota(t *testing.T) {
+	configuration := config.DefaultUDPConfig()
+	configuration.MaxAssociationsPerSourceIP = 1
+	limiter := NewLimiter(configuration)
+	visitor := mirrorVisitor{&Endpoint{}, netip.MustParseAddrPort("192.0.2.1:1234")}
+	now := time.Now()
+	primary, ok := limiter.acquire("primary", "udp", visitor.source.Addr(), visitor, now)
+	if !ok {
+		t.Fatal("primary rejected")
+	}
+	replica, ok := limiter.acquire("mirror", "udp", visitor.source.Addr(), visitor, now)
+	if !ok || limiter.SnapshotStats().Associations != 2 {
+		t.Fatal("copies must share source quota but use two associations")
+	}
+	primary.Close()
+	if _, ok := limiter.Acquire("other", "udp", visitor.source.Addr(), now); ok {
+		t.Fatal("source released before final copy")
+	}
+	replica.Close()
+	if len(limiter.sources) != 0 || len(limiter.visitors) != 0 {
+		t.Fatal("visitor quota leaked")
+	}
+}
+
 func TestLimiterEnforcesAssociationAndQueueBounds(t *testing.T) {
 	configuration := config.DefaultUDPConfig()
 	configuration.MaxAssociations = 1

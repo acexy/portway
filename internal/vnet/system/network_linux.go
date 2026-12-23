@@ -75,9 +75,10 @@ func ensureLinuxNetwork(ctx context.Context, spec NetworkSpec) error {
 		return installLinuxNetwork(ctx, spec)
 	}
 	identity, err := exec.CommandContext(ctx, "ip", "-d", "-j", "link", "show", "dev", LogicalInterfaceName).Output()
-	owned := manifest.Role == spec.Role && manifest.PlatformInterface == LogicalInterfaceName &&
-		linuxIdentityCanBeInstalled(identity, manifest) && interfaceConfigurationMatches(manifest)
-	if owned && !networkSpecMatchesManifest(spec, manifest) {
+	if err != nil || manifest.Role != spec.Role || !linuxIdentityMatches(identity, manifest) || !interfaceConfigurationMatches(manifest) {
+		return unverifiedLinuxNetworkError()
+	}
+	if !networkSpecMatchesManifest(spec, manifest) {
 		routes, err := linuxNetworkRoutesExcluding(ctx, LogicalInterfaceName)
 		if err != nil {
 			return err
@@ -87,11 +88,7 @@ func ensureLinuxNetwork(ctx context.Context, spec NetworkSpec) error {
 		}
 		return migrateLinuxNetwork(ctx, manifest, spec)
 	}
-	if owned {
-		return privilegedCommandContext(ctx, "ip", "link", "set", "dev", LogicalInterfaceName,
-			"alias", "portway:"+manifest.InstallationID).Run()
-	}
-	return unverifiedLinuxNetworkError()
+	return nil
 }
 
 func unverifiedLinuxNetworkError() error {
@@ -305,18 +302,10 @@ type linuxInterfaceIdentity struct {
 }
 
 func linuxIdentityMatches(data []byte, manifest ownershipManifest) bool {
-	return linuxIdentityValid(data, manifest, false)
-}
-
-func linuxIdentityCanBeInstalled(data []byte, manifest ownershipManifest) bool {
-	return linuxIdentityValid(data, manifest, true)
-}
-
-func linuxIdentityValid(data []byte, manifest ownershipManifest, allowLegacy bool) bool {
 	var entries []linuxInterfaceIdentity
 	return json.ParseBytesError(data, &entries) == nil && len(entries) == 1 &&
 		entries[0].Name == LogicalInterfaceName && manifest.PlatformInterface == LogicalInterfaceName &&
-		(entries[0].Alias == "portway:"+manifest.InstallationID || allowLegacy && entries[0].Alias == "") &&
+		manifest.InstallationID != "" && entries[0].Alias == "portway:"+manifest.InstallationID &&
 		entries[0].LinkInfo.Kind == "tun" &&
 		entries[0].LinkInfo.Data.Type == "tun"
 }

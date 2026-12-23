@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/proxy/mirror"
@@ -191,13 +192,21 @@ func (manager *Registry) retireFailedTCPEndpoint(port uint16, endpoint *proxytcp
 			tcpSessions: make(map[*mirror.TCPSession]struct{}),
 		}
 	}
+	var owners []*control.Writer
 	for _, binding := range retired {
 		state := manager.clients[binding.clientID]
 		if state != nil && state.tcpProxies[binding.declaration.Name] == binding {
 			delete(state.tcpProxies, binding.declaration.Name)
+			if state.sessionID == binding.sessionID && state.writer != nil {
+				owners = append(owners, state.writer)
+			}
 		}
 	}
 	manager.mutex.Unlock()
+	// Capture the exact writer before unlocking so a replacement is never closed.
+	for _, writer := range owners {
+		_ = writer.Close()
+	}
 
 	for _, session := range sessions {
 		session.Cancel()

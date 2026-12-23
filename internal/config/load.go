@@ -12,9 +12,9 @@ import (
 )
 
 // LoadClient loads a client configuration and overlays it on safe defaults.
-func LoadClient(path string, allowMissing bool) (ClientConfig, error) {
+func LoadClient(path string) (ClientConfig, error) {
 	configuration := DefaultClient()
-	if err := loadYAML(path, allowMissing, &configuration); err != nil {
+	if err := loadYAML(path, &configuration); err != nil {
 		return ClientConfig{}, err
 	}
 	if err := validateClient(configuration); err != nil {
@@ -24,31 +24,21 @@ func LoadClient(path string, allowMissing bool) (ClientConfig, error) {
 }
 
 // LoadServer loads a server configuration and overlays it on safe defaults.
-func LoadServer(path string, allowMissing bool) (ServerConfig, error) {
+func LoadServer(path string) (ServerConfig, error) {
 	configuration := DefaultServer()
-	initialDigest, initialExists, err := configurationFileDigest(path, allowMissing)
+	data, err := readConfigurationFile(path)
 	if err != nil {
 		return ServerConfig{}, err
 	}
-	if err := loadYAML(path, allowMissing, &configuration); err != nil {
+	configuration.SourcePath = path
+	if err := decodeYAML(path, bytes.NewReader(data), &configuration); err != nil {
 		return ServerConfig{}, err
 	}
 	if err := validateServer(configuration); err != nil {
 		return ServerConfig{}, err
 	}
-	if _, err := os.Stat(path); err == nil {
-		configuration.SourcePath = path
-	} else if !allowMissing || !errors.Is(err, os.ErrNotExist) {
-		return ServerConfig{}, fmt.Errorf("stat configuration %q: %w", path, err)
-	}
-	before, err := serverSourceManifest(configuration)
-	if err != nil {
-		return ServerConfig{}, err
-	}
-	if initialExists && before.mainDigest != initialDigest {
-		return ServerConfig{}, errors.New("configuration files changed while loading")
-	}
-	if err := loadServerAuthenticationFiles(&configuration); err != nil {
+	manifest := newSourceDigest(configuration.SourcePath, data)
+	if err := loadServerAuthenticationFiles(&configuration, manifest); err != nil {
 		return ServerConfig{}, err
 	}
 	if err := validateProxyMirrorConfiguration(configuration); err != nil {
@@ -67,19 +57,16 @@ func LoadServer(path string, allowMissing bool) (ServerConfig, error) {
 	if err != nil {
 		return ServerConfig{}, err
 	}
-	if before.digest != after.digest {
+	if !bytes.Equal(manifest.Sum(nil), after.digest[:]) {
 		return ServerConfig{}, errors.New("configuration files changed while loading")
 	}
 	configuration.SourceDigest = hex.EncodeToString(after.digest[:])
 	return configuration, nil
 }
 
-func loadYAML(path string, allowMissing bool, destination any) error {
+func loadYAML(path string, destination any) error {
 	data, err := readConfigurationFile(path)
 	if err != nil {
-		if allowMissing && errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
 		return err
 	}
 	return decodeYAML(path, bytes.NewReader(data), destination)
@@ -127,12 +114,4 @@ func decodeYAML(path string, reader io.Reader, destination any) error {
 		return fmt.Errorf("decode configuration %q: %w", path, err)
 	}
 	return nil
-}
-
-func loadAuthenticationYAML(path string, destination any) error {
-	data, err := readAuthenticationFile(path)
-	if err != nil {
-		return err
-	}
-	return decodeYAML(path, bytes.NewReader(data), destination)
 }

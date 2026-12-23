@@ -289,10 +289,10 @@ func (runtime *serverVNetRuntime) peerStatus(clientID string, sessionID string, 
 	return nil
 }
 
-func (runtime *serverVNetRuntime) openPeerFlow(
+func (runtime *serverVNetRuntime) updatePeerFlow(
 	clientID string,
 	sessionID string,
-	request protocol.VNetPeerFlowOpen,
+	request protocol.VNetPeerFlow,
 ) error {
 	key, _, _ := peerPairKey(clientID, request.PeerClientID)
 	runtime.mutex.RLock()
@@ -314,11 +314,16 @@ func (runtime *serverVNetRuntime) openPeerFlow(
 	if !configured || target.IP != request.DestinationIP {
 		return vnet.ErrTargetUnavailable
 	}
-	destination, err := runtime.router.AuthorizePeerFlow(clientID, packetdata.Flow{
+	flow := packetdata.Flow{
 		Protocol: request.Protocol, SourceIP: sourceIP, SourcePort: request.SourcePort,
 		DestinationIP: destinationIP, DestinationPort: request.DestinationPort,
 		TCPFlags: request.TCPFlags,
-	}, time.Now())
+	}
+	if flow.IsTCPReset() {
+		runtime.router.RetirePeerFlow(clientID, flow)
+		return nil
+	}
+	destination, err := runtime.router.AuthorizePeerFlow(clientID, flow, time.Now())
 	if err != nil {
 		return err
 	}

@@ -191,6 +191,17 @@ func (store *Store) Resolve(selector []byte) (Record, bool) {
 	return store.Load().Resolve(selector)
 }
 
+// BindingGuard enters the server publication barrier before a broker mutates
+// its in-memory ownership. Standalone brokers without a store use a nil guard.
+type BindingGuard func() (release func(), err error)
+
+func (guard BindingGuard) Enter() (func(), error) {
+	if guard == nil {
+		return func() {}, nil
+	}
+	return guard()
+}
+
 // IsCurrent reports whether an authenticated context belongs to the current snapshot.
 func (store *Store) IsCurrent(context Context) bool {
 	return store.Load().IsCurrent(context)

@@ -186,6 +186,22 @@ func (router *Router) AuthorizePeerFlow(clientID string, flow packetdata.Flow, n
 	return router.route(clientID, false, flow, now)
 }
 
+// RetirePeerFlow only releases an existing registration in its original
+// direction. Duplicate resets must not cause a new admission or revoke a pair.
+func (router *Router) RetirePeerFlow(clientID string, flow packetdata.Flow) {
+	if !flow.IsTCPReset() || !flow.SourceIP.Is4() || !flow.DestinationIP.Is4() {
+		return
+	}
+	router.mutex.Lock()
+	defer router.mutex.Unlock()
+	key := packetdata.MakeKey(flow)
+	state := router.flows[key]
+	if router.policy.owns(clientID, false, flow.SourceIP) && state != nil &&
+		state.serviceIP == flow.DestinationIP && state.servicePort == flow.DestinationPort {
+		router.removeFlowLocked(key)
+	}
+}
+
 // RouteServerPacket validates and routes one packet read from the server TUN.
 func (router *Router) RouteServerPacket(packet []byte, now time.Time) (Destination, error) {
 	flow, err := packetdata.ParseIPv4(packet)

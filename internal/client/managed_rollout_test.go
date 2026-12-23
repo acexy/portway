@@ -186,7 +186,7 @@ func TestManagedForwardWaitsForMatchingCommit(t *testing.T) {
 			configuration.Authentication.ClientID = "client"
 			service := NewService(logger, configuration)
 			runSession := func() error {
-				session := &controlSession{logger: logger, writer: writer, hello: protocol.ServerHello{SessionID: "session", ClientID: "client", ManagementMode: protocol.ManagementModeManaged}}
+				session := &controlSession{logger: logger, writer: writer, hello: protocol.ServerHello{SessionID: "session", ClientID: "client", ManagementMode: protocol.ManagementModeManaged, Capabilities: []protocol.Capability{protocol.CapabilityTCPForward}}}
 				defer session.closeForwards()
 				if scenario == "initial" {
 					if err := session.receiveManagedConfiguration(t.Context(), client); err != nil {

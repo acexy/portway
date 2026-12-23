@@ -12,6 +12,7 @@ import (
 
 // A new authenticated session starts with no Managed revision, even after reconnect.
 type controlSession struct {
+	helloReceived  time.Time
 	hello          protocol.ServerHello
 	logger         *logging.Logger
 	writer         *control.Writer
@@ -24,6 +25,17 @@ type controlSession struct {
 	vnet           *clientVNetManager
 	peerNegotiated bool
 	commitTimeout  <-chan time.Time
+}
+
+// Translate a server expiry once on receipt. This is a local resource bound;
+// the server independently enforces the original ticket deadline.
+func (session *controlSession) localExpiry(expires int64, lifetime time.Duration) int64 {
+	if expires <= 0 {
+		return expires
+	}
+	now := time.Now()
+	serverNow := time.UnixMilli(session.hello.ServerTimeUnixMS).Add(now.Sub(session.helloReceived))
+	return now.Add(min(lifetime, time.UnixMilli(expires).Sub(serverNow))).UnixMilli()
 }
 
 // Only the control loop mutates the session snapshot. Link workers consult

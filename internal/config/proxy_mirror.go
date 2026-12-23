@@ -10,7 +10,7 @@ import (
 
 const (
 	maxProxyMirrorGroups  = 128
-	maxProxyMirrorMembers = 32
+	MaxProxyMirrorMembers = 32
 	maxProxyMirrorPorts   = 128
 )
 
@@ -92,8 +92,8 @@ func validateProxyMirrorGroups(
 		if group.PrimaryClientID == "" {
 			return fmt.Errorf("%s.primary_client_id is required", field)
 		}
-		if len(group.ClientIDs) == 0 || len(group.ClientIDs) > maxProxyMirrorMembers {
-			return fmt.Errorf("%s.client_ids must contain between 1 and %d entries", field, maxProxyMirrorMembers)
+		if len(group.ClientIDs) == 0 || len(group.ClientIDs) > MaxProxyMirrorMembers {
+			return fmt.Errorf("%s.client_ids must contain between 1 and %d entries", field, MaxProxyMirrorMembers)
 		}
 		members := make(map[string]struct{}, len(group.ClientIDs))
 		for _, clientID := range group.ClientIDs {

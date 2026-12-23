@@ -40,7 +40,7 @@ func (changes configurationChanges) any() bool {
 		changes.mirror || changes.httpsCertificates || changes.logLevel
 }
 
-// prepareConfigurationCandidate requires the caller to hold authenticationBarrier.
+// Prepare immutable data before entering the registration barrier.
 // Preserve validation order so rejected candidates report the same first error.
 func (s *Service) prepareConfigurationCandidate(
 	current config.ServerConfig,

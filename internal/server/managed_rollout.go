@@ -17,6 +17,8 @@ import (
 	"github.com/acexy/portway/internal/transport"
 )
 
+var errManagedDesiredChanged = errors.New("managed configuration superseded before commit")
+
 type managedExchange interface {
 	prepare(
 		context.Context,
@@ -69,14 +71,9 @@ type onlineManagedExchange struct {
 
 func (exchange onlineManagedExchange) controlWriter() *control.Writer { return exchange.session.writer }
 
-func (s *Service) initializeManagedSession(
-	ctx context.Context,
-	connection net.Conn,
-	clientID string,
-	sessionID string,
-	writer *control.Writer,
-	authenticationContext authentication.Context,
-) error {
+func (s *Service) initializeManagedSession(ctx context.Context, connection net.Conn, session *controlSession) error {
+	clientID, sessionID, writer := session.clientID, session.sessionID, session.writer
+	authenticationContext := session.authentication
 	if err := connection.SetDeadline(time.Now().Add(controlHelloTimeout)); err != nil {
 		return fmt.Errorf("set managed configuration deadline: %w", err)
 	}
@@ -92,6 +89,11 @@ func (s *Service) initializeManagedSession(
 			return errors.New("managed client configuration is unavailable")
 		}
 
+		declarations := config.ConfigurationDeclaration(clientConfiguration.Configuration.Revision,
+			clientConfiguration.Configuration.Proxies, clientConfiguration.Configuration.Forwards)
+		if validateConfigurationCapabilities(declarations, session.capabilities) != nil {
+			return errors.New("managed configuration requires an unnegotiated capability")
+		}
 		// Prepare and Activate perform network I/O and must never hold the
 		// authentication publication barrier.
 		status, err := s.applyManagedConfiguration(
@@ -103,6 +105,9 @@ func (s *Service) initializeManagedSession(
 			clientConfiguration,
 			authenticationContext,
 		)
+		if errors.Is(err, errManagedDesiredChanged) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -117,12 +122,19 @@ func (s *Service) initializeManagedSession(
 			s.authenticationBarrier.RUnlock()
 			continue
 		}
+		if s.needsVNetNegotiation(authenticationContext, session.advertised, session.capabilities) {
+			s.authenticationBarrier.RUnlock()
+			return errors.New("VNet membership requires a fresh handshake")
+		}
 		if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
 			s.authenticationBarrier.RUnlock()
 			return errors.New("managed client session is no longer current")
 		}
 		// Serialize the initial commit with any online rollout that sees this session.
 		current := newManagedSession(sessionID, connection, writer, authenticationContext)
+		current.capabilities = session.capabilities
+		current.advertised = session.advertised
+		current.effectiveRevision.Store(status.Revision)
 		current.mutex.Lock()
 		defer current.mutex.Unlock()
 		s.managed.register(clientID, current)
@@ -154,7 +166,7 @@ func (exchange onlineManagedExchange) prepare(
 	); err != nil {
 		return err
 	}
-	return waitManagedStatus(ctx, exchange.session.prepared, status)
+	return exchange.session.waitStatus(ctx, exchange.session.prepared, status)
 }
 
 func (exchange onlineManagedExchange) activate(
@@ -167,7 +179,7 @@ func (exchange onlineManagedExchange) activate(
 	); err != nil {
 		return err
 	}
-	return waitManagedStatus(ctx, exchange.session.applied, protocol.ManagedConfigStatus{
+	return exchange.session.waitStatus(ctx, exchange.session.applied, protocol.ManagedConfigStatus{
 		Revision: activation.Revision, Digest: activation.Digest,
 	})
 }
@@ -223,9 +235,27 @@ func (s *Service) applyManagedGeneration(
 		// The client may have already switched, even when its reply was lost.
 		return err
 	}
-	var coordinate func(func() bool) bool
-	if forwardTransaction != nil {
-		coordinate = forwardTransaction.CommitWith
+	// The reservation transaction serializes configuration and credential
+	// publication with this callback. Do not reacquire the outer auth barrier.
+	var commitError error
+	coordinate := func(publish func() bool) bool {
+		if err := ctx.Err(); err != nil {
+			commitError = err
+			return false
+		}
+		if !s.authenticationStore.IsCurrent(authenticationContext) {
+			commitError = transport.ErrAuthentication
+			return false
+		}
+		desired, exists := s.configuration.managedClient(clientID)
+		if !exists || desired.Configuration.Revision != status.Revision {
+			commitError = errManagedDesiredChanged
+			return false
+		}
+		if forwardTransaction != nil {
+			return forwardTransaction.CommitWith(publish)
+		}
+		return publish()
 	}
 	request := proxyregistry.SyncRequest{Revision: declarations.Revision, Proxies: declarations.Proxies}
 	for _, proxy := range preparation.Proxies {
@@ -243,6 +273,9 @@ func (s *Service) applyManagedGeneration(
 	if !committed {
 		if forwardTransaction != nil {
 			forwardTransaction.Rollback()
+		}
+		if commitError != nil {
+			return commitError
 		}
 		if result.Error != nil {
 			return fmt.Errorf(

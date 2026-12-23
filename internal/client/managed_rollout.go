@@ -28,6 +28,9 @@ func (session *controlSession) prepareManagedConfiguration(
 	if err != nil {
 		return nil, err
 	}
+	if err := validateForwardCapabilities(configuration.Forwards, session.hello.Capabilities); err != nil {
+		return nil, err
+	}
 	pending := session.pending
 	if pending != nil {
 		if status != pending.status {

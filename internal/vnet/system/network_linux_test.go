@@ -38,15 +38,11 @@ func TestLinuxRoutesIncludeHostAndNonMainTables(t *testing.T) {
 	}
 }
 
-func TestLinuxLegacyIdentityCanBeInstalledWithoutAcceptingForeignAlias(t *testing.T) {
-	manifest := ownershipManifest{PlatformInterface: LogicalInterfaceName, InstallationID: "installation"}
-	legacy := []byte(`[{"ifname":"portway0","linkinfo":{"info_kind":"tun","info_data":{"type":"tun"}}}]`)
-	if !linuxIdentityCanBeInstalled(legacy, manifest) || linuxIdentityMatches(legacy, manifest) {
-		t.Fatal("legacy installation must be eligible for automatic binding before opening")
-	}
-	foreign := []byte(`[{"ifname":"portway0","ifalias":"another-owner","linkinfo":{"info_kind":"tun","info_data":{"type":"tun"}}}]`)
-	if linuxIdentityCanBeInstalled(foreign, manifest) {
-		t.Fatal("foreign alias was eligible for automatic replacement")
+func TestLinuxIdentityRequiresInstallationID(t *testing.T) {
+	manifest := ownershipManifest{PlatformInterface: LogicalInterfaceName}
+	data := []byte(`[{"ifname":"portway0","ifalias":"portway:","linkinfo":{"info_kind":"tun","info_data":{"type":"tun"}}}]`)
+	if linuxIdentityMatches(data, manifest) {
+		t.Fatal("accepted an empty installation ID")
 	}
 }
 

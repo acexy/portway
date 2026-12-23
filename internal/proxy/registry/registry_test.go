@@ -1042,9 +1042,17 @@ func syncWithAvailablePorts(
 	return nil, SyncResult{}
 }
 
+type endpointOwner struct {
+	io.Writer
+	closed bool
+}
+
+func (owner *endpointOwner) Close() error { owner.closed = true; return nil }
+
 func TestTCPAdmissionAndFailedEndpointRetirement(t *testing.T) {
 	manager := newTestTCPProxyManager(t)
-	manager.Attach("client", "session", control.NewWriter(io.Discard))
+	owner := &endpointOwner{Writer: io.Discard}
+	manager.Attach("client", "session", control.NewWriter(owner))
 	ports, result := syncWithAvailablePorts(t, 2, reserveTCPPort, func(ports []uint16) SyncResult {
 		return manager.Sync("client", "session", "first", SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
 			tcpProxyDeclaration("before", ports[0]), tcpProxyDeclaration("keep", ports[1]),
@@ -1072,6 +1080,9 @@ func TestTCPAdmissionAndFailedEndpointRetirement(t *testing.T) {
 	}
 	current.endpoint.Close()
 	manager.retireFailedTCPEndpoint(ports[0], current.endpoint)
+	if !owner.closed {
+		t.Fatal("permanent endpoint failure did not trigger registration recovery")
+	}
 	select {
 	case <-cancelled:
 	default:
@@ -1136,7 +1147,8 @@ func TestFailedUDPEndpointRetiresOnlyCurrentGeneration(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		manager.AttachAuthenticated("client", "session", control.NewWriter(io.Discard),
+		owner := &endpointOwner{Writer: io.Discard}
+		manager.AttachAuthenticated("client", "session", control.NewWriter(owner),
 			authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client"}, 10)
 		request := SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{udpProxyDeclaration("proxy", port)}}
 		if result := manager.Sync("client", "session", "first", request); result.Status != SyncStatusApplied {
@@ -1145,6 +1157,9 @@ func TestFailedUDPEndpointRetiresOnlyCurrentGeneration(t *testing.T) {
 		old := manager.udpEndpoints[port]
 		old.Close()
 		manager.retireFailedUDPEndpoint(port, old)
+		if !owner.closed {
+			t.Fatal("failed UDP endpoint did not trigger registration recovery")
+		}
 		if stats := manager.SnapshotStats(); stats.UDPProxies != 0 || stats.UDPMirrorMembers != 0 || stats.UDPEndpointFailures != 1 {
 			t.Fatalf("unexpected retirement stats %+v", stats)
 		}

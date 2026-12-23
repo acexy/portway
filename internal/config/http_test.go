@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/acexy/portway/internal/protocol"
+	"github.com/acexy/portway/internal/transport"
 )
 
 func TestLoadServerParsesHTTPSettings(t *testing.T) {
@@ -50,7 +51,7 @@ authentication:
 	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	configuration, err := LoadServer(path, false)
+	configuration, err := LoadServer(path)
 	if err != nil {
 		t.Fatalf("load HTTP server settings: %v", err)
 	}
@@ -80,7 +81,7 @@ func TestLoadServerRejectsLegacyProxyLayout(t *testing.T) {
 			if err := os.WriteFile(path, content, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := LoadServer(path, false); err == nil {
+			if _, err := LoadServer(path); err == nil {
 				t.Fatalf("legacy top-level field %q was accepted", legacyField)
 			}
 		})
@@ -162,6 +163,12 @@ func TestValidateServerRejectsPublicTCPListenerConflicts(t *testing.T) {
 		t.Fatal("HTTPS and transport listener conflict was accepted")
 	}
 
+	configuration.Transport.Type = transport.TypeQUIC
+	configuration.Transport.QUIC.CertFile = "server.crt"
+	configuration.Transport.QUIC.KeyFile = "server.key"
+	if err := validateServer(configuration); err != nil {
+		t.Fatalf("QUIC and HTTPS should share a numeric address: %v", err)
+	}
 	configuration.Proxies.HTTPS.ListenAddress = "127.0.0.1:8080"
 	configuration.Proxies.HTTP.ListenAddress = "127.0.0.1:8080"
 	if err := validateServer(configuration); err == nil {

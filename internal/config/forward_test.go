@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,13 +25,33 @@ forwards:
           - start: 53
             end: 53
 `)
-	configuration, err := LoadServer(path, false)
+	configuration, err := LoadServer(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if configuration.Forwards.UDP.AssociationIdleTimeout != 30*time.Second ||
 		configuration.Forwards.UDP.MaxDatagramSize != DefaultUDPConfig().MaxDatagramSize {
 		t.Fatalf("unexpected Forward UDP configuration: %+v", configuration.Forwards.UDP)
+	}
+}
+
+func TestForwardRulesRequireStrictFieldsAndNonemptyProtocols(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.yaml")
+	for _, extra := range []string{
+		"  enabld: true", "  udp:\n    max_datagram_szie: 1234",
+		"      tcpx: true", "      tcp: {}", "      tcp:\n        port_ranges: []",
+	} {
+		writeTestConfiguration(t, path, `forwards:
+  rules:
+    - ip_range: 127.0.0.1/32
+      udp:
+        port_ranges:
+          - start: 53
+            end: 53
+`+extra+"\n")
+		if _, err := LoadServer(path); err == nil {
+			t.Fatalf("accepted invalid field %q", extra)
+		}
 	}
 }
 
@@ -95,7 +116,7 @@ func TestValidateForwardServerRules(t *testing.T) {
 func TestLoadServerRequiresRulesWhenDisabledForwardSectionIsPresent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.yaml")
 	writeTestConfiguration(t, path, "forwards:\n  enabled: false\n")
-	if _, err := LoadServer(path, false); err == nil || !strings.Contains(err.Error(), "forwards.rules") {
+	if _, err := LoadServer(path); err == nil || !strings.Contains(err.Error(), "forwards.rules") {
 		t.Fatalf("disabled configured Forward without rules was accepted: %v", err)
 	}
 }
@@ -166,7 +187,7 @@ authentication:
   governed_clients_path: governed
   managed_clients_path: managed
 `)
-	configuration, err := LoadServer(serverPath, false)
+	configuration, err := LoadServer(serverPath)
 	if err != nil {
 		t.Fatalf("load valid Forward configuration: %v", err)
 	}
@@ -207,7 +228,7 @@ forwards:
 authentication:
   governed_clients_path: governed
 `)
-	if _, err := LoadServer(serverPath, false); err == nil ||
+	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "not a subset") {
 		t.Fatalf("expected Forward subset rejection, got %v", err)
 	}
@@ -249,7 +270,7 @@ forwards:
 authentication:
   managed_clients_path: managed
 `)
-	if _, err := LoadServer(serverPath, false); err == nil ||
+	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "target is not allowed") {
 		t.Fatalf("expected Managed Forward target rejection, got %v", err)
 	}
@@ -288,5 +309,55 @@ func TestDisabledForwardKeepsGovernedAndManagedConfigurationDormant(t *testing.T
 	}
 	if err := validateForwardConfiguration(configuration); err != nil {
 		t.Fatalf("disabled Forward rejected dormant client configuration: %v", err)
+	}
+}
+
+func TestForwardRuleIndexBoundaries(t *testing.T) {
+	rules := []ForwardIPRule{
+		testForwardRule("2001:db8::/32", protocol.ForwardTypeUDP, 1, 65535),
+		testForwardRule("10.1.0.0/16", protocol.ForwardTypeTCP, 22, 23),
+		testForwardRule("10.0.0.0/16", protocol.ForwardTypeTCP, 80, 80),
+	}
+	rules[1].TCP.PortRanges = append(rules[1].TCP.PortRanges, PortRange{Start: 443, End: 444})
+	index := IndexForwardRules(rules)
+	for _, tt := range []struct {
+		ip      string
+		port    uint16
+		kind    protocol.ForwardType
+		allowed bool
+	}{
+		{"10.0.255.255", 80, protocol.ForwardTypeTCP, true},
+		{"10.1.0.0", 22, protocol.ForwardTypeTCP, true},
+		{"10.1.0.1", 80, protocol.ForwardTypeTCP, false},
+		{"10.1.0.1", 444, protocol.ForwardTypeTCP, true},
+		{"10.2.0.0", 443, protocol.ForwardTypeTCP, false},
+		{"2001:db8::1", 65535, protocol.ForwardTypeUDP, true},
+		{"2001:db8::1", 65535, protocol.ForwardTypeTCP, false},
+	} {
+		if _, ok := index.Match(tt.kind, tt.ip, tt.port); ok != tt.allowed {
+			t.Fatalf("unexpected authorization: %+v", tt)
+		}
+	}
+	if rules[0].IPRange != "2001:db8::/32" {
+		t.Fatal("index changed source order")
+	}
+}
+
+func BenchmarkForwardRuleIndex(b *testing.B) {
+	for _, count := range []int{1, 128, 1024} {
+		rules := make([]ForwardIPRule, count)
+		for i := range rules {
+			rules[i] = testForwardRule(fmt.Sprintf("10.%d.%d.0/24", i/256, i%256), protocol.ForwardTypeTCP, 1, 65535)
+		}
+		index := IndexForwardRules(rules)
+		target := fmt.Sprintf("10.%d.%d.1", (count-1)/256, (count-1)%256)
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, ok := index.Match(protocol.ForwardTypeTCP, target, 443); !ok {
+					b.Fatal("target missing")
+				}
+			}
+		})
 	}
 }

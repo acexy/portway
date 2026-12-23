@@ -1,7 +1,6 @@
 package server
 
 import (
-	"reflect"
 	"strings"
 
 	"github.com/acexy/golang-toolkit/util/coll"
@@ -12,122 +11,70 @@ import (
 	proxyregistry "github.com/acexy/portway/internal/proxy/registry"
 )
 
-func forwardPolicyChanged(
-	current config.ServerConfig,
-	candidate config.ServerConfig,
-	authenticationContext authentication.Context,
-	declaration protocol.ForwardDeclaration,
-) bool {
-	if declaration.Type == protocol.ForwardTypeUDP && !reflect.DeepEqual(
-		config.EffectiveForwardUDPConfig(current.Forwards),
-		config.EffectiveForwardUDPConfig(candidate.Forwards),
-	) {
-		return true
-	}
-	currentGlobal, currentAllowed := config.MatchingForwardRule(
-		current.Forwards.Rules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	candidateGlobal, candidateAllowed := config.MatchingForwardRule(
-		candidate.Forwards.Rules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	currentAllowed = current.Forwards.Enabled && currentAllowed
-	candidateAllowed = candidate.Forwards.Enabled && candidateAllowed
-	if currentAllowed != candidateAllowed ||
-		!reflect.DeepEqual(currentGlobal, candidateGlobal) {
-		return true
-	}
-	currentRules := clientForwardRules(current, authenticationContext)
-	candidateRules := clientForwardRules(candidate, authenticationContext)
-	currentClientRule, currentClientAllowed := config.MatchingForwardRule(
-		currentRules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	candidateClientRule, candidateClientAllowed := config.MatchingForwardRule(
-		candidateRules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	if authenticationContext.Mode == authentication.ModeShared {
-		return false
-	}
-	if authenticationContext.Mode == authentication.ModeManaged &&
-		len(currentRules) == 0 && len(candidateRules) == 0 {
-		return false
-	}
-	return currentClientAllowed != candidateClientAllowed ||
-		!reflect.DeepEqual(currentClientRule, candidateClientRule)
+type forwardIdentity struct {
+	mode     authentication.Mode
+	clientID string
 }
 
-func clientForwardRules(
-	configuration config.ServerConfig,
-	authenticationContext authentication.Context,
-) []config.ForwardIPRule {
-	switch authenticationContext.Mode {
-	case authentication.ModeGoverned:
-		return configuration.GovernedClients[authenticationContext.ClientID].Permissions.Forwards.Rules
-	case authentication.ModeManaged:
-		return configuration.ManagedClients[authenticationContext.ClientID].Permissions.Forwards.Rules
-	default:
-		return nil
-	}
+type forwardPolicyIndex struct {
+	enabled bool
+	global  config.ForwardRuleIndex
+	clients map[forwardIdentity]config.ForwardRuleIndex
+	udp     config.UDPConfig
 }
 
-func (s *Service) forwardPolicy(
-	authenticationContext authentication.Context,
-	declaration protocol.ForwardDeclaration,
-) (bool, bool) {
-	configuration := s.configuration.snapshot()
-	configured := config.ForwardTargetAllowed(
-		configuration.Forwards.Rules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	if !configured {
-		return false, false
+func indexForwardPolicy(configuration config.ServerConfig) *forwardPolicyIndex {
+	policy := &forwardPolicyIndex{
+		enabled: configuration.Forwards.Enabled,
+		global:  config.IndexForwardRules(configuration.Forwards.Rules),
+		clients: make(map[forwardIdentity]config.ForwardRuleIndex),
+		udp:     config.EffectiveForwardUDPConfig(configuration.Forwards),
 	}
-	switch authenticationContext.Mode {
-	case authentication.ModeShared:
-		return true, configuration.Forwards.Enabled
-	case authentication.ModeGoverned:
-		client, exists := configuration.GovernedClients[authenticationContext.ClientID]
-		if !exists {
-			return false, false
-		}
-		configured = config.ForwardTargetAllowed(
-			client.Permissions.Forwards.Rules,
-			declaration.Type,
-			declaration.TargetIP,
-			declaration.TargetPort,
-		)
-	case authentication.ModeManaged:
-		client, exists := configuration.ManagedClients[authenticationContext.ClientID]
-		if !exists {
-			return false, false
-		}
-		rules := client.Permissions.Forwards.Rules
-		if len(rules) == 0 {
-			return true, configuration.Forwards.Enabled
-		}
-		configured = config.ForwardTargetAllowed(
-			rules,
-			declaration.Type,
-			declaration.TargetIP,
-			declaration.TargetPort,
-		)
-	default:
-		return false, false
+	for id, client := range configuration.GovernedClients {
+		policy.clients[forwardIdentity{authentication.ModeGoverned, id}] = config.IndexForwardRules(client.Permissions.Forwards.Rules)
 	}
-	return configured, configured && configuration.Forwards.Enabled
+	for id, client := range configuration.ManagedClients {
+		if len(client.Permissions.Forwards.Rules) != 0 {
+			policy.clients[forwardIdentity{authentication.ModeManaged, id}] = config.IndexForwardRules(client.Permissions.Forwards.Rules)
+		} else {
+			policy.clients[forwardIdentity{authentication.ModeManaged, id}] = policy.global
+		}
+	}
+	return policy
+}
+
+type forwardDecision struct {
+	global, client     config.ForwardRuleMatch
+	configured, active bool
+}
+
+func (policy *forwardPolicyIndex) evaluate(identity authentication.Context, declaration protocol.ForwardDeclaration) forwardDecision {
+	var result forwardDecision
+	kind, ip, port := declaration.Type, declaration.TargetIP, declaration.TargetPort
+	result.global, result.configured = policy.global.Match(kind, ip, port)
+	if result.configured {
+		switch identity.Mode {
+		case authentication.ModeShared:
+		case authentication.ModeGoverned, authentication.ModeManaged:
+			result.client, result.configured = policy.clients[forwardIdentity{identity.Mode, identity.ClientID}].Match(kind, ip, port)
+		default:
+			return forwardDecision{}
+		}
+	}
+	result.active = result.configured && policy.enabled
+	return result
+}
+
+func forwardPolicyChanged(current, candidate *forwardPolicyIndex, identity authentication.Context, declaration protocol.ForwardDeclaration) bool {
+	if declaration.Type == protocol.ForwardTypeUDP && current.udp != candidate.udp {
+		return true
+	}
+	return current.evaluate(identity, declaration) != candidate.evaluate(identity, declaration)
+}
+
+func (s *Service) forwardPolicy(identity authentication.Context, declaration protocol.ForwardDeclaration) (bool, bool) {
+	result := s.configuration.forwardIndex().evaluate(identity, declaration)
+	return result.configured, result.active
 }
 
 func (s *Service) validateGovernedProxies(

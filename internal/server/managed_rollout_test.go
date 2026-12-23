@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
@@ -49,6 +50,20 @@ func (exchange *testManagedExchange) controlWriter() *control.Writer {
 	return exchange.writer
 }
 
+func setupManagedGeneration(t *testing.T, service *Service, revision uint64) authentication.Context {
+	t.Helper()
+	auth := authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"}
+	snapshot, err := authentication.NewSnapshot([]authentication.Record{{Context: auth}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.authenticationStore = authentication.NewStore(snapshot)
+	service.configuration = newConfigurationManager(config.ServerConfig{ManagedClients: map[string]config.ManagedClientConfig{
+		auth.ClientID: {Configuration: config.ManagedConfiguration{Revision: revision}},
+	}})
+	return service.authenticationStore.Load().Contexts()[0]
+}
+
 func TestManagedRolloutReusesContentAcrossRevisions(t *testing.T) {
 	ctx := t.Context()
 	broker := link.NewBroker(ctx)
@@ -59,7 +74,7 @@ func TestManagedRolloutReusesContentAcrossRevisions(t *testing.T) {
 	service := &Service{proxyRegistry: registry}
 	var output bytes.Buffer
 	writer := control.NewWriter(&output)
-	auth := authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"}
+	auth := setupManagedGeneration(t, service, 1)
 	registry.AttachAuthenticated(auth.ClientID, "session", writer, auth, 0)
 	registry.Activate(auth.ClientID, "session")
 	exchange := &testManagedExchange{writer: writer, applied: true}
@@ -67,7 +82,7 @@ func TestManagedRolloutReusesContentAcrossRevisions(t *testing.T) {
 	// Change the backend, restore it, then bump only the revision.
 	for index, port := range []uint16{8080, 9090, 8080, 8080} {
 		revision := uint64(index + 1)
-		preparation, declarations, err := managedConfigurationPayload(config.ManagedClientConfig{
+		desired := config.ManagedClientConfig{
 			Configuration: config.ManagedConfiguration{
 				Revision: revision,
 				Proxies: []config.ProxyConfig{{
@@ -79,7 +94,10 @@ func TestManagedRolloutReusesContentAcrossRevisions(t *testing.T) {
 					},
 				}},
 			},
-		})
+		}
+		candidate := config.ServerConfig{ManagedClients: map[string]config.ManagedClientConfig{auth.ClientID: desired}}
+		service.configuration.publish(candidate, indexForwardPolicy(candidate))
+		preparation, declarations, err := managedConfigurationPayload(desired)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -126,20 +144,9 @@ func TestManagedConfigurationRolloutCompletesOnActiveSession(t *testing.T) {
 	)
 	defer service.proxyRegistry.Close()
 	writer := control.NewWriter(serverConnection)
-	service.proxyRegistry.AttachAuthenticated(
-		"managed-client",
-		"session-one",
-		writer,
-		authentication.Context{
-			Mode:     authentication.ModeManaged,
-			ClientID: "managed-client",
-		},
-		0,
-	)
-	service.managed.register("managed-client", newManagedSession(
-		"session-one", serverConnection, writer,
-		authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
-	))
+	auth := setupManagedGeneration(t, service, 2)
+	service.proxyRegistry.AttachAuthenticated("managed-client", "session-one", writer, auth, 0)
+	service.managed.register("managed-client", newManagedSession("session-one", serverConnection, writer, auth))
 	defer service.unregisterManagedSession("managed-client", "session-one")
 
 	controlErrors := make(chan error, 1)
@@ -310,8 +317,8 @@ func TestManagedConfigurationRolloutRejectsMismatchedPreparedStatus(t *testing.T
 
 func TestManagedRolloutSkipsReplacedSession(t *testing.T) {
 	service := &Service{managed: newManagedCoordinator()}
-	previous := &managedSession{sessionID: "previous"}
-	replacement := &managedSession{sessionID: "replacement"}
+	previous := newManagedSession("previous", nil, nil, authentication.Context{})
+	replacement := newManagedSession("replacement", nil, nil, authentication.Context{})
 	service.managed.register("client", previous)
 	service.managed.register("client", replacement)
 	if err := service.rolloutManagedConfiguration(t.Context(), "client", previous, config.ManagedClientConfig{}); err != nil {
@@ -467,5 +474,81 @@ func TestManagedConfigurationRevisionMustIncrease(t *testing.T) {
 	}
 	if err := validateManagedRevisionTransitions(current, candidate); err == nil {
 		t.Fatal("managed configuration changed without increasing revision")
+	}
+}
+
+func TestManagedRolloutRejectsNewUnnegotiatedForward(t *testing.T) {
+	service := NewService(logging.New("test"), config.DefaultServer())
+	current := newManagedSession("session", nil, nil, authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed"})
+	current.capabilities = []protocol.Capability{protocol.CapabilityTCPForward}
+	service.managed.register("managed", current)
+	configuration := config.ManagedClientConfig{Configuration: config.ManagedConfiguration{
+		Revision: 2, Forwards: []config.ForwardConfig{{Name: "dns", Type: protocol.ForwardTypeUDP}},
+	}}
+	err := service.rolloutManagedConfiguration(t.Context(), "managed", current, configuration)
+	if err == nil || !strings.Contains(err.Error(), "capability negotiation") {
+		t.Fatalf("unnegotiated Forward: %v", err)
+	}
+}
+func TestManagedSupersededRolloutReleasesWaitingWorker(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	service := NewService(logging.New("test"), config.DefaultServer())
+	auth := setupManagedGeneration(t, service, 2)
+	session := newManagedSession("session", server, control.NewWriter(server), auth)
+	service.managed.register(auth.ClientID, session)
+	session.effectiveRevision.Store(1)
+	candidate := service.configuration.snapshot()
+	clients := []string{auth.ClientID}
+	if service.rolloutManagedConfigurations(t.Context(), clients, candidate) != 1 {
+		t.Fatal("rollout did not start")
+	}
+	if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if envelope, err := protocol.ReadControl(client); err != nil || envelope.Type != protocol.MessageManagedConfigPrepare {
+		t.Fatalf("expected Prepare, got %v, %v", envelope.Type, err)
+	}
+	next := config.ServerConfig{ManagedClients: map[string]config.ManagedClientConfig{
+		auth.ClientID: {Configuration: config.ManagedConfiguration{Revision: 3}},
+	}}
+	service.configuration.publish(next, indexForwardPolicy(next))
+	if service.rolloutManagedConfigurations(t.Context(), clients, next) != 0 {
+		t.Fatal("started a second concurrent rollout")
+	}
+	done := make(chan struct{})
+	go func() { service.rollouts.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("obsolete rollout still waiting for Prepared")
+	}
+	if session.effectiveRevision.Load() != 1 || service.managed.get(auth.ClientID) != nil {
+		t.Fatal("superseded session remained active")
+	}
+}
+
+func TestManagedCommitRejectsSupersededRevision(t *testing.T) {
+	broker := link.NewBroker(t.Context())
+	defer broker.Close()
+	registry := proxyregistry.New(t.Context(), logging.New("test"), "127.0.0.1", broker, false,
+		config.DefaultServer().Proxies.HTTP.HTTPConfig)
+	defer registry.Close()
+	service := &Service{proxyRegistry: registry}
+	auth := setupManagedGeneration(t, service, 3)
+	var output bytes.Buffer
+	writer := control.NewWriter(&output)
+	registry.AttachAuthenticated(auth.ClientID, "session", writer, auth, 0)
+	preparation, declarations, err := managedConfigurationPayload(config.ManagedClientConfig{
+		Configuration: config.ManagedConfiguration{Revision: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = service.applyManagedGeneration(t.Context(), auth.ClientID, "session", preparation, declarations,
+		auth, &testManagedExchange{writer: writer, applied: true}, true)
+	if !errors.Is(err, errManagedDesiredChanged) || output.Len() != 0 {
+		t.Fatalf("obsolete generation: err=%v, committed bytes=%d", err, output.Len())
 	}
 }

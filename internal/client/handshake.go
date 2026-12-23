@@ -71,12 +71,18 @@ func (s *Service) runControlSession(
 		"session_id": serverHello.SessionID,
 	})
 
+	received := time.Now()
+	offset := received.Sub(time.UnixMilli(serverHello.ServerTimeUnixMS))
+	if offset.Abs() > 5*time.Second {
+		sessionLogger.WithField("clock_offset_ms", offset.Milliseconds()).Warn("server clock differs from local clock", nil)
+	}
 	session := &controlSession{
-		hello:     serverHello,
-		logger:    sessionLogger,
-		writer:    control.NewSessionWriter(connection, sessionLogger),
-		transport: transportSession,
-		proxies:   s.configuration.Proxies,
+		helloReceived: received,
+		hello:         serverHello,
+		logger:        sessionLogger,
+		writer:        control.NewSessionWriter(connection, sessionLogger),
+		transport:     transportSession,
+		proxies:       s.configuration.Proxies,
 	}
 	defer session.closeForwards()
 	if err := s.initializeConfiguration(ctx, connection, session); err != nil {
@@ -201,6 +207,9 @@ func (s *Service) exchangeHello(connection net.Conn, resumeSessionID string) (pr
 		)
 	}
 
+	if serverHello.ServerTimeUnixMS <= 0 {
+		return protocol.ServerHello{}, fmt.Errorf("%w: invalid server time", transport.ErrProtocol)
+	}
 	return serverHello, nil
 }
 

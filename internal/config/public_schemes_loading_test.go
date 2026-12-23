@@ -49,7 +49,7 @@ proxies:
 %s%s%s
 `, testCase.proxyType, testCase.field, domainField, remoteField))
 
-			configuration, err := LoadClient(path, false)
+			configuration, err := LoadClient(path)
 			if testCase.wantError != "" {
 				if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(testCase.wantError)) {
 					t.Fatalf("LoadClient() error = %v, want %q", err, testCase.wantError)
@@ -126,7 +126,7 @@ authentication:
 			}
 			writeTestConfiguration(t, serverPath, serverConfiguration)
 
-			configuration, err := LoadServer(serverPath, false)
+			configuration, err := LoadServer(serverPath)
 			if testCase.wantError != "" {
 				if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(testCase.wantError)) {
 					t.Fatalf("LoadServer() error = %v, want %q", err, testCase.wantError)
@@ -188,7 +188,7 @@ authentication:
   managed_clients_path: managed
 `)
 
-			configuration, err := LoadServer(serverPath, false)
+			configuration, err := LoadServer(serverPath)
 			if testCase.wantError != "" {
 				if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(testCase.wantError)) {
 					t.Fatalf("LoadServer() error = %v, want %q", err, testCase.wantError)

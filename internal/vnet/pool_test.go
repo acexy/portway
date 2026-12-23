@@ -207,3 +207,40 @@ func TestBlockedPoolDoesNotDelayIndependentPool(t *testing.T) {
 	}
 	fast.Close()
 }
+
+func TestPoolBrokerRechecksIdentityAfterAcknowledgement(t *testing.T) {
+	broker := NewPoolBroker()
+	defer broker.Close()
+	spec := PoolSpec{ClientID: "client", SessionID: "session", VirtualIP: "172.20.0.2",
+		PoolGeneration: 1, ChannelCount: 1, MTU: 1280, WriteTimeout: time.Second}
+	offers, err := broker.Prepare(spec, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+	binding := protocol.BindVNetChannel{ClientID: spec.ClientID, SessionID: spec.SessionID,
+		VirtualIP: spec.VirtualIP, PoolGeneration: spec.PoolGeneration, ChannelCount: 1, Ticket: offers[0].Ticket}
+	held, revoked := false, false
+	guard := func() (func(), error) {
+		if revoked {
+			return nil, net.ErrClosed
+		}
+		held = true
+		return func() { held = false }, nil
+	}
+	err = broker.BindGuarded(t.Context(), server, binding, authentication.Context{}, guard, func() error {
+		if held {
+			t.Fatal("acknowledgement performed under publication lock")
+		}
+		revoked = true
+		return nil
+	}, func(*Pool) { t.Fatal("revoked pool was published") })
+	if err != net.ErrClosed || held || !revoked {
+		t.Fatalf("unexpected guard result: %v", err)
+	}
+	if _, ok := broker.Active(spec.ClientID); ok {
+		t.Fatal("revoked pool retained")
+	}
+}

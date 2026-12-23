@@ -129,7 +129,8 @@ func TestBindingCloseCompletesAfterBindResponseFailure(t *testing.T) {
 	defer serverData.Close()
 	clientData.Close()
 	err = broker.Bind(context.Background(), serverData, protocol.BindLink{
-		ClientID: target.ClientID, SessionID: target.SessionID,
+		Direction: protocol.LinkDirectionProxy,
+		ClientID:  target.ClientID, SessionID: target.SessionID,
 		ProxyType: protocol.ProxyTypeUDP, BindingID: target.BindingID,
 		LinkID: offer.LinkID, Ticket: offer.Ticket,
 	}, authentication.Context{})

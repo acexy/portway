@@ -116,3 +116,18 @@ func TestUDPServerReservationTracksBindingLifetime(t *testing.T) {
 		}
 	}
 }
+
+func TestUDPPolicyChangeInvalidatesPreparedLimits(t *testing.T) {
+	configuration := config.DefaultUDPConfig()
+	registry, _ := udpLimitRegistry(t, &configuration)
+	transaction, rejection := registry.BeginSync("new", "session", control.NewWriter(io.Discard), authentication.Context{}, 10,
+		[]protocol.ForwardDeclaration{{Name: "udp", Type: protocol.ForwardTypeUDP, TargetIP: "127.0.0.1", TargetPort: 53}})
+	if rejection != nil {
+		t.Fatal(rejection)
+	}
+	configuration.AssociationIdleTimeout += time.Second
+	registry.ApplyPolicy(2, func(authentication.Context, protocol.ForwardDeclaration) bool { return false })
+	if transaction.Commit() {
+		t.Fatal("published obsolete UDP timeout")
+	}
+}

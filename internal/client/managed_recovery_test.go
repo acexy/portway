@@ -74,7 +74,7 @@ func TestManagedInitializationFailureRetainsNewResumeID(t *testing.T) {
 			if hello.ResumeSessionID != "old-session" {
 				return errors.New("missing recovery ID")
 			}
-			if err := protocol.WriteControl(serverSide, protocol.MessageServerHello, protocol.ServerHello{ClientID: "client", SessionID: "new-session", ManagementMode: protocol.ManagementModeManaged, Resumed: true, Capabilities: hello.Capabilities}); err != nil {
+			if err := protocol.WriteControl(serverSide, protocol.MessageServerHello, protocol.ServerHello{ClientID: "client", SessionID: "new-session", ManagementMode: protocol.ManagementModeManaged, Resumed: true, Capabilities: hello.Capabilities, ServerTimeUnixMS: time.Now().UnixMilli()}); err != nil {
 				return err
 			}
 			if err := protocol.WriteControl(serverSide, protocol.MessageManagedConfigPrepare, protocol.ManagedConfigPrepare{Revision: 1, Digest: digest, Proxies: proxies, Forwards: forwards}); err != nil {
@@ -144,7 +144,7 @@ func TestDeclaredInitializationFailureRetainsResumeIdentity(t *testing.T) {
 						serverDone <- err
 						return
 					}
-					if err := protocol.WriteControl(peer, protocol.MessageServerHello, protocol.ServerHello{ClientID: "client", SessionID: "new-session", ManagementMode: mode, Resumed: resumed, Capabilities: hello.Capabilities}); err != nil {
+					if err := protocol.WriteControl(peer, protocol.MessageServerHello, protocol.ServerHello{ClientID: "client", SessionID: "new-session", ManagementMode: mode, Resumed: resumed, Capabilities: hello.Capabilities, ServerTimeUnixMS: time.Now().UnixMilli()}); err != nil {
 						serverDone <- err
 						return
 					}
@@ -205,5 +205,36 @@ func TestControlSetupHonorsRecoveryAndParentDeadlines(t *testing.T) {
 				t.Fatalf("unexpected setup result: %v", err)
 			}
 		})
+	}
+}
+func TestHelloRejectsInvalidServerTime(t *testing.T) {
+	configuration := config.DefaultClient()
+	configuration.Authentication.ClientID = "client"
+	service := NewService(logging.New("test"), configuration)
+	for _, timestamp := range []int64{0, -1} {
+		client, server := net.Pipe()
+		if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			defer server.Close()
+			if _, err := protocol.ReadControl(server); err != nil {
+				done <- err
+				return
+			}
+			done <- protocol.WriteControl(server, protocol.MessageServerHello, protocol.ServerHello{
+				ClientID: "client", SessionID: "session", ManagementMode: protocol.ManagementModeManaged,
+				Capabilities: []protocol.Capability{protocol.CapabilityJSONControl}, ServerTimeUnixMS: timestamp,
+			})
+		}()
+		_, err := service.exchangeHello(client, "")
+		client.Close()
+		if sendErr := <-done; sendErr != nil {
+			t.Fatal(sendErr)
+		}
+		if !errors.Is(err, transport.ErrProtocol) {
+			t.Fatalf("server time %d: %v", timestamp, err)
+		}
 	}
 }

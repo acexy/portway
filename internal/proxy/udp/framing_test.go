@@ -2,9 +2,13 @@ package udp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
+
+	"github.com/acexy/portway/internal/protocol"
 )
 
 func TestDatagramReadDistinguishesBoundaryEOFFromTruncation(t *testing.T) {
@@ -184,4 +188,72 @@ func TestDatagramReaderValidatesBeforeGrowing(t *testing.T) {
 	if _, err := reader.Read(); !errors.Is(err, ErrInvalidFrame) || cap(reader.buffer) != 0 {
 		t.Fatal("invalid frame allocated storage")
 	}
+}
+
+// Reference implementations for the framing tests and comparative benchmarks.
+// DatagramWriter owns reusable framing storage for one sending goroutine.
+// It must not be shared by concurrent senders.
+type DatagramWriter struct {
+	writer  io.Writer
+	maxSize int
+	buffer  []byte
+}
+
+// NewDatagramWriter creates a writer with a bounded, reusable frame buffer.
+func NewDatagramWriter(writer io.Writer, maxSize int) *DatagramWriter {
+	return &DatagramWriter{writer: writer, maxSize: maxSize}
+}
+
+// Write preserves one datagram boundary and coalesces the header and payload.
+func (writer *DatagramWriter) Write(payload []byte) error {
+	if size := frameHeaderSize + len(payload); len(payload) <= writer.maxSize && size > cap(writer.buffer) {
+		writer.buffer = make([]byte, size)
+	}
+	return writeDatagramBuffer(writer.writer, payload, writer.maxSize, writer.buffer)
+}
+
+// ReadDatagram reads one length-prefixed UDP datagram.
+func ReadDatagram(reader io.Reader, maxSize int) ([]byte, error) {
+	var header [frameHeaderSize]byte
+	length, err := readDatagramLength(reader, maxSize, header[:])
+	if err != nil {
+		return nil, err
+	}
+	return readPayload(reader, make([]byte, length))
+}
+
+// ReadDatagramInto reads one length-prefixed UDP datagram into caller-owned storage.
+func ReadDatagramInto(reader io.Reader, buffer []byte, maxSize int) ([]byte, error) {
+	var header [frameHeaderSize]byte
+	length, err := readDatagramLength(reader, maxSize, header[:])
+	if err != nil {
+		return nil, err
+	}
+	if length > cap(buffer) {
+		return nil, fmt.Errorf(
+			"%w: payload length %d exceeds buffer capacity %d",
+			ErrInvalidFrame,
+			length,
+			cap(buffer),
+		)
+	}
+	return readPayload(reader, buffer[:length])
+}
+
+// WriteDatagram writes one length-prefixed UDP datagram.
+func WriteDatagram(writer io.Writer, payload []byte, maxSize int) error {
+	if len(payload) > maxSize {
+		return fmt.Errorf(
+			"%w: payload length %d exceeds %d",
+			ErrInvalidFrame,
+			len(payload),
+			maxSize,
+		)
+	}
+	var header [frameHeaderSize]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
+	if err := protocol.WriteFull(writer, header[:], io.ErrNoProgress); err != nil {
+		return err
+	}
+	return protocol.WriteFull(writer, payload, io.ErrNoProgress)
 }

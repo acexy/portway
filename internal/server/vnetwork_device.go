@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -76,9 +77,7 @@ func (runtime *serverVNetRuntime) migrateRuntimeDevice(
 		if startReader {
 			runtime.waitGroup.Go(func() { runtime.readDevice(device) })
 		}
-		for _, session := range sessions {
-			_ = runtime.assign(session.clientID, session.sessionID)
-		}
+		runtime.assignDeviceSessions(sessions)
 	})
 	return true
 }
@@ -131,9 +130,7 @@ func (runtime *serverVNetRuntime) prepareRuntimeDevice(configuration config.Virt
 		sessions := runtime.sessionSnapshotsLocked()
 		runtime.mutex.Unlock()
 		runtime.waitGroup.Go(func() { runtime.readDevice(device) })
-		for _, session := range sessions {
-			_ = runtime.assign(session.clientID, session.sessionID)
-		}
+		runtime.assignDeviceSessions(sessions)
 	})
 }
 
@@ -145,7 +142,7 @@ func (runtime *serverVNetRuntime) activateInstalledDevice(configuration config.V
 	ready := runtime.device != nil
 	runtime.mutex.RUnlock()
 	if ready {
-		return true
+		return false
 	}
 	status, err := system.InspectNetwork()
 	if err != nil || !status.Installed || status.CIDR != configuration.CIDR || status.LocalIP != configuration.ServerIP {
@@ -156,7 +153,7 @@ func (runtime *serverVNetRuntime) activateInstalledDevice(configuration config.V
 		return false
 	}
 	runtime.mutex.Lock()
-	if runtime.device != nil || !runtime.configuration.Enabled {
+	if runtime.context.Err() != nil || runtime.device != nil || !runtime.configuration.Enabled {
 		runtime.mutex.Unlock()
 		_ = device.Close()
 		return false
@@ -168,8 +165,10 @@ func (runtime *serverVNetRuntime) activateInstalledDevice(configuration config.V
 	}
 	runtime.device = device
 	runtime.prepareUserspaceTCPLocked(configuration)
+	sessions := runtime.sessionSnapshotsLocked()
 	runtime.mutex.Unlock()
 	runtime.waitGroup.Go(func() { runtime.readDevice(device) })
+	runtime.assignDeviceSessions(sessions)
 	return true
 }
 
@@ -185,16 +184,13 @@ func (runtime *serverVNetRuntime) reconcileDevice() {
 		}
 		runtime.mutex.RLock()
 		configuration := runtime.configuration
-		sessions := runtime.sessionSnapshotsLocked()
+		ready := runtime.device != nil
 		runtime.mutex.RUnlock()
-		if configuration.Enabled && runtime.deviceReady() {
+		if configuration.Enabled && ready {
 			delay = time.Second
 			continue
 		}
 		if configuration.Enabled && runtime.activateInstalledDevice(configuration) {
-			for _, session := range sessions {
-				_ = runtime.assign(session.clientID, session.sessionID)
-			}
 			delay = time.Second
 			continue
 		}
@@ -208,6 +204,20 @@ func (runtime *serverVNetRuntime) reconcileDevice() {
 			}
 		}
 	}
+}
+
+// Each registered session owns one bounded write. Join this batch before
+// another device iteration so a slow peer cannot block unrelated assignments.
+func (runtime *serverVNetRuntime) assignDeviceSessions(sessions []serverVNetSessionSnapshot) {
+	var notifications sync.WaitGroup
+	for _, session := range sessions {
+		notifications.Go(func() {
+			if err := runtime.assign(session.clientID, session.sessionID); err != nil && session.writer != nil {
+				_ = session.writer.Close()
+			}
+		})
+	}
+	notifications.Wait()
 }
 
 func (runtime *serverVNetRuntime) deviceReady() bool {

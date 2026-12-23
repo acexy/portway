@@ -41,6 +41,7 @@ func (reloadError restartRequiredError) Error() string {
 // It owns transport and public listeners, control sessions, configuration
 // publication, and the Proxy, Forward, and VNet runtimes.
 type Service struct {
+	rollouts              sync.WaitGroup
 	logger                *logging.Logger
 	configuration         *configurationManager
 	clientRegistry        *session.Registry
@@ -50,6 +51,7 @@ type Service struct {
 	transportServer       transport.Server
 	authenticationStore   *authentication.Store
 	authenticationBarrier sync.RWMutex
+	reloadMutex           sync.Mutex
 	managed               *managedCoordinator
 	httpsCertificates     *httpsCertificateManager
 	inboundAdmission      chan struct{}

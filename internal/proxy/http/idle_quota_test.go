@@ -55,7 +55,8 @@ func TestClientQuotaReclaimsIdleLinkAcrossDomains(t *testing.T) {
 		_ = client.SetDeadline(deadline)
 		go func() {
 			_ = broker.Bind(t.Context(), server, protocol.BindLink{
-				ClientID: "client", SessionID: "session", ProxyType: protocol.ProxyTypeHTTP,
+				Direction: protocol.LinkDirectionProxy,
+				ClientID:  "client", SessionID: "session", ProxyType: protocol.ProxyTypeHTTP,
 				BindingID: domain, LinkID: offer.LinkID, Ticket: offer.Ticket,
 			}, authentication.Context{})
 		}()

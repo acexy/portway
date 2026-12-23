@@ -138,7 +138,7 @@ func runVNetworkConfigure(arguments []string, stdout io.Writer, stderr io.Writer
 		_, _ = fmt.Fprintf(stderr, "portwayd vnetwork %s: at most one configuration file is allowed\n", operation)
 		return 2
 	}
-	configuration, err := config.LoadServer(path, false)
+	configuration, err := config.LoadServer(path)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "portwayd vnetwork %s: %v\n", operation, err)
 		return 1
@@ -240,7 +240,7 @@ func runServerCommand(
 
 	log := logging.New("server")
 
-	configuration, err := config.LoadServer(configPath, false)
+	configuration, err := config.LoadServer(configPath)
 	if err != nil {
 		log.Error("failed to load server configuration", err)
 		return 1

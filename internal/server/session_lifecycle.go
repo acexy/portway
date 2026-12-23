@@ -124,12 +124,14 @@ func (s *Service) handleDataConnection(
 	if err != nil {
 		return err
 	}
-	s.authenticationBarrier.RLock()
-	if !s.authenticationStore.IsCurrent(inbound.Authentication) {
-		s.authenticationBarrier.RUnlock()
-		return transport.ErrAuthentication
+	guard := func() (func(), error) {
+		s.authenticationBarrier.RLock()
+		if !s.authenticationStore.IsCurrent(inbound.Authentication) {
+			s.authenticationBarrier.RUnlock()
+			return nil, transport.ErrAuthentication
+		}
+		return s.authenticationBarrier.RUnlock, nil
 	}
-	s.authenticationBarrier.RUnlock()
 	if envelope.Type == protocol.MessageBindVNetChannel {
 		if inbound.Authentication.Mode != authentication.ModeManaged || s.vnetRuntime == nil {
 			return transport.ErrAuthentication
@@ -142,7 +144,7 @@ func (s *Service) handleDataConnection(
 			return transport.ErrAuthentication
 		}
 		return withClientConnectionContext(
-			s.vnetRuntime.bind(ctx, inbound, binding, releaseAdmission),
+			s.vnetRuntime.bind(ctx, inbound, binding, releaseAdmission, guard),
 			map[string]any{
 				"client_id":       binding.ClientID,
 				"session_id":      binding.SessionID,
@@ -169,12 +171,12 @@ func (s *Service) handleDataConnection(
 		return transport.ErrAuthentication
 	}
 	return withClientConnectionContext(
-		s.linkBroker.BindWithActivation(
+		s.linkBroker.BindGuarded(
 			ctx,
 			connection,
 			binding,
 			inbound.Authentication,
-			releaseAdmission,
+			releaseAdmission, guard,
 		),
 		map[string]any{
 			"client_id":  binding.ClientID,

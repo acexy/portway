@@ -11,12 +11,13 @@ import (
 // observed generation under the Registry publication barrier; Rollback only
 // discards the unpublished candidate. Both operations are idempotent.
 type SyncTransaction struct {
-	registry *Registry
-	session  sessionKey
-	next     *bindingSet
-	previous *bindingSet
-	results  []protocol.ForwardResult
-	retire   func()
+	registry  *Registry
+	session   sessionKey
+	next      *bindingSet
+	previous  *bindingSet
+	results   []protocol.ForwardResult
+	retire    func()
+	udpConfig *config.UDPConfig
 }
 
 // BeginSync validates and prepares a complete Forward generation without
@@ -75,7 +76,11 @@ func (registry *Registry) BeginSync(
 			Name: declaration.Name, Type: declaration.Type, BindingID: bindingID, Active: active,
 		}
 		if declaration.Type == protocol.ForwardTypeUDP {
-			result.UDP = config.ForwardUDPProtocolConfig(registry.udpConfig())
+			if transaction.udpConfig == nil {
+				configuration := registry.udpConfig()
+				transaction.udpConfig = &configuration
+			}
+			result.UDP = config.ForwardUDPProtocolConfig(*transaction.udpConfig)
 		}
 		transaction.results = append(transaction.results, result)
 	}
@@ -110,7 +115,8 @@ func (transaction *SyncTransaction) CommitWith(companion func() bool) bool {
 	}
 	registry := transaction.registry
 	registry.mutex.Lock()
-	if registry.closed || !transaction.matchesPreviousLocked() {
+	if registry.closed || !transaction.matchesPreviousLocked() ||
+		(transaction.udpConfig != nil && *transaction.udpConfig != registry.udpConfig()) {
 		transaction.registry = nil
 		registry.mutex.Unlock()
 		return false

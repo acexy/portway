@@ -12,6 +12,7 @@ import (
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
+	packetdata "github.com/acexy/portway/internal/vnet/packet"
 )
 
 // controlSession carries the authenticated scope of one control reader.
@@ -23,6 +24,7 @@ type controlSession struct {
 	authentication authentication.Context
 	applied        *appliedConfiguration
 	capabilities   []protocol.Capability
+	advertised     []protocol.Capability
 }
 
 func (s *Service) serveControlMessages(
@@ -47,6 +49,7 @@ func (s *Service) serveControlMessages(
 			return fmt.Errorf("clear initial configuration deadline: %w", err)
 		}
 		needsConfiguration = false
+		writer.Ready()
 		s.proxyRegistry.Activate(clientID, sessionID)
 		if onConfigurationApplied != nil {
 			onConfigurationApplied()
@@ -72,7 +75,7 @@ func (s *Service) serveControlMessages(
 			}
 		case protocol.MessageCloseSession:
 			return s.handleCloseSession(session, envelope)
-		case protocol.MessageVNetStatus, protocol.MessageVNetPeerStatus, protocol.MessageVNetPeerFlowOpen:
+		case protocol.MessageVNetStatus, protocol.MessageVNetPeerStatus, protocol.MessageVNetPeerFlowOpen, protocol.MessageVNetPeerFlowClose:
 			if err := s.handleVNetMessage(session, envelope); err != nil {
 				return false, err
 			}
@@ -223,13 +226,21 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 		if err := s.vnetRuntime.peerStatus(clientID, sessionID, status); err != nil {
 			return fmt.Errorf("update VNet peer status: %w", err)
 		}
-	case protocol.MessageVNetPeerFlowOpen:
+	case protocol.MessageVNetPeerFlowOpen, protocol.MessageVNetPeerFlowClose:
 
-		var flow protocol.VNetPeerFlowOpen
+		var flow protocol.VNetPeerFlow
 		if err := protocol.DecodePayload(envelope, &flow); err != nil {
 			return err
 		}
-		if err := s.vnetRuntime.openPeerFlow(clientID, sessionID, flow); err != nil {
+		metadata := packetdata.Flow{Protocol: flow.Protocol, TCPFlags: flow.TCPFlags}
+		if envelope.Type == protocol.MessageVNetPeerFlowClose {
+			if !metadata.IsTCPReset() || flow.TCPFlags != packetdata.TCPResetFlag {
+				return errors.New("invalid VNet peer flow reset")
+			}
+		} else if !metadata.IsTCPStart() && !(flow.Protocol == packetdata.ProtocolUDP && flow.TCPFlags == 0) {
+			return errors.New("invalid VNet peer flow registration")
+		}
+		if err := s.vnetRuntime.updatePeerFlow(clientID, sessionID, flow); err != nil {
 			s.vnetRuntime.failPeerPair(clientID, flow.PeerClientID, flow.PeerGeneration, "flow_rejected")
 		}
 
@@ -248,7 +259,16 @@ func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.E
 		if s.forwardRegistry == nil {
 			return errors.New("Forward Registry is unavailable")
 		}
+		capability := protocol.CapabilityTCPForward
+		if request.Type == protocol.ForwardTypeUDP {
+			capability = protocol.CapabilityUDPForward
+		}
+		if !coll.SliceContains(session.capabilities, capability) {
+			return errors.New("Forward request without negotiated capability")
+		}
+		s.authenticationBarrier.RLock()
 		offer := s.forwardRegistry.Offer(clientID, sessionID, request)
+		s.authenticationBarrier.RUnlock()
 		if err := writer.Write(protocol.MessageForwardLinkOffer, offer); err != nil {
 			return err
 		}

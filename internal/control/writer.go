@@ -15,10 +15,11 @@ const writeTimeout = 5 * time.Second
 
 // Writer serializes control messages written by concurrent owners.
 type Writer struct {
-	ordinary chan struct{}
-	gate     chan struct{}
-	writer   io.Writer
-	logger   *logging.Logger
+	initialized chan struct{}
+	ordinary    chan struct{}
+	gate        chan struct{}
+	writer      io.Writer
+	logger      *logging.Logger
 }
 
 // NewWriter creates a control-plane writer.
@@ -31,6 +32,20 @@ func NewSessionWriter(connection io.Writer, logger *logging.Logger) *Writer {
 	writer := NewWriter(connection)
 	writer.logger = logger
 	return writer
+}
+
+// NewInitializingWriter fences asynchronous notifications until the first
+// configuration response is on the wire. Only the handshake owner calls Ready.
+func NewInitializingWriter(connection io.Writer, logger *logging.Logger) *Writer {
+	writer := NewSessionWriter(connection, logger)
+	writer.initialized = make(chan struct{})
+	return writer
+}
+
+func (writer *Writer) Ready() {
+	if writer.initialized != nil {
+		close(writer.initialized)
+	}
 }
 
 // Write sends one control message.
@@ -54,6 +69,20 @@ func (writer *Writer) WriteRequest(messageType protocol.MessageType, requestID s
 // WriteUntil bounds both serialization admission and network I/O. A timeout
 // closes the stream so no writer can continue on an unhealthy control session.
 func (writer *Writer) WriteUntil(deadline time.Time, messageType protocol.MessageType, payload any) error {
+	if writer.initialized != nil {
+		select {
+		case <-writer.initialized:
+		default:
+			timer := time.NewTimer(time.Until(deadline))
+			defer timer.Stop()
+			select {
+			case <-writer.initialized:
+			case <-timer.C:
+				_ = writer.Close()
+				return os.ErrDeadlineExceeded
+			}
+		}
+	}
 	return writer.writeUntil(deadline, messageType, "", payload)
 }
 

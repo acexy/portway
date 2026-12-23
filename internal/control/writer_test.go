@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/protocol"
@@ -155,4 +156,33 @@ func TestHeartbeatOvertakesEncodingWithoutInterleaving(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func TestInitializingWriterOrdersNotificationsAfterCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, client := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		writer := NewInitializingWriter(server, nil)
+		done := make(chan error, 2)
+		go func() {
+			done <- writer.WriteUntil(time.Now().Add(time.Second), protocol.MessageForwardBindingActivated, protocol.ForwardBindingActivated{})
+		}()
+		synctest.Wait()
+		go func() {
+			done <- writer.Write(protocol.MessageManagedConfigCommitted, protocol.ManagedConfigStatus{})
+			writer.Ready()
+		}()
+		for _, expected := range []protocol.MessageType{protocol.MessageManagedConfigCommitted, protocol.MessageForwardBindingActivated} {
+			frame, err := protocol.ReadControl(client)
+			if err != nil || frame.Type != expected {
+				t.Fatalf("expected %s, got %s: %v", expected, frame.Type, err)
+			}
+		}
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }

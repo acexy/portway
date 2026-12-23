@@ -61,18 +61,19 @@ func validateServer(configuration ServerConfig) error {
 	listenerAddresses := []struct {
 		field   string
 		address string
+		udp     bool
 	}{
-		{"transport.listen_address", configuration.Transport.ListenAddress},
-		{"proxies.http.listen_address", configuration.Proxies.HTTP.ListenAddress},
-		{"proxies.https.listen_address", configuration.Proxies.HTTPS.ListenAddress},
-		{"operations.listen_address", configuration.Operations.ListenAddress},
+		{"transport.listen_address", configuration.Transport.ListenAddress, configuration.Transport.Type == transport.TypeQUIC},
+		{"proxies.http.listen_address", configuration.Proxies.HTTP.ListenAddress, false},
+		{"proxies.https.listen_address", configuration.Proxies.HTTPS.ListenAddress, false},
+		{"operations.listen_address", configuration.Operations.ListenAddress, false},
 	}
 	for index, listener := range listenerAddresses {
 		if listener.address == "" {
 			continue
 		}
 		for _, previous := range listenerAddresses[:index] {
-			if previous.address != "" && listener.address == previous.address {
+			if listener.udp == previous.udp && listener.address == previous.address {
 				return fmt.Errorf("%s must differ from %s", listener.field, previous.field)
 			}
 		}

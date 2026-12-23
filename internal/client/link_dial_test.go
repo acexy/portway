@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/acexy/portway/internal/config"
+	"github.com/acexy/portway/internal/control"
+	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
 )
@@ -89,5 +91,46 @@ func TestProxyDialClosesLateTransportAfterLocalFailure(t *testing.T) {
 	}
 	if _, err := peer.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatalf("late stream not closed: %v", err)
+	}
+}
+
+func TestProxyExpiryCancelsBlockedStreamOpening(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	session := forwardTestSession{open: func(ctx context.Context) (transport.Stream, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	manager := newLinkManager(t.Context(), logging.New("test"), "client", []config.ProxyConfig{{
+		Name: "db", Type: protocol.ProxyTypeTCP, Local: config.EndpointConfig{IP: "127.0.0.1", Port: uint16(listener.Addr().(*net.TCPAddr).Port)},
+	}}, "session", control.NewWriter(io.Discard), session)
+	defer manager.close()
+	manager.open(protocol.OpenLink{LinkID: "link", ProxyName: "db", ProxyType: protocol.ProxyTypeTCP, ExpiresAtUnixMS: time.Now().Add(150 * time.Millisecond).UnixMilli()})
+	done := make(chan struct{})
+	go func() { manager.waitGroup.Wait(); close(done) }()
+	select {
+	case <-done:
+		if len(manager.links) != 0 {
+			t.Fatal("link retained after expiry")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream wait outlived ticket")
+	}
+}
+
+func TestLocalExpiryUsesServerClock(t *testing.T) {
+	for _, skew := range []time.Duration{-time.Hour, time.Hour} {
+		now := time.Now()
+		session := controlSession{helloReceived: now, hello: protocol.ServerHello{ServerTimeUnixMS: now.Add(skew).UnixMilli()}}
+		for _, lifetime := range []time.Duration{-time.Second, time.Second, time.Hour} {
+			got := session.localExpiry(now.Add(skew+lifetime).UnixMilli(), 10*time.Second)
+			want := now.Add(min(lifetime, 10*time.Second)).UnixMilli()
+			if delta := got - want; delta < -2 || delta > 100 {
+				t.Fatalf("skew %s: delta %d", skew, delta)
+			}
+		}
 	}
 }

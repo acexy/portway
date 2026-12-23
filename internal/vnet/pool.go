@@ -135,14 +135,33 @@ func (broker *PoolBroker) Bind(
 	onBound func() error,
 	onActive func(*Pool),
 ) error {
+	return broker.BindGuarded(ctx, connection, binding, authenticationContext, nil, onBound, onActive)
+}
+
+// BindGuarded validates both the provisional claim and the final publication.
+// A revocation may have completed while the acknowledgement was in flight.
+func (broker *PoolBroker) BindGuarded(
+	ctx context.Context,
+	connection net.Conn,
+	binding protocol.BindVNetChannel,
+	authenticationContext authentication.Context,
+	guard authentication.BindingGuard,
+	onBound func() error,
+	onActive func(*Pool),
+) error {
 	ticket, err := base64.RawURLEncoding.DecodeString(binding.Ticket)
 	if err != nil || len(ticket) != vnetChannelTicketBytes {
 		return errors.New("invalid VNet channel ticket")
 	}
 	digest := sha256.Sum256(ticket)
+	release, err := guard.Enter()
+	if err != nil {
+		return err
+	}
 	broker.mutex.Lock()
 	if broker.closed {
 		broker.mutex.Unlock()
+		release()
 		return errors.New("VNet pool broker is closed")
 	}
 	pending := broker.pending[binding.ClientID]
@@ -150,15 +169,18 @@ func (broker *PoolBroker) Bind(
 		!bindingMatchesPool(binding, pending.spec, authenticationContext) ||
 		int(binding.ChannelIndex) >= len(pending.channels) {
 		broker.mutex.Unlock()
+		release()
 		return errors.New("invalid VNet channel binding")
 	}
 	channel := &pending.channels[binding.ChannelIndex]
 	if channel.connection != nil || subtle.ConstantTimeCompare(digest[:], channel.ticketDigest[:]) != 1 {
 		broker.mutex.Unlock()
+		release()
 		return errors.New("invalid VNet channel binding")
 	}
 	channel.connection = connection
 	broker.mutex.Unlock()
+	release()
 	// Claim the ticket before I/O, but never expose an unacknowledged channel.
 	stopCancellation := context.AfterFunc(ctx, func() {
 		broker.RemoveGeneration(binding.ClientID, binding.SessionID, binding.PoolGeneration)
@@ -170,9 +192,15 @@ func (broker *PoolBroker) Bind(
 			return err
 		}
 	}
+	release, err = guard.Enter()
+	if err != nil {
+		broker.RemoveGeneration(binding.ClientID, binding.SessionID, binding.PoolGeneration)
+		return err
+	}
 	broker.mutex.Lock()
 	if broker.pending[binding.ClientID] != pending || ctx.Err() != nil || !time.Now().Before(pending.expiresAt) {
 		broker.mutex.Unlock()
+		release()
 		broker.RemoveGeneration(binding.ClientID, binding.SessionID, binding.PoolGeneration)
 		return net.ErrClosed
 	}
@@ -192,6 +220,7 @@ func (broker *PoolBroker) Bind(
 	}
 	done := pending.done
 	broker.mutex.Unlock()
+	release()
 	if previous != nil {
 		previous.Close()
 	}

@@ -271,16 +271,30 @@ func (manager *Registry) handleMirrorDatagram(
 		manager.mutex.Unlock()
 		return
 	}
-	bindings := make([]*udpProxyBinding, 0, len(group.udpMembers))
-	for _, binding := range group.udpMembers {
+	// Membership is bounded by configuration validation. Snapshot onto the
+	// stack and dispatch outside the registry lock, primary first.
+	var members [config.MaxProxyMirrorMembers]*udpProxyBinding
+	bindings := members[:0]
+	add := func(clientID string) {
+		binding := group.udpMembers[clientID]
+		if binding == nil {
+			return
+		}
 		state := manager.clients[binding.clientID]
 		if state != nil && state.active && state.sessionID == binding.sessionID &&
 			state.udpProxies[binding.declaration.Name] == binding {
 			bindings = append(bindings, binding)
 		}
 	}
+	primary := group.configuration.PrimaryClientID
+	add(primary)
+	for _, clientID := range group.configuration.ClientIDs {
+		if clientID != primary {
+			add(clientID)
+		}
+	}
 	manager.mutex.Unlock()
 	for _, binding := range bindings {
-		binding.runtime.HandleDatagram(source, payload)
+		binding.runtime.HandleMirrorDatagram(source, payload)
 	}
 }

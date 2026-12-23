@@ -107,9 +107,6 @@ func darwinInterfaceRemoved(index int) (bool, error) {
 }
 
 func configureDarwinDevice(ctx context.Context, spec NetworkSpec) (Device, error) {
-	if err := cleanupDarwinLegacyManifest(); err != nil {
-		return nil, err
-	}
 	if err := waitForNetworkConflicts(ctx, func(context.Context) error {
 		routes, err := darwinNetworkRoutes()
 		if err != nil {
@@ -260,23 +257,6 @@ func writeDarwinAuthorizationNotice(writer io.Writer, message string, color stri
 		return
 	}
 	_, _ = fmt.Fprintln(writer, message)
-}
-
-func cleanupDarwinLegacyManifest() error {
-	manifest, err := readManifest()
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if _, err := net.InterfaceByName(manifest.PlatformInterface); err == nil {
-		return fmt.Errorf("%w: recorded macOS utun is still active", ErrForeignResource)
-	}
-	if err := os.Remove(manifestPath()); err != nil {
-		return fmt.Errorf("remove legacy macOS VNet ownership manifest: %w", err)
-	}
-	return nil
 }
 
 func receiveDarwinDevice(connection *net.UnixConn, nonce string) (Device, error) {

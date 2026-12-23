@@ -25,7 +25,7 @@ func EnsureClientID(configuration *ClientConfig) (string, bool, error) {
 	return clientID, true, nil
 }
 
-// DefaultClient returns the client configuration used when no file exists.
+// DefaultClient returns the client defaults applied before decoding a configuration file.
 func DefaultClient() ClientConfig {
 	return ClientConfig{
 		Transport: ClientTransportConfig{
@@ -36,7 +36,7 @@ func DefaultClient() ClientConfig {
 	}
 }
 
-// DefaultServer returns the server configuration used when no file exists.
+// DefaultServer returns the server defaults applied before decoding a configuration file.
 func DefaultServer() ServerConfig {
 	return ServerConfig{
 		Transport: ServerTransportConfig{

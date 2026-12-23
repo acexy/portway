@@ -3,6 +3,7 @@ package server
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/control"
@@ -10,13 +11,18 @@ import (
 )
 
 type managedSession struct {
-	sessionID      string
-	connection     net.Conn
-	writer         *control.Writer
-	prepared       chan protocol.ManagedConfigStatus
-	applied        chan protocol.ManagedConfigStatus
-	mutex          sync.Mutex
-	authentication authentication.Context
+	capabilities      []protocol.Capability
+	advertised        []protocol.Capability
+	effectiveRevision atomic.Uint64
+	rolling           atomic.Bool
+	done              chan struct{}
+	sessionID         string
+	connection        net.Conn
+	writer            *control.Writer
+	prepared          chan protocol.ManagedConfigStatus
+	applied           chan protocol.ManagedConfigStatus
+	mutex             sync.Mutex
+	authentication    authentication.Context
 }
 
 // managedCoordinator owns the online managed-session index and status delivery.
@@ -34,6 +40,9 @@ func (coordinator *managedCoordinator) register(
 	session *managedSession,
 ) {
 	coordinator.mutex.Lock()
+	if previous := coordinator.sessions[clientID]; previous != nil && previous != session {
+		close(previous.done)
+	}
 	coordinator.sessions[clientID] = session
 	coordinator.mutex.Unlock()
 }
@@ -43,6 +52,7 @@ func (coordinator *managedCoordinator) unregister(clientID string, sessionID str
 	current := coordinator.sessions[clientID]
 	if current != nil && current.sessionID == sessionID {
 		delete(coordinator.sessions, clientID)
+		close(current.done)
 	}
 	coordinator.mutex.Unlock()
 }

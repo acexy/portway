@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -62,7 +63,7 @@ authentication:
   managed_clients_path: managed
 `)
 
-	configuration, err := LoadServer(serverPath, false)
+	configuration, err := LoadServer(serverPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +137,7 @@ authentication:
   managed_clients_path: managed
 `)
 
-	if _, err := LoadServer(serverPath, false); err == nil ||
+	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "requires the public HTTP listener") {
 		t.Fatalf("managed unavailable scheme error = %v", err)
 	}
@@ -179,7 +180,7 @@ authentication:
   managed_clients_path: managed
 `)
 
-	_, err := LoadServer(serverPath, false)
+	_, err := LoadServer(serverPath)
 	if err == nil || !strings.Contains(err.Error(), "globally unique") {
 		t.Fatalf("expected duplicate Token rejection, got %v", err)
 	}
@@ -216,7 +217,7 @@ authentication:
   managed_clients_path: managed
 `)
 
-	_, err := LoadServer(serverPath, false)
+	_, err := LoadServer(serverPath)
 	if err == nil || !strings.Contains(err.Error(), "both governed and managed") {
 		t.Fatalf("expected duplicate ClientID rejection, got %v", err)
 	}
@@ -229,7 +230,7 @@ authentication:
   token: removed-server-token-field-with-at-least-32-bytes
 `)
 
-	if _, err := LoadServer(serverPath, false); err == nil {
+	if _, err := LoadServer(serverPath); err == nil {
 		t.Fatal("expected removed authentication.token field to be rejected")
 	}
 }
@@ -332,7 +333,7 @@ configuration:
         port: 22022
 `)
 
-	clients, err := loadManagedClients(directory)
+	clients, err := loadManagedClients(directory, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,7 +354,7 @@ configuration:
   proxies: []
 `)
 
-	clients, err := loadManagedClients(directory)
+	clients, err := loadManagedClients(directory, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +463,7 @@ authentication:
   managed_clients_path: managed
 `)
 
-	if _, err := LoadServer(serverPath, false); err == nil ||
+	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "managed TCP remote port") {
 		t.Fatalf("expected startup managed binding conflict rejection, got %v", err)
 	}
@@ -544,7 +545,7 @@ authentication:
   token: cG9ydHdheS10ZXN0LWdvdmVybmVkLXRva2VuLTAwMDE
 `)
 
-	clients, err := loadGovernedClients(directory)
+	clients, err := loadGovernedClients(directory, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +588,7 @@ permissions:
       %s: %d
 `, test.field, test.value))
 
-			if _, err := loadGovernedClients(directory); err == nil ||
+			if _, err := loadGovernedClients(directory, nil); err == nil ||
 				!strings.Contains(err.Error(), test.field) {
 				t.Fatalf("expected %s rejection, got %v", test.field, err)
 			}
@@ -648,7 +649,7 @@ authentication:
   managed_clients_path: managed
 `)
 
-	if _, err := LoadServer(serverPath, false); err == nil ||
+	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "at most 128") {
 		t.Fatalf("expected managed startup hard limit rejection, got %v", err)
 	}
@@ -672,7 +673,7 @@ authentication:
   token: cG9ydHdheS10ZXN0LWdvdmVybmVkLXRva2VuLTAwMDE
 permissions: {}
 `)
-	configuration, err := LoadServer(serverPath, false)
+	configuration, err := LoadServer(serverPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,7 +720,7 @@ func TestAuthenticationFilesRejectsDirectoryTotalSizeLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := authenticationFiles(directory); err == nil ||
+	if err := scanAuthenticationFiles(directory, nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "total bytes") {
 		t.Fatalf("expected authentication directory total size rejection, got %v", err)
 	}
@@ -731,7 +732,7 @@ func TestAuthenticationFilesRejectsDirectorySymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := authenticationFiles(link); err == nil ||
+	if err := scanAuthenticationFiles(link, nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "without symbolic links") {
 		t.Fatalf("expected authentication directory symlink rejection, got %v", err)
 	}
@@ -745,7 +746,7 @@ func TestReadAuthenticationFileRejectsSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readAuthenticationFile(link); err == nil ||
+	if err := scanAuthenticationFiles(directory, nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "without symbolic links") {
 		t.Fatalf("expected authentication file symlink rejection, got %v", err)
 	}
@@ -764,7 +765,7 @@ func TestReadAuthenticationFileEnforcesReadLimit(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readAuthenticationFile(path); err == nil ||
+	if err := scanAuthenticationFiles(filepath.Dir(path), nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected authentication file size rejection, got %v", err)
 	}
@@ -774,5 +775,65 @@ func writeTestConfiguration(t *testing.T, path string, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(strings.TrimSpace(content)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSourceDigestTracksDecodedBytesAcrossReplacement(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.yaml")
+	writeTestConfiguration(t, path, "log_level: info\n")
+	candidate := newSourceDigest(path, []byte("log_level: debug\n"))
+	configuration := ServerConfig{SourcePath: path, SourceDigest: hex.EncodeToString(candidate.Sum(nil))}
+	unchanged, err := ServerSourcesUnchanged(configuration)
+	if err != nil || unchanged {
+		t.Fatalf("incorrect main file match: %v, %v", unchanged, err)
+	}
+
+	// Restore the original file from inside the decoder, between the two passes.
+	writeTestConfiguration(t, path, "log_level: debug\n")
+	digest := newSourceDigest("", nil)
+	err = scanAuthenticationFiles(directory, digest, func(file string, data []byte) error {
+		writeTestConfiguration(t, file, "log_level: info\n")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configuration = ServerConfig{Authentication: ServerAuthenticationConfig{GovernedClientsPath: directory}, SourceDigest: hex.EncodeToString(digest.Sum(nil))}
+	if unchanged, err := ServerSourcesUnchanged(configuration); err != nil || unchanged {
+		t.Fatalf("incorrect directory match: %v, %v", unchanged, err)
+	}
+}
+func TestAuthenticationScanRejectsReplacementAfterEnumeration(t *testing.T) {
+	directory := t.TempDir()
+	for _, name := range []string{"b.yaml", "a.yaml", "replacement.tmp"} {
+		writeTestConfiguration(t, filepath.Join(directory, name), "log_level: info")
+	}
+	var decoded []string
+	err := scanAuthenticationFiles(directory, nil, func(path string, _ []byte) error {
+		decoded = append(decoded, filepath.Base(path))
+		return os.Rename(filepath.Join(directory, "replacement.tmp"), filepath.Join(directory, "b.yaml"))
+	})
+	if err == nil || !strings.Contains(err.Error(), "changed while opening") || strings.Join(decoded, ",") != "a.yaml" {
+		t.Fatalf("decoded=%v, error=%v", decoded, err)
+	}
+}
+func TestAuthenticationScanAcrossDirectoryBatches(t *testing.T) {
+	directory := t.TempDir()
+	const count = 131
+	for i := count - 1; i >= 0; i-- {
+		writeTestConfiguration(t, filepath.Join(directory, fmt.Sprintf("%03d.yaml", i)), "log_level: info")
+	}
+	writeTestConfiguration(t, filepath.Join(directory, "ignore.tmp"), "ignored")
+	decoded := 0
+	err := scanAuthenticationFiles(directory, nil, func(path string, _ []byte) error {
+		if filepath.Base(path) != fmt.Sprintf("%03d.yaml", decoded) {
+			return fmt.Errorf("unexpected file %q at index %d", path, decoded)
+		}
+		decoded++
+		return nil
+	})
+	if err != nil || decoded != count {
+		t.Fatalf("decoded %d of %d files: %v", decoded, count, err)
 	}
 }

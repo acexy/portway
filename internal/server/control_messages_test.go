@@ -263,7 +263,8 @@ func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
 	go func() {
 		defer data.Close()
 		_ = service.linkBroker.Bind(t.Context(), data, protocol.BindLink{
-			ClientID: "client", SessionID: "session", LinkID: offer.LinkID,
+			Direction: protocol.LinkDirectionProxy,
+			ClientID:  "client", SessionID: "session", LinkID: offer.LinkID,
 			Ticket: offer.Ticket, BindingID: offer.BindingID, ProxyType: protocol.ProxyTypeTCP,
 		}, auth)
 	}()

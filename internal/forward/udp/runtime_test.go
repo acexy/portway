@@ -143,7 +143,7 @@ func TestForwardClientCancellationReachesResponseWriter(t *testing.T) {
 			}, 64, time.Minute)
 	}()
 	_ = peer.SetWriteDeadline(time.Now().Add(time.Second))
-	if err := proxyudp.NewDatagramWriter(peer, 64).Write([]byte("reply")); err != nil {
+	if _, err := peer.Write([]byte("\x00\x00\x00\x05reply")); err != nil {
 		t.Fatal(err)
 	}
 	select {

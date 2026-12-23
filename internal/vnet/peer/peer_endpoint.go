@@ -55,6 +55,7 @@ func PeerUDPAddress(address string, wildcard bool) (string, error) {
 }
 
 type peerOfferState struct {
+	flowWrites          sync.Mutex
 	offer               protocol.VNetPeerOffer
 	secret              []byte
 	connection          *quicgo.Conn
@@ -66,6 +67,7 @@ type peerOfferState struct {
 }
 
 type peerFlowRoute struct {
+	instance   uint64
 	direct     bool
 	generation uint64
 	expiresAt  time.Time
@@ -93,6 +95,7 @@ type PeerEndpoint struct {
 	openFlow    func(uint64, string, packetdata.Flow) error
 
 	mutex            sync.Mutex
+	nextFlow         uint64
 	admission        flowcontrol.Admission
 	capacityRejected uint64
 	rateRejected     uint64

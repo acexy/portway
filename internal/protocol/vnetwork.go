@@ -170,8 +170,8 @@ type VNetPeerRevoke struct {
 	Reason         string `json:"reason"`
 }
 
-// VNetPeerFlowOpen registers or renews the original first-packet metadata of a direct flow.
-type VNetPeerFlowOpen struct {
+// VNetPeerFlow identifies the initiating tuple for registration, renewal and reset.
+type VNetPeerFlow struct {
 	PeerGeneration  uint64 `json:"peer_generation"`
 	PeerClientID    string `json:"peer_client_id"`
 	Protocol        uint8  `json:"protocol"`

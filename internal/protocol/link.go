@@ -62,7 +62,7 @@ type BindLink struct {
 	ProxyType ProxyType     `json:"proxy_type"`
 	BindingID string        `json:"binding_id"`
 	Ticket    string        `json:"ticket"`
-	Direction LinkDirection `json:"direction,omitempty"`
+	Direction LinkDirection `json:"direction"`
 }
 
 // BindResult confirms or rejects a RoleData binding.

@@ -61,15 +61,17 @@ type StreamHandler func(context.Context, string, net.Conn) error
 type StreamHandlerFactory func(context.Context) (StreamHandler, func(), error)
 
 type brokerPendingLink struct {
-	target         Target
-	linkID         string
-	ticketDigest   [sha256.Size]byte
-	expiresAt      time.Time
-	timer          *time.Timer
-	onCancel       func(string)
-	ready          chan linkOpenResult
-	handler        func(context.Context, string, net.Conn) error
-	handlerFactory StreamHandlerFactory
+	target          Target
+	linkID          string
+	ticketDigest    [sha256.Size]byte
+	expiresAt       time.Time
+	timer           *time.Timer
+	writingOpen     bool
+	cancelAfterOpen bool
+	onCancel        func(string)
+	ready           chan linkOpenResult
+	handler         func(context.Context, string, net.Conn) error
+	handlerFactory  StreamHandlerFactory
 }
 
 type brokerActiveLink struct {
@@ -169,6 +171,7 @@ func (broker *Broker) ServeStreamAsync(
 		<-broker.sendSlots
 		broker.sendWaitGroup.Done()
 	}
+	target.Direction = protocol.LinkDirectionProxy
 	offer, err := broker.createPending(target, onCancel, nil, handler, nil)
 	if err != nil {
 		releaseSend()
@@ -176,9 +179,7 @@ func (broker *Broker) ServeStreamAsync(
 	}
 	go func() {
 		defer releaseSend()
-		if err := target.Writer.Write(protocol.MessageOpenLink, offer); err != nil {
-			broker.cancel(offer.LinkID, false, err)
-		}
+		_ = broker.sendOpen(offer)
 	}()
 	return offer.LinkID, nil
 }
@@ -238,15 +239,37 @@ func (broker *Broker) request(
 	ready chan linkOpenResult,
 	handler func(context.Context, string, net.Conn) error,
 ) (string, error) {
+	target.Direction = protocol.LinkDirectionProxy
 	offer, err := broker.createPending(target, onCancel, ready, handler, nil)
 	if err != nil {
 		return "", err
 	}
-	if err := target.Writer.Write(protocol.MessageOpenLink, offer); err != nil {
-		broker.cancel(offer.LinkID, false, err)
-		return offer.LinkID, err
+	return offer.LinkID, broker.sendOpen(offer)
+}
+
+// The open sender owns any cancellation that races its write. This keeps the
+// two frames ordered without blocking retirement or taking a second send slot.
+func (broker *Broker) sendOpen(offer protocol.OpenLink) error {
+	broker.mutex.Lock()
+	pending := broker.pending[offer.LinkID]
+	if pending == nil {
+		broker.mutex.Unlock()
+		return context.Canceled
 	}
-	return offer.LinkID, nil
+	pending.writingOpen = true
+	broker.mutex.Unlock()
+
+	err := pending.target.Writer.Write(protocol.MessageOpenLink, offer)
+	broker.mutex.Lock()
+	pending.writingOpen = false
+	notify := pending.cancelAfterOpen && !broker.closed
+	broker.mutex.Unlock()
+	if err != nil {
+		broker.cancel(offer.LinkID, false, err)
+	} else if notify {
+		broker.notifyCancellation(pending.target, offer.LinkID)
+	}
+	return err
 }
 
 // SetIdleReclaimer installs the process HTTP pool owner. Reclamation never
@@ -354,17 +377,33 @@ func (broker *Broker) BindWithActivation(
 	authenticationContext authentication.Context,
 	onActivated func(),
 ) error {
+	return broker.BindGuarded(ctx, connection, binding, authenticationContext, onActivated, nil)
+}
+
+// BindGuarded releases the publication barrier before any I/O or callbacks.
+func (broker *Broker) BindGuarded(
+	ctx context.Context,
+	connection net.Conn,
+	binding protocol.BindLink,
+	authenticationContext authentication.Context,
+	onActivated func(),
+	guard authentication.BindingGuard,
+) error {
 	ticket, err := base64.RawURLEncoding.DecodeString(binding.Ticket)
 	if err != nil || len(ticket) != 32 {
 		return broker.rejectBinding(connection, binding.LinkID, protocol.LinkErrorInvalidBinding)
 	}
 	digest := sha256.Sum256(ticket)
-
+	release, err := guard.Enter()
+	if err != nil {
+		return err
+	}
 	broker.mutex.Lock()
 	pending := broker.pending[binding.LinkID]
 	if pending != nil && !time.Now().Before(pending.expiresAt) {
 		broker.removePendingLocked(pending)
 		broker.mutex.Unlock()
+		release()
 		pending.finishCancellation(context.DeadlineExceeded)
 		return broker.rejectBinding(connection, binding.LinkID, protocol.LinkErrorInvalidBinding)
 	}
@@ -374,10 +413,11 @@ func (broker *Broker) BindWithActivation(
 		pending.target.TrafficType != TrafficType(binding.ProxyType) ||
 		pending.target.BindingID != binding.BindingID ||
 		pending.target.Authentication != authenticationContext ||
-		normalizeLinkDirection(pending.target.Direction) !=
-			normalizeLinkDirection(binding.Direction) ||
+		(binding.Direction != protocol.LinkDirectionProxy && binding.Direction != protocol.LinkDirectionForward) ||
+		pending.target.Direction != binding.Direction ||
 		subtle.ConstantTimeCompare(digest[:], pending.ticketDigest[:]) != 1 {
 		broker.mutex.Unlock()
+		release()
 		return broker.rejectBinding(connection, binding.LinkID, protocol.LinkErrorInvalidBinding)
 	}
 	broker.removePendingLocked(pending)
@@ -396,6 +436,7 @@ func (broker *Broker) BindWithActivation(
 	}
 	broker.incrementActiveLocked(pending.target)
 	broker.mutex.Unlock()
+	release()
 	if pending.ready == nil {
 		defer broker.finish(binding.LinkID)
 	}
@@ -467,13 +508,6 @@ func (broker *Broker) BindWithActivation(
 	return err
 }
 
-func normalizeLinkDirection(direction protocol.LinkDirection) protocol.LinkDirection {
-	if direction == "" {
-		return protocol.LinkDirectionProxy
-	}
-	return direction
-}
-
 func (broker *Broker) rejectBinding(
 	connection net.Conn,
 	linkID string,
@@ -498,7 +532,7 @@ func (broker *Broker) cancel(linkID string, notify bool, err error) {
 	broker.mutex.Unlock()
 	pending.finishCancellation(err)
 	if notify {
-		broker.notifyCancellation(pending.target, linkID)
+		broker.queueCancellation(pending)
 	}
 }
 
@@ -526,14 +560,14 @@ func (broker *Broker) cancelMatching(linkID string, err error, allowed func(Targ
 	broker.removePendingLocked(pending)
 	broker.mutex.Unlock()
 	pending.finishCancellation(err)
-	broker.notifyCancellation(pending.target, linkID)
+	broker.queueCancellation(pending)
 }
 
 func (broker *Broker) notifyCancellation(target Target, linkID string) {
 	if target.Writer == nil {
 		return
 	}
-	if normalizeLinkDirection(target.Direction) == protocol.LinkDirectionForward {
+	if target.Direction == protocol.LinkDirectionForward {
 		_ = target.Writer.Write(
 			protocol.MessageCancelForwardLink,
 			protocol.CancelForwardLink{LinkID: linkID},
@@ -571,23 +605,29 @@ func (broker *Broker) CancelSession(clientID string, sessionID string) {
 }
 
 func (broker *Broker) CancelBinding(bindingID string) {
-	broker.cancelLinks(func(target Target) bool { return target.BindingID == bindingID }, context.Canceled)
+	broker.CancelBindings([]string{bindingID})
 }
 
 // CancelBindings retires one publication batch in a single pass over the broker.
 func (broker *Broker) CancelBindings(bindingIDs []string) {
+	broker.DetachBindings(bindingIDs)()
+}
+
+// DetachBindings invalidates tickets during policy publication. The caller
+// runs the returned network and owner cleanup after releasing its barrier.
+func (broker *Broker) DetachBindings(bindingIDs []string) func() {
 	switch len(bindingIDs) {
 	case 0:
-		return
+		return func() {}
 	case 1:
-		broker.CancelBinding(bindingIDs[0])
-		return
+		id := bindingIDs[0]
+		return broker.detachLinks(func(target Target) bool { return target.BindingID == id }, context.Canceled)
 	}
 	removed := make(map[string]struct{}, len(bindingIDs))
 	for _, id := range bindingIDs {
 		removed[id] = struct{}{}
 	}
-	broker.cancelLinks(func(target Target) bool {
+	return broker.detachLinks(func(target Target) bool {
 		_, found := removed[target.BindingID]
 		return found
 	}, context.Canceled)
@@ -595,6 +635,10 @@ func (broker *Broker) CancelBindings(bindingIDs []string) {
 
 // A nil selector closes admission and revokes all links in the same critical section.
 func (broker *Broker) cancelLinks(matches func(Target) bool, err error) {
+	broker.detachLinks(matches, err)()
+}
+
+func (broker *Broker) detachLinks(matches func(Target) bool, err error) func() {
 	var pendingLinks []*brokerPendingLink
 	var connections []*managedLinkConnection
 	broker.mutex.Lock()
@@ -613,11 +657,51 @@ func (broker *Broker) cancelLinks(matches func(Target) bool, err error) {
 		}
 	}
 	broker.mutex.Unlock()
-	for _, connection := range connections {
-		connection.Close()
+	if len(connections) == 0 && len(pendingLinks) == 0 {
+		return func() {}
 	}
-	for _, pending := range pendingLinks {
-		pending.finishCancellation(err)
+	notify := matches != nil
+	return func() {
+		for _, connection := range connections {
+			connection.Close()
+		}
+		for _, pending := range pendingLinks {
+			pending.finishCancellation(err)
+			// Forward revocation already cancels all offers for the binding
+			// in control order. Do not race it with per-offer notifications.
+			if notify && pending.target.Writer != nil && pending.target.Direction != protocol.LinkDirectionForward {
+				broker.queueCancellation(pending)
+			}
+		}
+	}
+}
+
+// Do not let a blocked control stream stall retirement or spawn unbounded work.
+func (broker *Broker) queueCancellation(pending *brokerPendingLink) {
+	if pending.target.Writer == nil {
+		return
+	}
+	if pending.target.Direction == protocol.LinkDirectionForward {
+		broker.notifyCancellation(pending.target, pending.linkID)
+		return
+	}
+	broker.mutex.Lock()
+	defer broker.mutex.Unlock()
+	if broker.closed {
+		return
+	}
+	if pending.writingOpen {
+		pending.cancelAfterOpen = true
+		return
+	}
+	select {
+	case broker.sendSlots <- struct{}{}:
+		broker.sendWaitGroup.Go(func() {
+			defer func() { <-broker.sendSlots }()
+			broker.notifyCancellation(pending.target, pending.linkID)
+		})
+	default:
+		// The client also bounds its pending lifetime independently.
 	}
 }
 
@@ -630,7 +714,7 @@ func (broker *Broker) CancelLink(linkID string) {
 func (broker *Broker) CancelForwardLink(clientID, sessionID, linkID string) {
 	broker.cancelMatching(linkID, context.Canceled, func(target Target) bool {
 		return target.ClientID == clientID && target.SessionID == sessionID &&
-			normalizeLinkDirection(target.Direction) == protocol.LinkDirectionForward
+			target.Direction == protocol.LinkDirectionForward
 	})
 }
 

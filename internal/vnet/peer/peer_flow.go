@@ -20,7 +20,9 @@ func (endpoint *PeerEndpoint) MarkRelay(flow packetdata.Flow, now time.Time) {
 		return
 	}
 	endpoint.mutex.Lock()
-	if route, exists := endpoint.flowLocked(key, now); exists {
+	if flow.IsTCPReset() {
+		endpoint.removeFlowLocked(key)
+	} else if route, exists := endpoint.flowLocked(key, now); exists {
 		route.expiresAt = peerFlowExpiry(flow, now)
 		endpoint.flows.Set(key, route)
 	} else if endpoint.flows.Len() < peerMaximumTrackedFlows {
@@ -39,6 +41,11 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 	route, exists := endpoint.flowLocked(key, now)
 	state := endpoint.activeByIP[flow.DestinationIP]
 	if exists && !route.direct {
+		if flow.IsTCPReset() {
+			endpoint.removeFlowLocked(key)
+			endpoint.mutex.Unlock()
+			return false, nil
+		}
 		route.expiresAt = peerFlowExpiry(flow, now)
 		endpoint.flows.Set(key, route)
 		endpoint.mutex.Unlock()
@@ -62,19 +69,24 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 			endpoint.mutex.Unlock()
 			return true, nil
 		}
-		route = peerFlowRoute{direct: true, generation: state.offer.PeerGeneration, opener: flow, expiresAt: peerFlowExpiry(flow, now)}
+		endpoint.nextFlow++
+		route = peerFlowRoute{instance: endpoint.nextFlow, direct: true, generation: state.offer.PeerGeneration, opener: flow, expiresAt: peerFlowExpiry(flow, now)}
 		endpoint.flows.Set(key, route)
 	}
 	if !route.direct || route.generation != state.offer.PeerGeneration {
 		endpoint.mutex.Unlock()
 		return false, nil
 	}
-	if err := endpoint.renewFlowLocked(state, &route, now); err != nil {
+	if err := endpoint.updateFlowLocked(state, key, &route, now, flow.IsTCPReset()); err != nil {
 		endpoint.mutex.Unlock()
 		endpoint.failPath(state, "flow_registration_failed")
 		return false, err
 	}
 	if current, present := endpoint.flowLocked(key, now); present {
+		if current.instance != route.instance {
+			endpoint.mutex.Unlock()
+			return true, nil
+		}
 		if !current.direct || current.generation != route.generation {
 			endpoint.mutex.Unlock()
 			return false, nil
@@ -132,10 +144,10 @@ func (endpoint *PeerEndpoint) authorizeInbound(state *peerOfferState, flow packe
 	if !route.direct || route.generation != state.offer.PeerGeneration {
 		return false
 	}
-	if endpoint.renewFlowLocked(state, &route, now) != nil {
+	if endpoint.updateFlowLocked(state, key, &route, now, flow.IsTCPReset()) != nil {
 		return false
 	}
-	if current, present := endpoint.flows.Get(key); !present || !current.direct || current.generation != route.generation {
+	if current, present := endpoint.flows.Get(key); !present || !current.direct || current.instance != route.instance || current.generation != route.generation {
 		return false
 	}
 	route.expiresAt = peerFlowExpiry(flow, now)
@@ -189,15 +201,32 @@ func (endpoint *PeerEndpoint) flowLocked(key [13]byte, now time.Time) (peerFlowR
 	return route, exists
 }
 
-func (endpoint *PeerEndpoint) renewFlowLocked(state *peerOfferState, route *peerFlowRoute, now time.Time) error {
-	if route.opener.SourceIP != endpoint.virtualIP || now.Before(route.renewAt) || endpoint.openFlow == nil {
+func (endpoint *PeerEndpoint) updateFlowLocked(state *peerOfferState, key [13]byte, route *peerFlowRoute, now time.Time, reset bool) error {
+	if route.opener.SourceIP != endpoint.virtualIP || (!reset && now.Before(route.renewAt)) || endpoint.openFlow == nil {
 		return nil
 	}
-	// Control I/O must not hold the endpoint lock: a concurrently received
-	// revocation must be able to disable this path before the write completes.
+	// Keep one ordered stream of registrations and resets per pair. Never wait
+	// for the writer while holding the endpoint lock needed by revocation.
+	endpoint.mutex.Unlock()
+	state.flowWrites.Lock()
+	defer state.flowWrites.Unlock()
+	endpoint.mutex.Lock()
+	current, exists := endpoint.flows.Get(key)
+	if !exists || !current.direct || current.instance != route.instance ||
+		endpoint.offers[state.offer.PeerGeneration] != state || !state.active {
+		return nil
+	}
+	*route = current
+	if endpoint.openFlow == nil || (!reset && now.Before(route.renewAt)) {
+		return nil
+	}
+	metadata := route.opener
+	if reset {
+		metadata.TCPFlags = packetdata.TCPResetFlag
+	}
 	opener := endpoint.openFlow
 	endpoint.mutex.Unlock()
-	err := opener(state.offer.PeerGeneration, state.offer.PeerClientID, route.opener)
+	err := opener(state.offer.PeerGeneration, state.offer.PeerClientID, metadata)
 	endpoint.mutex.Lock()
 	if err != nil {
 		return err

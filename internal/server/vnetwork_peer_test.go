@@ -109,7 +109,7 @@ func TestLatePeerMessagesDoNotFailControlSession(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("late ready failed control session: %v", err)
 	}
-	if err := runtime.openPeerFlow("client-a", "current", protocol.VNetPeerFlowOpen{
+	if err := runtime.updatePeerFlow("client-a", "current", protocol.VNetPeerFlow{
 		PeerGeneration: 1, PeerClientID: "client-b",
 	}); err != nil {
 		t.Fatalf("late flow registration failed control session: %v", err)
@@ -183,5 +183,32 @@ func TestPeerQuotaSurvivesReplacementAndReleasesOnRemoval(t *testing.T) {
 	runtime.revokeClientPeers("source", "test")
 	if len(runtime.peerCounts) != 0 || len(runtime.peerPairs) != 0 {
 		t.Fatal("revocation retained pair counts")
+	}
+}
+func TestPeerFlowMessageFlags(t *testing.T) {
+	service := &Service{vnetRuntime: &serverVNetRuntime{}}
+	session := &controlSession{capabilities: []protocol.Capability{
+		protocol.CapabilityVNetIPv4, protocol.CapabilityVNetP2PQUIC,
+	}}
+	for _, test := range []struct {
+		kind    protocol.MessageType
+		network uint8
+		flags   uint8
+		valid   bool
+	}{
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x02, true},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x06, false},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x14, false},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolUDP, 0, true},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolUDP, 0x02, false},
+		{protocol.MessageVNetPeerFlowClose, packetdata.ProtocolTCP, packetdata.TCPResetFlag, true},
+		{protocol.MessageVNetPeerFlowClose, packetdata.ProtocolTCP, 0x14, false},
+		{protocol.MessageVNetPeerFlowClose, packetdata.ProtocolUDP, packetdata.TCPResetFlag, false},
+	} {
+		payload := fmt.Sprintf(`{"protocol":%d,"tcp_flags":%d}`, test.network, test.flags)
+		err := service.handleVNetMessage(session, protocol.Envelope{Type: test.kind, Payload: []byte(payload)})
+		if (err == nil) != test.valid {
+			t.Errorf("%s %s: %v", test.kind, payload, err)
+		}
 	}
 }

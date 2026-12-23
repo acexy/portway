@@ -27,14 +27,17 @@ func BenchmarkLoadServerUnchangedSources(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			configuration, err := LoadServer(serverPath, false)
+			configuration, err := LoadServer(serverPath)
 			if err != nil {
 				b.Fatal(err)
+			}
+			if len(configuration.GovernedClients) != clientCount {
+				b.Fatalf("loaded %d of %d clients", len(configuration.GovernedClients), clientCount)
 			}
 			b.Run("full_load", func(b *testing.B) {
 				b.ReportAllocs()
 				for range b.N {
-					if _, err := LoadServer(serverPath, false); err != nil {
+					if _, err := LoadServer(serverPath); err != nil {
 						b.Fatal(err)
 					}
 				}

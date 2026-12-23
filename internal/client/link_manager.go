@@ -12,6 +12,7 @@ import (
 
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
+	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
 	proxytcp "github.com/acexy/portway/internal/proxy/tcp"
@@ -64,11 +65,22 @@ func (manager *linkManager) open(request protocol.OpenLink) {
 		manager.mutex.Unlock()
 		return
 	}
+	if len(manager.links) >= limits.HardMaxActiveLinksPerClient {
+		manager.mutex.Unlock()
+		manager.reportFailure(request.LinkID, protocol.LinkErrorTransportFailed)
+		return
+	}
 	linkContext, cancel := context.WithCancel(manager.context)
+	deadline := time.Now().Add(10 * time.Second)
+	if expires := time.UnixMilli(request.ExpiresAtUnixMS); expires.Before(deadline) {
+		deadline = expires
+	}
+	expiry := time.AfterFunc(time.Until(deadline), cancel)
 	manager.links[request.LinkID] = cancel
 	manager.waitGroup.Go(func() {
 		defer manager.remove(request.LinkID)
-		manager.run(linkContext, request)
+		defer expiry.Stop()
+		manager.run(linkContext, request, expiry)
 	})
 	manager.mutex.Unlock()
 }
@@ -102,7 +114,7 @@ func (manager *linkManager) remove(linkID string) {
 	}
 }
 
-func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink) {
+func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink, expiry *time.Timer) {
 	startedAt := time.Now()
 	proxyConfiguration, exists := manager.findProxy(request.ProxyName, request.ProxyType)
 	logger := manager.logger
@@ -134,7 +146,7 @@ func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink) 
 		return
 	}
 	if request.ProxyType == protocol.ProxyTypeUDP {
-		manager.runUDP(ctx, logger, request, proxyConfiguration)
+		manager.runUDP(ctx, logger, request, proxyConfiguration, expiry)
 		return
 	}
 
@@ -164,7 +176,12 @@ func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink) 
 	defer dataConnection.Close()
 	defer localConnection.Close()
 
-	if failure := manager.bindDataStream(dataConnection, request); failure != "" {
+	stop := context.AfterFunc(ctx, func() { _ = dataConnection.Close() })
+	failure := manager.bindDataStream(dataConnection, request)
+	if !stop() || !expiry.Stop() || ctx.Err() != nil {
+		return
+	}
+	if failure != "" {
 		manager.reportFailure(request.LinkID, failure)
 		manager.warnLinkFailureSummary()
 		if !debug {
@@ -237,6 +254,7 @@ func (manager *linkManager) bindDataStream(
 		return protocol.LinkErrorTransportFailed
 	}
 	if err := protocol.WriteControl(dataConnection, protocol.MessageBindLink, protocol.BindLink{
+		Direction: protocol.LinkDirectionProxy,
 		ClientID:  manager.clientID,
 		SessionID: manager.sessionID,
 		LinkID:    request.LinkID,
@@ -261,6 +279,7 @@ func (manager *linkManager) runUDP(
 	logger *logging.Logger,
 	request protocol.OpenLink,
 	proxyConfiguration config.ProxyConfig,
+	expiry *time.Timer,
 ) {
 	if request.MaxDatagramSize == 0 || request.MaxDatagramSize > 65507 ||
 		request.WriteTimeoutMS < 100 || request.WriteTimeoutMS > 30000 {
@@ -276,7 +295,12 @@ func (manager *linkManager) runUDP(
 	dataConnection, localConnection := dialResult.dataConnection, dialResult.localConnection
 	defer dataConnection.Close()
 	defer localConnection.Close()
-	if failure := manager.bindDataStream(dataConnection, request); failure != "" {
+	stop := context.AfterFunc(ctx, func() { _ = dataConnection.Close() })
+	failure := manager.bindDataStream(dataConnection, request)
+	if !stop() || !expiry.Stop() || ctx.Err() != nil {
+		return
+	}
+	if failure != "" {
 		manager.reportFailure(request.LinkID, failure)
 		return
 	}

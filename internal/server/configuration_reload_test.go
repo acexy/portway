@@ -882,3 +882,28 @@ func TestConfigurationReloadWaitsForAuthenticationRegistrationBarrier(t *testing
 		t.Fatal("reload did not continue after registration barrier release")
 	}
 }
+func TestForwardReloadOnlyInvalidatesMatchedRule(t *testing.T) {
+	build := func(tcpEnd, udpEnd, otherEnd uint16) *forwardPolicyIndex {
+		configuration := config.DefaultServer()
+		configuration.Forwards.Enabled = true
+		configuration.Forwards.Rules = []config.ForwardIPRule{{
+			IPRange: "10.0.0.0/8",
+			TCP:     config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 80, End: tcpEnd}, {Start: 443, End: otherEnd}}},
+			UDP:     config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 53, End: udpEnd}}},
+		}}
+		return indexForwardPolicy(configuration)
+	}
+	identity := authentication.Context{Mode: authentication.ModeShared}
+	declaration := protocol.ForwardDeclaration{Type: protocol.ForwardTypeTCP, TargetIP: "10.0.0.1", TargetPort: 80}
+	current := build(80, 53, 443)
+	if forwardPolicyChanged(current, build(80, 54, 444), identity, declaration) {
+		t.Fatal("other port or protocol invalidated an unrelated TCP binding")
+	}
+	if !forwardPolicyChanged(current, build(81, 53, 443), identity, declaration) {
+		t.Fatal("missed a change to the matched TCP interval")
+	}
+	declaration.Type, declaration.TargetPort = protocol.ForwardTypeUDP, 53
+	if !forwardPolicyChanged(current, build(80, 54, 443), identity, declaration) {
+		t.Fatal("missed a change to the matched UDP interval")
+	}
+}

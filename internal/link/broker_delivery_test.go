@@ -1,6 +1,7 @@
 package link
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -44,7 +45,8 @@ func TestBindFailureNotifiesOwnerAfterPromotion(t *testing.T) {
 			broker := NewBroker(context.Background())
 			defer broker.Close()
 			target := Target{
-				ClientID: "client", SessionID: "session", BindingID: "binding",
+				Direction: protocol.LinkDirectionProxy,
+				ClientID:  "client", SessionID: "session", BindingID: "binding",
 				BindingName: "proxy", TrafficType: TrafficTypeTCP,
 			}
 			ready := make(chan linkOpenResult, 1)
@@ -64,7 +66,8 @@ func TestBindFailureNotifiesOwnerAfterPromotion(t *testing.T) {
 				connection.deadlineError = io.ErrClosedPipe
 			}
 			err = broker.Bind(context.Background(), connection, protocol.BindLink{
-				ClientID: target.ClientID, SessionID: target.SessionID,
+				Direction: protocol.LinkDirectionProxy,
+				ClientID:  target.ClientID, SessionID: target.SessionID,
 				ProxyType: protocol.ProxyTypeTCP, BindingID: target.BindingID,
 				LinkID: offer.LinkID, Ticket: offer.Ticket,
 			}, authentication.Context{})
@@ -155,5 +158,47 @@ func TestAsyncStreamWriteFailureClosesVisitor(t *testing.T) {
 	broker.Close()
 	if len(broker.sendSlots) != 0 || broker.SnapshotStats().Pending != 0 {
 		t.Fatal("failed send retained capacity")
+	}
+}
+func TestCancellationDuringOpenUsesSameSendSlot(t *testing.T) {
+	broker := NewBroker(t.Context())
+	broker.sendSlots = make(chan struct{}, 1)
+	defer broker.Close()
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+	if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	target := Target{BindingID: "binding", Writer: control.NewWriter(server), TrafficType: TrafficTypeTCP}
+	if _, err := broker.ServeStreamAsync(target, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Consume only the first byte so the open writer still holds the sole slot.
+	var first [1]byte
+	if _, err := io.ReadFull(peer, first[:]); err != nil {
+		t.Fatal(err)
+	}
+	broker.CancelBinding(target.BindingID)
+	reader := io.MultiReader(bytes.NewReader(first[:]), peer)
+	for _, kind := range []protocol.MessageType{protocol.MessageOpenLink, protocol.MessageCancelLink} {
+		envelope, err := protocol.ReadControl(reader)
+		if err != nil || envelope.Type != kind {
+			t.Fatalf("expected %s, got %s, %v", kind, envelope.Type, err)
+		}
+	}
+}
+
+func TestRevokedTicketCannotStartOpen(t *testing.T) {
+	broker := NewBroker(t.Context())
+	defer broker.Close()
+	var output bytes.Buffer
+	offer, err := broker.createPending(Target{Writer: control.NewWriter(&output), Direction: protocol.LinkDirectionProxy}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker.cancel(offer.LinkID, false, context.Canceled)
+	if err := broker.sendOpen(offer); !errors.Is(err, context.Canceled) || output.Len() != 0 {
+		t.Fatalf("revoked open wrote %d bytes, err=%v", output.Len(), err)
 	}
 }

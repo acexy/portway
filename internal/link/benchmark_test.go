@@ -118,6 +118,7 @@ func BenchmarkBrokerBindLifecycle(b *testing.B) {
 		serverData, clientData := net.Pipe()
 		go func() {
 			bindResults <- broker.Bind(context.Background(), serverData, protocol.BindLink{
+				Direction: protocol.LinkDirectionProxy,
 				ClientID:  target.ClientID,
 				SessionID: target.SessionID,
 				ProxyType: protocol.ProxyType(target.TrafficType),

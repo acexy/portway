@@ -82,7 +82,7 @@ func (s *Service) handleAdmittedConnection(
 		s.authenticationBarrier.RUnlock()
 		return rejectRegistration(connection, sessionLogger, *sessionError)
 	}
-	writer := control.NewSessionWriter(connection, sessionLogger)
+	writer := control.NewInitializingWriter(connection, sessionLogger)
 	maxActiveLinks := 0
 	if inbound.Authentication.Mode == authentication.ModeGoverned {
 		governed, _ := s.configuration.governedClient(clientHello.ClientID)
@@ -103,6 +103,7 @@ func (s *Service) handleAdmittedConnection(
 	session := &controlSession{
 		clientID: clientHello.ClientID, sessionID: sessionID,
 		writer: writer, logger: sessionLogger, authentication: inbound.Authentication,
+		advertised:   clientHello.Capabilities,
 		capabilities: s.negotiateCapabilities(clientHello.Capabilities, inbound.Authentication),
 	}
 	return s.serveRegisteredSession(ctx, inbound, session, resumed)
@@ -124,46 +125,34 @@ func (s *Service) serveRegisteredSession(ctx context.Context, inbound transport.
 			s.forwardRegistry.Remove(clientID, sessionID)
 		}
 	}()
-	if err := protocol.WriteControl(connection, protocol.MessageServerHello, protocol.ServerHello{
-		ClientID:       clientID,
-		ManagementMode: protocol.ManagementMode(session.authentication.Mode),
-		SessionID:      sessionID,
-		Resumed:        resumed,
-		Capabilities:   session.capabilities,
-	}); err != nil {
+	hello := protocol.ServerHello{
+		ServerTimeUnixMS: time.Now().UnixMilli(),
+		ClientID:         clientID,
+		ManagementMode:   protocol.ManagementMode(session.authentication.Mode),
+		SessionID:        sessionID,
+		Resumed:          resumed,
+		Capabilities:     session.capabilities,
+	}
+	if err := protocol.WriteControl(connection, protocol.MessageServerHello, hello); err != nil {
 		session.logger.Error("failed to send server hello", err)
 		return nil
 	}
 	vnetNegotiated := s.vnetRuntime != nil && coll.SliceContains(session.capabilities, protocol.CapabilityVNetIPv4)
-	if vnetNegotiated {
-		s.vnetRuntime.attach(
-			clientID,
-			sessionID,
-			inbound.Generation,
-			session.authentication,
-			writer,
-			coll.SliceContains(session.capabilities, protocol.CapabilityVNetP2PQUIC),
-		)
-		defer s.vnetRuntime.detach(clientID, sessionID)
-	}
 
 	if err := connection.SetDeadline(time.Time{}); err != nil {
 		return fmt.Errorf("clear control hello deadline: %w", err)
 	}
 	if session.authentication.Mode == authentication.ModeManaged {
-		if err := s.initializeManagedSession(
-			ctx,
-			connection,
-			clientID,
-			sessionID,
-			writer,
-			session.authentication,
-		); err != nil {
+		if err := s.initializeManagedSession(ctx, connection, session); err != nil {
 			return err
 		}
 		recoverableSession = true
 		defer s.unregisterManagedSession(clientID, sessionID)
+		writer.Ready()
 		if vnetNegotiated {
+			s.vnetRuntime.attach(clientID, sessionID, inbound.Generation, session.authentication, writer,
+				coll.SliceContains(session.capabilities, protocol.CapabilityVNetP2PQUIC))
+			defer s.vnetRuntime.detach(clientID, sessionID)
 			if err := s.vnetRuntime.assign(clientID, sessionID); err != nil {
 				return fmt.Errorf("assign managed VNet session: %w", err)
 			}
@@ -192,6 +181,7 @@ func (s *Service) serveRegisteredSession(ctx context.Context, inbound transport.
 		}
 	}
 	if errors.Is(err, errProxyRegistrationRejected) {
+		defer finishControlSession(connection)
 		s.proxyRegistry.Remove(clientID, sessionID)
 		s.clientRegistry.Remove(clientID, sessionID)
 	}
@@ -268,19 +258,23 @@ func readClientHello(inbound transport.Inbound) (protocol.ClientHello, error) {
 	if inbound.Authentication.Mode != authentication.ModeShared &&
 		(idError != nil ||
 			clientHello.ClientID != inbound.Authentication.ClientID) {
-		_ = writeSessionError(connection, protocol.SessionError{
+		if err := writeSessionError(connection, protocol.SessionError{
 			Code:      protocol.SessionErrorAuthenticationFailed,
 			Message:   transport.ErrAuthentication.Error(),
 			Retryable: false,
-		})
+		}); err == nil {
+			_ = finishControlSession(connection)
+		}
 		return protocol.ClientHello{}, transport.ErrAuthentication
 	}
 	if err := idError; err != nil {
-		_ = writeSessionError(connection, protocol.SessionError{
+		if err := writeSessionError(connection, protocol.SessionError{
 			Code:      protocol.SessionErrorInvalidClientID,
 			Message:   err.Error(),
 			Retryable: false,
-		})
+		}); err == nil {
+			_ = finishControlSession(connection)
+		}
 		return protocol.ClientHello{}, err
 	}
 

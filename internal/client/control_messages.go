@@ -18,6 +18,7 @@ func (session *controlSession) dispatch(ctx context.Context, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &request); err != nil {
 			return classifyControlProtocolError(err)
 		}
+		request.ExpiresAtUnixMS = session.localExpiry(request.ExpiresAtUnixMS, 10*time.Second)
 		session.links.open(request)
 		session.logger.WithField("link_id", request.LinkID).Trace(
 			"open link received",
@@ -68,6 +69,7 @@ func (session *controlSession) handleForward(envelope protocol.Envelope) error {
 		if err := protocol.DecodePayload(envelope, &offer); err != nil {
 			return classifyControlProtocolError(err)
 		}
+		offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, 10*time.Second)
 		session.forwards.deliverOffer(offer)
 	case protocol.MessageForwardBindingRevoked:
 		var revocation protocol.ForwardBindingRevoked
@@ -112,7 +114,10 @@ func (session *controlSession) handleVNet(envelope protocol.Envelope) error {
 	case protocol.MessageVNetActivate:
 		return handlePayload(envelope, manager.activate)
 	case protocol.MessageOpenVNetChannel:
-		return handlePayload(envelope, manager.offer)
+		return handlePayload(envelope, func(offer protocol.OpenVNetChannel) error {
+			offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, 10*time.Second)
+			return manager.offer(offer)
+		})
 	case protocol.MessageVNetDeactivate:
 		return handlePayload(envelope, manager.deactivate)
 	}
@@ -122,7 +127,10 @@ func (session *controlSession) handleVNet(envelope protocol.Envelope) error {
 	var err error
 	switch envelope.Type {
 	case protocol.MessageVNetPeerOffer:
-		err = handlePayload(envelope, manager.peerOffer)
+		err = handlePayload(envelope, func(offer protocol.VNetPeerOffer) error {
+			offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, 15*time.Second)
+			return manager.peerOffer(offer)
+		})
 	case protocol.MessageVNetPeerActivate:
 		err = handlePayload(envelope, manager.peerActivate)
 	case protocol.MessageVNetPeerRevoke:

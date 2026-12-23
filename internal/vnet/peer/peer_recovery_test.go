@@ -144,8 +144,7 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 	}
 	key, _ := peerFlowKey(opener)
 	state := &peerOfferState{active: true, offer: protocol.VNetPeerOffer{PeerGeneration: 1, PeerClientID: "client-b"}}
-	endpoint := &PeerEndpoint{virtualIP: opener.SourceIP, offers: map[uint64]*peerOfferState{1: state},
-	}
+	endpoint := &PeerEndpoint{virtualIP: opener.SourceIP, offers: map[uint64]*peerOfferState{1: state}}
 	endpoint.flows.Set(key, peerFlowRoute{direct: true, generation: 1, opener: opener, expiresAt: now.Add(peerTCPFlowIdle)})
 	renewals := 0
 	endpoint.SetFlowOpener(func(generation uint64, peerID string, flow packetdata.Flow) error {
@@ -235,5 +234,52 @@ func BenchmarkPeerEstablishedFlow(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		endpoint.MarkRelay(flow, time.Now())
+	}
+}
+
+func TestDirectResetRetiresBothLocalAndCenterFlow(t *testing.T) {
+	router, err := vnet.NewRouter(testVNetConfiguration(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	first := packetdata.Flow{Protocol: packetdata.ProtocolTCP, SourceIP: netip.MustParseAddr("172.20.0.2"),
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 8080, TCPFlags: 2}
+	if _, err := router.AuthorizePeerFlow("client-a", first, now); err != nil {
+		t.Fatal(err)
+	}
+	state := &peerOfferState{active: true, offer: protocol.VNetPeerOffer{PeerGeneration: 1, PeerClientID: "client-b"}}
+	endpoint := &PeerEndpoint{virtualIP: first.SourceIP, offers: map[uint64]*peerOfferState{1: state}}
+	key, _ := peerFlowKey(first)
+	if !endpoint.admitFlowLocked(first, now) {
+		t.Fatal("local admission rejected")
+	}
+	endpoint.flows.Set(key, peerFlowRoute{direct: true, generation: 1, opener: first,
+		renewAt: now.Add(time.Minute), expiresAt: now.Add(peerTCPFlowIdle)})
+	resets := 0
+	endpoint.SetFlowOpener(func(generation uint64, peerID string, flow packetdata.Flow) error {
+		if generation != 1 || peerID != "client-b" || flow.SourceIP != first.SourceIP || !flow.IsTCPReset() {
+			t.Fatal("incorrect retirement metadata")
+		}
+		resets++
+		router.RetirePeerFlow("client-a", flow)
+		router.RetirePeerFlow("client-a", flow)
+		return nil
+	})
+	reset := packetdata.Flow{Protocol: first.Protocol, SourceIP: first.DestinationIP, SourcePort: first.DestinationPort,
+		DestinationIP: first.SourceIP, DestinationPort: first.SourcePort, TCPFlags: packetdata.TCPResetFlag}
+	if !endpoint.authorizeInbound(state, reset, now) || resets != 1 || endpoint.flows.Len() != 0 ||
+		endpoint.admission.Count(first.SourceIP, first.DestinationIP) != 0 {
+		t.Fatal("reset leaked a direct flow")
+	}
+	first.SourcePort++
+	if _, err := router.AuthorizePeerFlow("client-a", first, now); err != nil {
+		t.Fatal("center capacity was not released", err)
+	}
+	endpoint.MarkRelay(first, now)
+	first.TCPFlags = packetdata.TCPResetFlag
+	endpoint.MarkRelay(first, now)
+	if endpoint.flows.Len() != 0 {
+		t.Fatal("relay pin retained after reset")
 	}
 }

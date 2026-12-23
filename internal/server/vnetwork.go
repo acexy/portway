@@ -466,9 +466,10 @@ func (runtime *serverVNetRuntime) bind(
 	inbound transport.Inbound,
 	binding protocol.BindVNetChannel,
 	releaseAdmission func(),
+	guard authentication.BindingGuard,
 ) error {
-	return runtime.broker.Bind(
-		ctx, inbound.Stream, binding, inbound.Authentication,
+	return runtime.broker.BindGuarded(
+		ctx, inbound.Stream, binding, inbound.Authentication, guard,
 		func() error {
 			releaseAdmission()
 			if err := protocol.WriteControl(inbound.Stream, protocol.MessageVNetBindResult, protocol.VNetBindResult{

@@ -127,7 +127,8 @@ const (
 	// MessageVNetPeerRevoke closes one peer path generation.
 	MessageVNetPeerRevoke MessageType = "vnet_peer_revoke"
 	// MessageVNetPeerFlowOpen registers one authorized direct flow for relay fallback.
-	MessageVNetPeerFlowOpen MessageType = "vnet_peer_flow_open"
+	MessageVNetPeerFlowOpen  MessageType = "vnet_peer_flow_open"
+	MessageVNetPeerFlowClose MessageType = "vnet_peer_flow_close"
 )
 
 // SessionErrorCode identifies a stable session registration or recovery failure.
@@ -166,11 +167,12 @@ type ClientHello struct {
 
 // ServerHello confirms the session and negotiated capabilities.
 type ServerHello struct {
-	ClientID       string         `json:"client_id"`
-	ManagementMode ManagementMode `json:"management_mode"`
-	SessionID      string         `json:"session_id"`
-	Resumed        bool           `json:"resumed"`
-	Capabilities   []Capability   `json:"capabilities"`
+	ServerTimeUnixMS int64          `json:"server_time_unix_ms"`
+	ClientID         string         `json:"client_id"`
+	ManagementMode   ManagementMode `json:"management_mode"`
+	SessionID        string         `json:"session_id"`
+	Resumed          bool           `json:"resumed"`
+	Capabilities     []Capability   `json:"capabilities"`
 }
 
 // Heartbeat carries a monotonically increasing session sequence.

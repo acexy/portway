@@ -30,12 +30,15 @@ type Flow struct {
 
 // IsTCPStart reports whether the packet starts a new TCP flow.
 func (flow Flow) IsTCPStart() bool {
-	return flow.Protocol == ProtocolTCP && flow.TCPFlags&0x02 != 0 && flow.TCPFlags&0x10 == 0
+	return flow.Protocol == ProtocolTCP && flow.TCPFlags&0x02 != 0 && flow.TCPFlags&(0x10|TCPResetFlag) == 0
 }
+
+// TCPResetFlag identifies a reset in packet headers and peer flow notices.
+const TCPResetFlag = 0x04
 
 // IsTCPReset reports whether the packet terminates a TCP flow immediately.
 func (flow Flow) IsTCPReset() bool {
-	return flow.Protocol == ProtocolTCP && flow.TCPFlags&0x04 != 0
+	return flow.Protocol == ProtocolTCP && flow.TCPFlags&TCPResetFlag != 0
 }
 
 // ParseIPv4 validates one complete, unfragmented TCP or UDP IPv4 packet.

@@ -294,6 +294,16 @@ func (registry *Registry) ApplyPolicy(
 	generation uint64,
 	affectedPolicy func(authentication.Context, protocol.ForwardDeclaration) bool,
 ) *PolicyNotifications {
+	notifications, retire := registry.PublishPolicy(generation, affectedPolicy)
+	retire()
+	return notifications
+}
+
+// PublishPolicy fences old tickets now and defers I/O until after publication.
+func (registry *Registry) PublishPolicy(
+	generation uint64,
+	affectedPolicy func(authentication.Context, protocol.ForwardDeclaration) bool,
+) (*PolicyNotifications, func()) {
 	registry.mutex.Lock()
 	configuration := registry.udpConfig()
 	registry.udpLimiter.UpdateConfiguration(configuration)
@@ -326,9 +336,9 @@ func (registry *Registry) ApplyPolicy(
 			}
 		}
 	}
+	retire := registry.broker.DetachBindings(affected)
 	registry.mutex.Unlock()
-	registry.broker.CancelBindings(affected)
-	return notifications
+	return notifications, retire
 }
 
 // Close closes every Forward Binding.

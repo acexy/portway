@@ -3,9 +3,8 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"os"
+	"hash"
 	"path/filepath"
 )
 
@@ -20,22 +19,35 @@ func ServerSourcesUnchanged(configuration ServerConfig) (bool, error) {
 }
 
 type sourceManifest struct {
-	mainDigest [sha256.Size]byte
-	digest     [sha256.Size]byte
+	digest [sha256.Size]byte
+}
+
+func newSourceDigest(path string, data []byte) hash.Hash {
+	hasher := sha256.New()
+	if path != "" {
+		addSource(hasher, filepath.Clean(path), data)
+	}
+	return hasher
+}
+
+func addSource(hasher hash.Hash, name string, data []byte) {
+	digest := sha256.Sum256(data)
+	hasher.Write([]byte(name))
+	hasher.Write([]byte{0})
+	hasher.Write(digest[:])
 }
 
 func serverSourceManifest(configuration ServerConfig) (sourceManifest, error) {
-	hasher := sha256.New()
 	manifest := sourceManifest{}
+	var data []byte
 	if configuration.SourcePath != "" {
-		digest, _, err := configurationFileDigest(configuration.SourcePath, false)
+		var err error
+		data, err = readConfigurationFile(configuration.SourcePath)
 		if err != nil {
-			return sourceManifest{}, err
+			return manifest, err
 		}
-		manifest.mainDigest = digest
-		hasher.Write([]byte(filepath.Clean(configuration.SourcePath)))
-		hasher.Write(digest[:])
 	}
+	hasher := newSourceDigest(configuration.SourcePath, data)
 	baseDirectory := "."
 	if configuration.SourcePath != "" {
 		baseDirectory = filepath.Dir(configuration.SourcePath)
@@ -45,38 +57,51 @@ func serverSourceManifest(configuration ServerConfig) (sourceManifest, error) {
 		resolveConfigurationPath(baseDirectory, configuration.Authentication.ManagedClientsPath),
 	}
 	for _, directory := range paths {
-		if directory == "" {
-			continue
-		}
-		files, err := authenticationFiles(directory)
-		if err != nil {
-			return sourceManifest{}, err
-		}
-		hasher.Write([]byte(filepath.Clean(directory)))
-		for _, file := range files {
-			data, err := readAuthenticationFile(file)
-			if err != nil {
-				return sourceManifest{}, err
-			}
-			digest := sha256.Sum256(data)
-			hasher.Write([]byte(filepath.Base(file)))
-			hasher.Write(digest[:])
+		if err := scanAuthenticationFiles(directory, hasher, nil); err != nil {
+			return manifest, err
 		}
 	}
 	copy(manifest.digest[:], hasher.Sum(nil))
 	return manifest, nil
 }
 
-func configurationFileDigest(
-	path string,
-	allowMissing bool,
-) ([sha256.Size]byte, bool, error) {
-	data, err := readConfigurationFile(path)
-	if err != nil {
-		if allowMissing && errors.Is(err, os.ErrNotExist) {
-			return [sha256.Size]byte{}, false, nil
-		}
-		return [sha256.Size]byte{}, false, fmt.Errorf("read configuration %q: %w", path, err)
+// Reuse one root per directory while preserving the file identity checks.
+// Hash exactly the bytes passed to the decoder, including each file only once.
+func scanAuthenticationFiles(directory string, hasher hash.Hash, decode func(string, []byte) error) error {
+	if directory == "" {
+		return nil
 	}
-	return sha256.Sum256(data), true, nil
+	root, err := openAuthenticationRoot(directory)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	files, err := authenticationFiles(root)
+	if err != nil {
+		return err
+	}
+	if hasher != nil {
+		hasher.Write([]byte(filepath.Clean(directory)))
+		hasher.Write([]byte{0})
+	}
+	var total int
+	for _, file := range files {
+		data, err := readRootAuthenticationFile(root, file)
+		if err != nil {
+			return err
+		}
+		total += len(data)
+		if total > maxAuthenticationTotalBytes {
+			return fmt.Errorf("authentication directory %q exceeds %d total bytes", directory, maxAuthenticationTotalBytes)
+		}
+		if hasher != nil {
+			addSource(hasher, file.Name(), data)
+		}
+		if decode != nil {
+			if err := decode(filepath.Join(directory, file.Name()), data); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

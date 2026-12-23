@@ -165,7 +165,8 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 				stream, local := net.Pipe()
 				go func() {
 					_ = manager.linkBroker.Bind(manager.context, stream, protocol.BindLink{
-						ClientID: "client-a", SessionID: "session-a", LinkID: request.LinkID,
+						Direction: protocol.LinkDirectionProxy,
+						ClientID:  "client-a", SessionID: "session-a", LinkID: request.LinkID,
 						ProxyType: protocol.ProxyTypeTCP, BindingID: request.BindingID, Ticket: request.Ticket,
 					}, authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-a"})
 					bindingDone <- struct{}{}
