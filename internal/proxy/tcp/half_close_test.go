@@ -33,8 +33,19 @@ func TestForwardHalfCloseAllowsDelayedAndLongResponse(t *testing.T) {
 		defer visitor.Close()
 		defer backend.Close()
 		done := make(chan error, 1)
-		go func() { _, err := Forward(context.Background(), left, right); done <- err }()
+		var result ForwardResult
+		go func() {
+			var err error
+			result, err = Forward(context.Background(), left, right)
+			done <- err
+		}()
+		if _, err := visitor.Write([]byte("req")); err != nil {
+			t.Fatal(err)
+		}
 		visitor.CloseWrite()
+		if _, err := io.ReadFull(backend, make([]byte, 3)); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := backend.Read(make([]byte, 1)); err != io.EOF {
 			t.Fatalf("half close: %v", err)
 		}
@@ -54,6 +65,9 @@ func TestForwardHalfCloseAllowsDelayedAndLongResponse(t *testing.T) {
 		backend.CloseWrite()
 		if err := <-done; err != nil {
 			t.Fatal(err)
+		}
+		if result.LeftToRightBytes != 3 || result.RightToLeftBytes != 16 {
+			t.Fatalf("unexpected directional byte counts: %+v", result)
 		}
 	})
 }
@@ -76,6 +90,36 @@ func TestForwardReadFailureImmediatelyClosesOtherDirection(t *testing.T) {
 			}
 		default:
 			t.Fatal("copy task still blocked after read failure")
+		}
+	})
+}
+
+func TestForwardCancellationInterruptsBothBlockedWrites(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		visitor, left := newDuplexPipe()
+		right, backend := newDuplexPipe()
+		defer visitor.Close()
+		defer backend.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { _, err := Forward(ctx, left, right); done <- err }()
+		// Each copy has read its input, but neither peer reads the output.
+		for _, peer := range []net.Conn{visitor, backend} {
+			if _, err := peer.Write([]byte("blocked")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("blocked copies completed successfully after cancellation")
+			}
+		default:
+			t.Fatal("cancellation retained a blocked copy")
 		}
 	})
 }

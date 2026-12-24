@@ -24,5 +24,4 @@ type Error struct {
 	Code      ErrorCode
 	Message   string
 	ProxyName string
-	Retryable bool
 }

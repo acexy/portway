@@ -13,7 +13,7 @@ func serverNetworkSpec(configuration config.VirtualNetworkConfig) system.Network
 	return system.NetworkSpec{
 		Role: system.NetworkRoleServer, CIDR: configuration.CIDR,
 		LocalIP: configuration.ServerIP, ServerIP: configuration.ServerIP,
-		MTU: vnetMTU, OwnerUID: -1,
+		MTU: system.MTU, OwnerUID: -1,
 	}
 }
 
@@ -144,11 +144,10 @@ func (runtime *serverVNetRuntime) activateInstalledDevice(configuration config.V
 	if ready {
 		return false
 	}
-	status, err := system.InspectNetwork()
-	if err != nil || !status.Installed || status.CIDR != configuration.CIDR || status.LocalIP != configuration.ServerIP {
+	if !system.ManualNetworkManagementSupported() {
 		return false
 	}
-	device, err := system.OpenInstalledNetwork()
+	device, err := system.OpenInstalledNetwork(serverNetworkSpec(configuration))
 	if err != nil {
 		return false
 	}

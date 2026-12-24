@@ -1,12 +1,5 @@
 package registry
 
-// SyncCoordinated prepares resources before invoking a companion's publication
-// barrier. The companion must call publish synchronously, at most once, and
-// must not perform I/O or cleanup. Resource retirement follows both publications.
-func (manager *Registry) SyncCoordinated(clientID, sessionID, requestID string, request SyncRequest, coordinate func(func() bool) bool) SyncResult {
-	return manager.sync(clientID, sessionID, requestID, request, true, coordinate)
-}
-
 func (manager *Registry) commitSync(preparation syncCommitPreparation, coordinate func(func() bool) bool) SyncResult {
 	var result SyncResult
 	var retire func()

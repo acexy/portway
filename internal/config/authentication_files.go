@@ -1,7 +1,6 @@
 package config
 
 import (
-	"bytes"
 	"fmt"
 	"hash"
 	"io"
@@ -52,19 +51,11 @@ func BuildAuthenticationSnapshot(configuration ServerConfig) (*authentication.Sn
 }
 
 func loadServerAuthenticationFiles(configuration *ServerConfig, manifest hash.Hash) error {
-	baseDirectory := "."
-	if configuration.SourcePath != "" {
-		baseDirectory = filepath.Dir(configuration.SourcePath)
-	}
-	governedClients, err := loadGovernedClients(
-		resolveConfigurationPath(baseDirectory, configuration.Authentication.GovernedClientsPath), manifest,
-	)
+	governedClients, err := loadGovernedClients(configuration.Authentication.GovernedClientsPath, manifest)
 	if err != nil {
 		return err
 	}
-	managedClients, err := loadManagedClients(
-		resolveConfigurationPath(baseDirectory, configuration.Authentication.ManagedClientsPath), manifest,
-	)
+	managedClients, err := loadManagedClients(configuration.Authentication.ManagedClientsPath, manifest)
 	if err != nil {
 		return err
 	}
@@ -75,20 +66,10 @@ func loadServerAuthenticationFiles(configuration *ServerConfig, manifest hash.Ha
 	}
 	configuration.GovernedClients = governedClients
 	configuration.ManagedClients = managedClients
-	if err := validateManagedClientConflicts(managedClients, configuration.Proxies.Mirror); err != nil {
-		return err
-	}
 	if _, err := BuildAuthenticationSnapshot(*configuration); err != nil {
 		return err
 	}
 	return nil
-}
-
-func resolveConfigurationPath(baseDirectory string, path string) string {
-	if path == "" || filepath.IsAbs(path) {
-		return path
-	}
-	return filepath.Join(baseDirectory, path)
 }
 
 func loadGovernedClients(path string, manifest hash.Hash) (map[string]GovernedClientConfig, error) {
@@ -104,7 +85,7 @@ func loadGovernedClients(path string, manifest hash.Hash) (map[string]GovernedCl
 				},
 			},
 		}
-		if err := decodeYAML(file, bytes.NewReader(data), &client); err != nil {
+		if err := decodeYAML(file, data, &client); err != nil {
 			return err
 		}
 		applyGovernedPermissionDefaults(&client.Permissions)
@@ -131,7 +112,7 @@ func loadManagedClients(path string, manifest hash.Hash) (map[string]ManagedClie
 	clients := make(map[string]ManagedClientConfig)
 	err := scanAuthenticationFiles(path, manifest, func(file string, data []byte) error {
 		var client ManagedClientConfig
-		if err := decodeYAML(file, bytes.NewReader(data), &client); err != nil {
+		if err := decodeYAML(file, data, &client); err != nil {
 			return err
 		}
 		clientID := client.Authentication.ClientID

@@ -2,9 +2,10 @@ package server
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/acexy/golang-toolkit/util/json"
@@ -12,6 +13,7 @@ import (
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
 	forwardregistry "github.com/acexy/portway/internal/forward/registry"
+	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
@@ -56,7 +58,7 @@ func TestConfigurationRejectsForwardBoundaryBeforeRegistryWork(t *testing.T) {
 				clientID: "client", sessionID: "session", authentication: authentication.Context{Mode: test.mode}, writer: control.NewWriter(&output),
 				capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityTCPForward, protocol.CapabilityUDPForward},
 			}, protocol.Envelope{RequestID: "request", Payload: payload})
-			if !errors.Is(err, errProxyRegistrationRejected) {
+			if !errors.Is(err, errConfigurationRejected) {
 				t.Fatalf("unexpected rejection: %v", err)
 			}
 			envelope, err := protocol.ReadControl(&output)
@@ -71,38 +73,6 @@ func TestConfigurationRejectsForwardBoundaryBeforeRegistryWork(t *testing.T) {
 				t.Fatalf("unexpected rejection response: %+v", result)
 			}
 		})
-	}
-}
-
-func TestSynchronizeConfigurationReplaysCompleteResultBeforeRegistryWork(t *testing.T) {
-	service := &Service{}
-	request := protocol.SyncConfiguration{
-		Revision: 1, Proxies: []protocol.ProxyDeclaration{},
-		Forwards: []protocol.ForwardDeclaration{{
-			Name: "database", Type: protocol.ForwardTypeTCP,
-			TargetIP: "10.0.0.1", TargetPort: 5432,
-		}},
-	}
-	expected := protocol.SyncConfigurationResult{
-		Revision: 1, Status: protocol.ConfigurationSyncStatusApplied,
-		Forwards: []protocol.ForwardResult{{Name: "database"}},
-	}
-	applied := &appliedConfiguration{fingerprint: configurationTestFingerprint(t, request), result: expected}
-	payload, err := json.ToBytesError(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var output bytes.Buffer
-	result, err := service.synchronizeConfiguration(&controlSession{
-		applied:  applied,
-		clientID: "client", sessionID: "session", authentication: authentication.Context{Mode: authentication.ModeShared},
-		writer: control.NewWriter(&output),
-	}, protocol.Envelope{RequestID: "request_two", Payload: payload})
-	if err != nil || !reflect.DeepEqual(result, expected) {
-		t.Fatalf("replayed result = %+v, error = %v", result, err)
-	}
-	if output.Len() != 0 {
-		t.Fatal("successful synchronization wrote a response before the control session could activate")
 	}
 }
 
@@ -124,7 +94,7 @@ func TestSynchronizeConfigurationRejectsUnnegotiatedForwardBeforeRegistryWork(t 
 		clientID: "client", sessionID: "session", authentication: authentication.Context{Mode: authentication.ModeShared},
 		writer: control.NewWriter(&output),
 	}, protocol.Envelope{RequestID: "request_one", Payload: payload})
-	if !errors.Is(err, errProxyRegistrationRejected) {
+	if !errors.Is(err, errConfigurationRejected) {
 		t.Fatalf("unexpected rejection: %v", err)
 	}
 	envelope, err := protocol.ReadControl(&output)
@@ -142,15 +112,6 @@ func TestSynchronizeConfigurationRejectsUnnegotiatedForwardBeforeRegistryWork(t 
 	}
 }
 
-func configurationTestFingerprint(t *testing.T, request protocol.SyncConfiguration) [sha256.Size]byte {
-	t.Helper()
-	payload, err := json.ToBytesError(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sha256.Sum256(payload)
-}
-
 func TestConfigurationSyncRejectsIncompleteDeclaration(t *testing.T) {
 	valid := protocol.ProxyDeclaration{Name: "ssh", Type: protocol.ProxyTypeTCP, RemotePort: 22022}
 	for _, request := range []protocol.SyncConfiguration{
@@ -163,6 +124,47 @@ func TestConfigurationSyncRejectsIncompleteDeclaration(t *testing.T) {
 		if _, rejection := session.checkDeclaration("request", request); rejection == nil || rejection.Code != "invalid_request" {
 			t.Fatalf("invalid declaration accepted: %+v", request)
 		}
+	}
+}
+
+func TestConfigurationDeclarationLimits(t *testing.T) {
+	entries := strings.Repeat("{},", limits.HardMaxBindingsPerClient-1) + "{}"
+	for _, test := range []struct {
+		name, format, entries, extra string
+		code                         protocol.ConfigurationErrorCode
+	}{
+		{"proxies", `{"proxies":[%s],"forwards":[],"revision":7}`, entries, ",{}", "capacity_exceeded"},
+		{"forwards", `{"forwards":[%s],"proxies":[],"revision":7}`, entries, ",{}", "forward_limit_exceeded"},
+		{"schemes", `{"proxies":[{"public_schemes":[%s]}],"forwards":[],"revision":7}`, `"http","https"`, `,"http"`, "invalid_proxy"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The revision can follow the oversized array.
+			declaration := func(items string) protocol.Envelope {
+				return protocol.Envelope{RequestID: "request", Payload: []byte(fmt.Sprintf(test.format, items))}
+			}
+			var request protocol.SyncConfiguration
+			if err := protocol.DecodePayload(declaration(test.entries), &request); err != nil ||
+				request.Revision != 7 || (test.name != "schemes" && len(request.Proxies)+len(request.Forwards) != limits.HardMaxBindingsPerClient) {
+				t.Fatalf("declarations at limit: %v", err)
+			}
+			for _, excess := range []string{test.extra, strings.Repeat(",null", 2048)} {
+				var output bytes.Buffer
+				session := &controlSession{writer: control.NewWriter(&output)}
+				_, err := (&Service{}).synchronizeConfiguration(session, declaration(test.entries+excess))
+				if !errors.Is(err, errConfigurationRejected) {
+					t.Fatalf("excess declarations: %v", err)
+				}
+				response, err := protocol.ReadControl(&output)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var result protocol.SyncConfigurationResult
+				if err := protocol.DecodePayload(response, &result); err != nil || result.Revision != 7 ||
+					result.Error == nil || result.Error.Code != test.code || result.Error.Retryable {
+					t.Fatalf("rejection = %+v, error = %v", result.Error, err)
+				}
+			}
+		})
 	}
 }
 
@@ -185,10 +187,11 @@ func TestConfigurationRejectionPreservesResponse(t *testing.T) {
 	var output bytes.Buffer
 	service := &Service{}
 	rejection := invalidConfigurationRequest("rejected")
+	rejection.ResourceName = "invalid\nname"
 	_, err := service.rejectConfigurationSync(&controlSession{
 		writer: control.NewWriter(&output),
 	}, "request_one", 7, rejection)
-	if !errors.Is(err, errProxyRegistrationRejected) {
+	if !errors.Is(err, errConfigurationRejected) {
 		t.Fatalf("unexpected rejection error: %v", err)
 	}
 	envelope, err := protocol.ReadControl(&output)
@@ -199,7 +202,7 @@ func TestConfigurationRejectionPreservesResponse(t *testing.T) {
 	if err := protocol.DecodePayload(envelope, &result); err != nil {
 		t.Fatal(err)
 	}
-	expected := protocol.SyncConfigurationResult{Revision: 7, Status: protocol.ConfigurationSyncStatusRejected, Error: rejection}
+	expected := protocol.SyncConfigurationResult{Revision: 7, Status: protocol.ConfigurationSyncStatusRejected, Error: invalidConfigurationRequest("rejected")}
 	if envelope.Type != protocol.MessageSyncConfigurationResult || envelope.RequestID != "request_one" || !reflect.DeepEqual(result, expected) {
 		t.Fatalf("unexpected rejection response: %+v, %+v", envelope, result)
 	}
@@ -236,7 +239,7 @@ func TestClosedRegistryConfigurationRejectionsAreRetryable(t *testing.T) {
 				writer: control.NewWriter(&output), capabilities: []protocol.Capability{protocol.CapabilityTCP},
 			}
 			_, err = service.synchronizeConfiguration(&session, protocol.Envelope{RequestID: "request", Payload: payload})
-			if !errors.Is(err, errProxyRegistrationRejected) {
+			if !errors.Is(err, errConfigurationRejected) {
 				t.Fatal(err)
 			}
 			frame, err := protocol.ReadControl(&output)

@@ -183,38 +183,29 @@ func TestClientRegistryRejectsNonIncreasingHeartbeatSequence(t *testing.T) {
 func TestClientRegistryRevokesOnlyMatchingAuthenticationGeneration(t *testing.T) {
 	registry := NewRegistry()
 	now := time.Now()
-	firstServer, firstPeer := net.Pipe()
-	defer firstServer.Close()
-	defer firstPeer.Close()
-	secondServer, secondPeer := net.Pipe()
-	defer secondServer.Close()
-	defer secondPeer.Close()
-	first := authentication.Context{
-		Mode:         authentication.ModeGoverned,
-		ClientID:     "client-one",
-		CredentialID: authentication.Selector("first-token-with-at-least-32-random-bytes"),
-		Generation:   1,
+	snapshot, err := authentication.NewSnapshot([]authentication.Record{
+		{Context: authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-one"}, Token: "test-one"},
+		{Context: authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-two"}, Token: "test-two"},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	second := authentication.Context{
-		Mode:         authentication.ModeGoverned,
-		ClientID:     "client-two",
-		CredentialID: authentication.Selector("second-token-with-at-least-32-random-bytes"),
-		Generation:   1,
+	store := authentication.NewStore(snapshot)
+	var first authentication.Context
+	for _, identity := range store.Load().Contexts() {
+		if identity.ClientID == "client-one" {
+			first = identity
+		}
+		id := "session-" + identity.ClientID
+		registry.RegisterAuthenticated(identity.ClientID, "", id, nil, now, identity)
+		registry.Activate(identity.ClientID, id, now)
 	}
-	registry.RegisterAuthenticated(
-		"client-one", "", "session-one", firstServer, now, first,
-	)
-	registry.Activate("client-one", "session-one", now)
-	registry.RegisterAuthenticated(
-		"client-two", "", "session-two", secondServer, now, second,
-	)
-	registry.Activate("client-two", "session-two", now)
-
-	revoked := registry.RevokeAuthentication([]authentication.Context{first})
+	store.ReplaceRevoking(snapshot, []authentication.Context{first})
+	revoked := registry.RevokeStale(store.Load())
 	if len(revoked) != 1 || revoked[0].ClientID != "client-one" {
 		t.Fatalf("unexpected revoked sessions: %#v", revoked)
 	}
-	if !heartbeatAccepted(registry, "client-two", "session-two", 1, now.Add(time.Second)) {
+	if !heartbeatAccepted(registry, "client-two", "session-client-two", 1, now.Add(time.Second)) {
 		t.Fatal("unrelated session was revoked")
 	}
 }

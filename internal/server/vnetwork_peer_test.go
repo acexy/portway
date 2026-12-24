@@ -55,6 +55,8 @@ func TestVNetReloadPublishesPolicyBeforePeerNotices(t *testing.T) {
 	notice := &pausedPeerNotice{started: make(chan struct{}), resume: make(chan struct{})}
 	runtime.attach("client-a", "session-a", 1, authentication.Context{}, control.NewWriter(notice), false)
 	runtime.attach("client-b", "session-b", 1, authentication.Context{}, control.NewWriter(discardConnection{}), false)
+	runtime.router.ActivateClient("client-a")
+	runtime.router.ActivateClient("client-b")
 	key, first, second := peerPairKey("client-a", "client-b")
 	runtime.peerPairs[key] = &serverVNetPeerPair{generation: 1, firstID: first, secondID: second, active: true}
 	candidate := configuration
@@ -78,7 +80,8 @@ func TestVNetReloadPublishesPolicyBeforePeerNotices(t *testing.T) {
 }
 
 func TestPeerCandidateBudgetAndLiteralAddressValidation(t *testing.T) {
-	invalid := []string{"example.test:7001", "127.0.0.1:7001", "0.0.0.0:7001", "224.0.0.1:7001", "192.168.0.1:0", "[::1]:7001"}
+	invalid := []string{"example.test:7001", "127.0.0.1:7001", "0.0.0.0:7001", "224.0.0.1:7001",
+		"192.168.0.1:0", "[::1]:7001", "169.254.0.1:7001", "255.255.255.255:7001"}
 	if candidates := normalizePeerCandidates(invalid); len(candidates) != 0 {
 		t.Fatalf("invalid host candidates were accepted: %v", candidates)
 	}
@@ -180,11 +183,12 @@ func TestPeerQuotaSurvivesReplacementAndReleasesOnRemoval(t *testing.T) {
 	if !runtime.canOfferPeerLocked("source", "next") || runtime.peerCounts["0"] != 0 {
 		t.Fatal("expired pair retained quota")
 	}
-	runtime.revokeClientPeers("source", "test")
+	runtime.revokePeersLocked("source", "test")
 	if len(runtime.peerCounts) != 0 || len(runtime.peerPairs) != 0 {
 		t.Fatal("revocation retained pair counts")
 	}
 }
+
 func TestPeerFlowMessageFlags(t *testing.T) {
 	service := &Service{vnetRuntime: &serverVNetRuntime{}}
 	session := &controlSession{capabilities: []protocol.Capability{

@@ -51,6 +51,16 @@ func TestForwardManagerKeepsDormantConfigurationAndRestoresListener(t *testing.T
 		Name: configuration.Name, Type: configuration.Type, BindingID: "binding", Generation: 3,
 	})
 	assertTCPAddressAvailable(t, address.String())
+
+	activation := protocol.ForwardBindingActivated{Name: configuration.Name, Type: configuration.Type, BindingID: "other", Generation: 4}
+	if err := manager.activate(activation); err == nil {
+		t.Fatal("policy update replaced the registered binding")
+	}
+	activation.BindingID = "binding"
+	if err := manager.activate(activation); err != nil {
+		t.Fatal(err)
+	}
+	assertTCPAddressUnavailable(t, address.String())
 }
 
 func TestForwardManagerRejectsMissingUDPServerLimits(t *testing.T) {

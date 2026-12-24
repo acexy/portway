@@ -19,7 +19,7 @@ func (s *Service) syncConfiguration(
 		return protocol.SyncConfigurationResult{}, err
 	}
 	request := config.ConfigurationDeclaration(1, s.configuration.Proxies, s.configuration.Forwards)
-	if err := writer.WriteRequest(
+	if err := writer.WriteWithRequestID(
 		protocol.MessageSyncConfiguration,
 		requestID,
 		request,
@@ -55,9 +55,12 @@ func (s *Service) syncConfiguration(
 		}
 		return result, nil
 	case protocol.ConfigurationSyncStatusRejected:
-		if result.Error == nil {
+		if result.Error == nil || !protocol.ValidErrorDetail(string(result.Error.Code), result.Error.Message) ||
+			(result.Error.ResourceName != "" && config.ValidateResourceName(result.Error.ResourceName) != nil) ||
+			(result.Error.ResourceKind != "" && result.Error.ResourceKind != protocol.ConfigurationResourceProxy &&
+				result.Error.ResourceKind != protocol.ConfigurationResourceForward) {
 			return protocol.SyncConfigurationResult{}, fmt.Errorf(
-				"%w: configuration rejected without an error",
+				"%w: invalid configuration rejection",
 				transport.ErrProtocol,
 			)
 		}

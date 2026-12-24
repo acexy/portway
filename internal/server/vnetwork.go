@@ -25,9 +25,6 @@ import (
 )
 
 const (
-	// vnetMTU leaves room for the QUIC Datagram and Portway peer frame on a
-	// minimum-size QUIC path without relying on outer IP fragmentation.
-	vnetMTU                 = 1150
 	vnetPoolTicketLifetime  = 10 * time.Second
 	vnetMaximumTrackedFlows = 65536
 	vnetChannelWriteTimeout = 5 * time.Second
@@ -41,14 +38,23 @@ type serverVNetSession struct {
 	peerNotifier           *vnetPeerNotifier
 	poolGeneration         uint64
 	configGeneration       uint64
+	assignmentState        protocol.VNetState
 	channelsOffered        bool
 	suspended              bool
 	lifecycleMutex         *sync.Mutex
 	peerRegistrationSecret []byte
 	peerFingerprint        string
 	peerCandidates         []protocol.VNetPeerCandidate
-	peerAddress            string
 	peerNegotiated         bool
+}
+
+func (session *serverVNetSession) retireAssignment() {
+	session.poolGeneration = 0
+	session.assignmentState = protocol.VNetStateDisabled
+	session.channelsOffered = false
+	session.peerRegistrationSecret = nil
+	session.peerFingerprint = ""
+	session.peerCandidates = nil
 }
 
 // serverVNetSessionSnapshot carries only the identity and writer needed by
@@ -141,26 +147,19 @@ func (runtime *serverVNetRuntime) prepareUserspaceTCPLocked(configuration config
 	if err != nil {
 		return
 	}
+	device := runtime.device
 	userspaceTCP, err := userspace.NewUserspaceTCP(
 		runtime.context,
 		netip.MustParseAddr(configuration.ServerIP),
 		prefix.Bits(),
-		vnetMTU,
-		runtime.sendUserspaceTCPPacket,
+		system.MTU,
+		func(packet []byte) error { return runtime.routeServerPacket(device, packet, false) },
 	)
 	if err != nil {
 		runtime.logger.Error("failed to initialize VNet userspace TCP/IP stack", err)
 		return
 	}
 	runtime.userspaceTCP = userspaceTCP
-}
-
-func (runtime *serverVNetRuntime) sendUserspaceTCPPacket(packet []byte) error {
-	destination, err := runtime.router.RouteServerPacket(packet, time.Now())
-	if err != nil {
-		return err
-	}
-	return runtime.dispatch(destination, packet)
 }
 
 func (runtime *serverVNetRuntime) attach(
@@ -248,12 +247,7 @@ func (runtime *serverVNetRuntime) suspend(clientID, sessionID string, active fun
 		return
 	}
 	session.suspended = true
-	session.channelsOffered = false
-	session.poolGeneration = 0
-	session.peerRegistrationSecret = nil
-	session.peerFingerprint = ""
-	session.peerCandidates = nil
-	session.peerAddress = ""
+	session.retireAssignment()
 	runtime.sessions[clientID] = session
 	if runtime.router != nil {
 		runtime.router.RemoveClient(clientID)
@@ -284,101 +278,87 @@ func (runtime *serverVNetRuntime) assign(clientID string, sessionID string) erro
 	return runtime.assignLocked(clientID, sessionID)
 }
 
+func (runtime *serverVNetRuntime) assignmentStateLocked() protocol.VNetState {
+	if !runtime.configuration.Enabled {
+		return protocol.VNetStateDisabled
+	}
+	if runtime.device == nil {
+		return protocol.VNetStateInstallationRequired
+	}
+	if config.EffectiveVNetNetworkMode(runtime.configuration) == config.VNetNetworkModeLoopback && runtime.userspaceTCP == nil {
+		return protocol.VNetStateFailed
+	}
+	return protocol.VNetStateEnabled
+}
+
 func (runtime *serverVNetRuntime) assignLocked(clientID string, sessionID string) error {
-	runtime.mutex.RLock()
-	session, exists := runtime.sessions[clientID]
-	configuration := runtime.configuration
-	configurationGeneration := runtime.configGeneration.Load()
-	deviceReady := runtime.device != nil
-	userspaceReady := runtime.userspaceTCP != nil
-	runtime.mutex.RUnlock()
-	if !exists || session.sessionID != sessionID {
-		return errors.New("VNet session is no longer current")
-	}
-	node, configured := config.VNetNode(configuration, clientID)
-	if !configured || session.suspended {
-		return nil
-	}
-	state := protocol.VNetStateDisabled
-	if configuration.Enabled {
-		state = protocol.VNetStateInstallationRequired
-		if deviceReady {
-			state = protocol.VNetStateEnabled
-			if config.EffectiveVNetNetworkMode(configuration) == config.VNetNetworkModeLoopback &&
-				!userspaceReady {
-				state = protocol.VNetStateFailed
-			}
-		}
-	}
-	poolGeneration := runtime.poolGeneration.Add(1)
 	registrationSecret := make([]byte, 32)
 	if _, err := rand.Read(registrationSecret); err != nil {
 		return fmt.Errorf("generate VNet peer registration ticket: %w", err)
 	}
 	runtime.mutex.Lock()
-	current := runtime.sessions[clientID]
-	if current.sessionID != sessionID {
+	current, exists := runtime.sessions[clientID]
+	if !exists || current.sessionID != sessionID {
 		runtime.mutex.Unlock()
 		return errors.New("VNet session is no longer current")
 	}
-	current.poolGeneration = poolGeneration
-	current.configGeneration = configurationGeneration
-	current.channelsOffered = false
-	if current.peerNegotiated && configuration.Enabled {
-		current.peerRegistrationSecret = registrationSecret
-	} else {
-		current.peerRegistrationSecret = nil
+	configuration := runtime.configuration
+	node, configured := config.VNetNode(configuration, clientID)
+	if !configured || current.suspended {
+		runtime.mutex.Unlock()
+		return nil
 	}
-	current.peerFingerprint = ""
-	current.peerCandidates = nil
-	current.peerAddress = ""
+	current.retireAssignment()
+	current.poolGeneration = runtime.poolGeneration.Add(1)
+	current.configGeneration = runtime.configGeneration.Load()
+	current.assignmentState = runtime.assignmentStateLocked()
+	if current.peerNegotiated && current.assignmentState == protocol.VNetStateEnabled {
+		current.peerRegistrationSecret = registrationSecret
+	}
 	runtime.sessions[clientID] = current
 	runtime.mutex.Unlock()
 	assignment := protocol.VNetAssignment{
 		NetworkMode: protocol.VNetNetworkMode(config.EffectiveVNetNetworkMode(configuration)),
 		CIDR:        configuration.CIDR, ClientIP: node.IP, ServerIP: configuration.ServerIP,
-		MTU: vnetMTU, PacketChannels: uint8(configuration.PacketChannels),
-		TransportGeneration: uint64(session.generation),
-		PoolGeneration:      poolGeneration, ConfigGeneration: current.configGeneration, State: state,
+		MTU: system.MTU, PacketChannels: uint8(configuration.PacketChannels),
+		TransportGeneration: uint64(current.generation),
+		PoolGeneration:      current.poolGeneration, ConfigGeneration: current.configGeneration, State: current.assignmentState,
 	}
 	if len(current.peerRegistrationSecret) != 0 {
 		assignment.PeerRegistrationTicket = base64.RawURLEncoding.EncodeToString(registrationSecret)
 	}
-	if err := session.writer.Write(protocol.MessageVNetAssignment, assignment); err != nil {
-		return err
-	}
-	return nil
+	return current.writer.Write(protocol.MessageVNetAssignment, assignment)
 }
 
 func (runtime *serverVNetRuntime) activate(clientID string, sessionID string, status protocol.VNetStatus) error {
 	unlock := runtime.lockSession(clientID, sessionID)
 	defer unlock()
-	runtime.mutex.RLock()
-	current := runtime.sessions[clientID]
-	_, configured := config.VNetNode(runtime.configuration, clientID)
-	enabled := runtime.configuration.Enabled
-	runtime.mutex.RUnlock()
-	if current.sessionID == sessionID && (!enabled || !configured || current.poolGeneration == 0 ||
-		status.PoolGeneration < current.poolGeneration) {
-		return nil
-	}
-	if status.State == protocol.VNetStateFailed {
-		if status.Code == "network_conflict" || status.Code == "userspace_stack_unavailable" {
-			return nil
-		}
-		return runtime.replaceFailedPoolLocked(clientID, sessionID, status)
-	}
-	if status.State != protocol.VNetStateReady {
+	if status.State != protocol.VNetStateReady && status.State != protocol.VNetStateFailed {
 		return nil
 	}
 	runtime.mutex.Lock()
 	session, exists := runtime.sessions[clientID]
+	// Only an enabled assignment can issue tickets or trigger client-side recovery.
+	// In particular, an echoed server failure must not start an assignment loop.
+	if !exists || session.sessionID != sessionID || session.poolGeneration == 0 ||
+		status.PoolGeneration < session.poolGeneration || session.assignmentState != protocol.VNetStateEnabled ||
+		runtime.assignmentStateLocked() != protocol.VNetStateEnabled {
+		runtime.mutex.Unlock()
+		return nil
+	}
 	configuration := runtime.configuration
 	configurationGeneration := session.configGeneration
-	if !exists || session.sessionID != sessionID || session.poolGeneration != status.PoolGeneration ||
-		status.ConfigGeneration != configurationGeneration {
+	if session.poolGeneration != status.PoolGeneration || status.ConfigGeneration != configurationGeneration {
 		runtime.mutex.Unlock()
-		return errors.New("VNet readiness status does not match the current assignment")
+		return errors.New("VNet status does not match the current assignment")
+	}
+	if status.State == protocol.VNetStateFailed {
+		runtime.mutex.Unlock()
+		if status.Code == "network_conflict" || status.Code == "userspace_stack_unavailable" {
+			return nil
+		}
+		runtime.broker.Remove(clientID, sessionID)
+		return runtime.assignLocked(clientID, sessionID)
 	}
 	if session.channelsOffered {
 		runtime.mutex.Unlock()
@@ -396,7 +376,7 @@ func (runtime *serverVNetRuntime) activate(clientID string, sessionID string, st
 		ClientID: clientID, SessionID: sessionID,
 		TransportGeneration: uint64(session.generation), VirtualIP: node.IP,
 		PoolGeneration: status.PoolGeneration, ChannelCount: uint8(configuration.PacketChannels),
-		MTU: vnetMTU, WriteTimeout: vnetChannelWriteTimeout, Authentication: session.authentication,
+		MTU: system.MTU, WriteTimeout: vnetChannelWriteTimeout, Authentication: session.authentication,
 	}, vnetPoolTicketLifetime)
 	if err != nil {
 		runtime.resetOffered(clientID, sessionID, status.PoolGeneration)
@@ -417,31 +397,6 @@ func (runtime *serverVNetRuntime) activate(clientID string, sessionID string, st
 		}
 	}
 	return nil
-}
-
-func (runtime *serverVNetRuntime) replaceFailedPool(
-	clientID string,
-	sessionID string,
-	status protocol.VNetStatus,
-) error {
-	unlock := runtime.lockSession(clientID, sessionID)
-	defer unlock()
-	return runtime.replaceFailedPoolLocked(clientID, sessionID, status)
-}
-
-func (runtime *serverVNetRuntime) replaceFailedPoolLocked(clientID, sessionID string, status protocol.VNetStatus) error {
-	runtime.mutex.Lock()
-	session, exists := runtime.sessions[clientID]
-	if !exists || session.sessionID != sessionID || session.poolGeneration != status.PoolGeneration ||
-		status.ConfigGeneration != session.configGeneration {
-		runtime.mutex.Unlock()
-		return errors.New("VNet failure status does not match the current assignment")
-	}
-	session.channelsOffered = false
-	runtime.sessions[clientID] = session
-	runtime.mutex.Unlock()
-	runtime.broker.Remove(clientID, sessionID)
-	return runtime.assignLocked(clientID, sessionID)
 }
 
 func (runtime *serverVNetRuntime) hasSession(clientID string) bool {
@@ -482,6 +437,17 @@ func (runtime *serverVNetRuntime) bind(
 			return inbound.Stream.SetDeadline(time.Time{})
 		},
 		func(pool *vnet.Pool) {
+			runtime.mutex.RLock()
+			session := runtime.sessions[binding.ClientID]
+			current := !session.suspended && pool.MatchesSession(session.sessionID, session.poolGeneration)
+			if current {
+				runtime.router.ActivateClient(binding.ClientID)
+			}
+			runtime.mutex.RUnlock()
+			if !current {
+				runtime.broker.RemoveGeneration(binding.ClientID, binding.SessionID, binding.PoolGeneration)
+				return
+			}
 			runtime.waitGroup.Go(func() {
 				err := pool.RunReaders(func(packet []byte) error {
 					return runtime.routeClientPacket(binding.ClientID, binding.SessionID, binding.PoolGeneration, packet)
@@ -562,5 +528,7 @@ func (runtime *serverVNetRuntime) Close() {
 }
 
 func (runtime *serverVNetRuntime) String() string {
+	runtime.mutex.RLock()
+	defer runtime.mutex.RUnlock()
 	return fmt.Sprintf("VNet(%s)", runtime.configuration.CIDR)
 }

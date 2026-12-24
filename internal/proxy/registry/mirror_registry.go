@@ -225,14 +225,13 @@ func (manager *Registry) replaceMirrorGroupsLocked(candidatesTCP, candidatesUDP 
 		group.udpEndpoint.SetHandler(func(source netip.AddrPort, payload []byte) {
 			manager.handleMirrorDatagram(group, source, payload)
 		})
-		for clientID, binding := range group.udpMembers {
-			binding.runtime.SetResponseEnabled(clientID == group.configuration.PrimaryClientID)
-		}
+		group.publishUDPResponder()
 	}
 	for port := range removedTCP {
 		delete(manager.endpoints, port)
 	}
-	for port := range removedUDP {
+	for port, endpoint := range removedUDP {
+		endpoint.SetResponder(nil)
 		delete(manager.udpEndpoints, port)
 	}
 
@@ -243,8 +242,15 @@ func (manager *Registry) replaceMirrorGroupsLocked(candidatesTCP, candidatesUDP 
 		for _, binding := range removedUDPBindings {
 			binding.close()
 		}
-
 	}
+}
+
+func (group *mirrorGroup) publishUDPResponder() {
+	var responder *proxyudp.Binding
+	if primary := group.udpMembers[group.configuration.PrimaryClientID]; primary != nil {
+		responder = primary.runtime
+	}
+	group.udpEndpoint.SetResponder(responder)
 }
 
 func (group *mirrorGroup) allows(clientID string, state *clientState) bool {

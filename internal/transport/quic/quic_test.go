@@ -231,7 +231,8 @@ func TestQUICControlAndDataStreams(t *testing.T) {
 	if dataInbound.Role != protocol.RoleData {
 		t.Fatalf("unexpected data role %d", dataInbound.Role)
 	}
-	if dataInbound.ConnectionID != controlInbound.ConnectionID ||
+	if dataInbound.ParentControl != controlInbound.Stream ||
+		dataInbound.ConnectionID != controlInbound.ConnectionID ||
 		dataInbound.Generation != controlInbound.Generation {
 		t.Fatal("QUIC streams from one connection did not share identity")
 	}
@@ -417,6 +418,31 @@ func TestQUICReconnectUsesNewGeneration(t *testing.T) {
 		secondInbound.Generation <= firstInbound.Generation ||
 		secondInbound.ConnectionID == firstInbound.ConnectionID {
 		t.Fatal("QUIC reconnect reused an old connection generation")
+	}
+
+	// Leave a real data stream in the adapter's delivery queue at shutdown.
+	data, err := secondSession.OpenDataStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if _, err := data.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case queued := <-server.results:
+		if queued.inbound.ParentControl != secondInbound.Stream {
+			t.Fatal("reconnected stream has the wrong control owner")
+		}
+		server.results <- queued
+	case <-ctx.Done():
+		t.Fatal("data stream was not queued")
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Accept(t.Context()); !errors.Is(err, net.ErrClosed) || len(server.results) != 0 {
+		t.Fatalf("closed adapter retained an inbound stream: %v", err)
 	}
 }
 

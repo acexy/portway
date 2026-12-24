@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/authentication"
@@ -93,6 +94,34 @@ func TestVNetOffersAreIssuedOnlyAfterClientReadiness(t *testing.T) {
 	}
 }
 
+func TestVNetInactiveAssignmentCannotIssueTickets(t *testing.T) {
+	configuration := config.DefaultServer().VirtualNetwork
+	configuration.Enabled = true
+	configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 22, End: 22}}
+	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
+	runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, nil)
+	defer runtime.Close()
+	runtime.attach("managed-a", "session-a", 1, authentication.Context{}, control.NewWriter(discardConnection{}), false)
+	if err := runtime.assign("managed-a", "session-a"); err != nil {
+		t.Fatal(err)
+	}
+	runtime.mutex.Lock()
+	session := runtime.sessions["managed-a"]
+	// Device recovery must not retroactively turn the old assignment into Enabled.
+	runtime.device = newBlockingVNetDevice()
+	runtime.mutex.Unlock()
+	for _, state := range []protocol.VNetState{protocol.VNetStateReady, protocol.VNetStateFailed} {
+		if err := runtime.activate("managed-a", "session-a", protocol.VNetStatus{
+			State: state, PoolGeneration: session.poolGeneration, ConfigGeneration: session.configGeneration,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runtime.broker.Statistics().Pending != 0 || !runtime.poolIsCurrent("managed-a", "session-a", session.poolGeneration) {
+		t.Fatal("inactive assignment issued tickets or triggered a replacement")
+	}
+}
+
 func TestVNetFailedPoolReceivesFreshAssignment(t *testing.T) {
 	configuration := config.DefaultServer().VirtualNetwork
 	configuration.Enabled = true
@@ -148,34 +177,36 @@ func TestVNetFailedPoolReceivesFreshAssignment(t *testing.T) {
 }
 
 func TestVNetReconcileDoesNotReplaceAssignmentWhileDeviceIsReady(t *testing.T) {
-	configuration := config.DefaultServer().VirtualNetwork
-	configuration.Enabled = true
-	configuration.PacketChannels = 1
-	configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 80, End: 80}}
-	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
-	runtime := newServerVNetRuntime(
-		context.Background(), logging.New("test"), configuration, newBlockingVNetDevice(),
-	)
-	defer runtime.Close()
-	serverConnection, clientConnection := net.Pipe()
-	defer clientConnection.Close()
-	runtime.attach("managed-a", "session-a", transport.Generation(1), authentication.Context{
-		Mode: authentication.ModeManaged, ClientID: "managed-a",
-	}, control.NewWriter(serverConnection), false)
+	synctest.Test(t, func(t *testing.T) {
+		configuration := config.DefaultServer().VirtualNetwork
+		configuration.Enabled = true
+		configuration.PacketChannels = 1
+		configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 80, End: 80}}
+		configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
+		runtime := newServerVNetRuntime(
+			context.Background(), logging.New("test"), configuration, newBlockingVNetDevice(),
+		)
+		defer runtime.Close()
+		serverConnection, clientConnection := net.Pipe()
+		defer clientConnection.Close()
+		runtime.attach("managed-a", "session-a", transport.Generation(1), authentication.Context{
+			Mode: authentication.ModeManaged, ClientID: "managed-a",
+		}, control.NewWriter(serverConnection), false)
 
-	first := assignAndReadVNetAssignment(t, runtime, clientConnection)
-	if err := clientConnection.SetReadDeadline(time.Now().Add(1200 * time.Millisecond)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := protocol.ReadControl(clientConnection); err == nil {
-		t.Fatal("ready VNet device caused an unsolicited replacement assignment")
-	}
-	runtime.mutex.RLock()
-	current := runtime.sessions["managed-a"]
-	runtime.mutex.RUnlock()
-	if current.poolGeneration != first.PoolGeneration {
-		t.Fatal("ready VNet device replaced the current pool generation")
-	}
+		first := assignAndReadVNetAssignment(t, runtime, clientConnection)
+		if err := clientConnection.SetReadDeadline(time.Now().Add(1200 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := protocol.ReadControl(clientConnection); err == nil {
+			t.Fatal("ready VNet device caused an unsolicited replacement assignment")
+		}
+		runtime.mutex.RLock()
+		current := runtime.sessions["managed-a"]
+		runtime.mutex.RUnlock()
+		if current.poolGeneration != first.PoolGeneration {
+			t.Fatal("ready VNet device replaced the current pool generation")
+		}
+	})
 }
 
 func assignAndReadVNetAssignment(

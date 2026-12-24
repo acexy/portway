@@ -86,10 +86,7 @@ func TestPoolPublicationWaitsForEveryAcknowledgement(t *testing.T) {
 
 func TestDisabledRouterClearsAndRejectsFlows(t *testing.T) {
 	configuration := testVNetConfiguration()
-	router, err := NewRouter(configuration, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := newOnlineRouter(t, configuration, 16)
 	packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 8080)
 	if _, err := router.RouteClientPacket("client-a", packet, time.Now()); err != nil {
 		t.Fatal(err)

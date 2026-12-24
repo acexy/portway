@@ -99,21 +99,6 @@ func serverTokenHandshake(
 	rawConnection net.Conn,
 	credentials *authentication.Store,
 	allowedRoles []protocol.Role,
-) (*secureConnection, protocol.Role, error) {
-	secureConnection, role, _, err := serverTokenHandshakeContext(
-		ctx,
-		rawConnection,
-		credentials,
-		allowedRoles,
-	)
-	return secureConnection, role, err
-}
-
-func serverTokenHandshakeContext(
-	ctx context.Context,
-	rawConnection net.Conn,
-	credentials *authentication.Store,
-	allowedRoles []protocol.Role,
 ) (*secureConnection, protocol.Role, authentication.Context, error) {
 	if credentials == nil {
 		return nil, protocol.RoleUnknown, authentication.Context{}, ErrAuthentication

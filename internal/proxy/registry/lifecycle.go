@@ -81,12 +81,15 @@ func (manager *Registry) suspendLocked(clientID string, state *clientState) func
 	state.active = false
 	state.suspended = true
 	sessionID := state.sessionID
-	httpBindings := coll.MapValues(state.httpProxies)
+	stopRequests := make([]func(), 0, len(state.httpProxies))
+	for _, binding := range state.httpProxies {
+		stopRequests = append(stopRequests, binding.runtime.Suspend())
+	}
 	udpBindings := coll.MapValues(state.udpProxies)
 	return func() {
 		manager.linkBroker.CancelSession(clientID, sessionID)
-		for _, binding := range httpBindings {
-			binding.runtime.CloseIdleConnections()
+		for _, stop := range stopRequests {
+			stop()
 		}
 		for _, binding := range udpBindings {
 			binding.runtime.Suspend()
@@ -114,66 +117,71 @@ func (manager *Registry) Detach(clientID string, sessionID string) func() {
 	delete(manager.clients, clientID)
 	endpoints := make(map[uint16]*proxytcp.Endpoint, len(state.tcpProxies))
 	for _, binding := range state.tcpProxies {
-		endpoint := binding.endpoint
-		if group := manager.tcpMirrorGroups[binding.declaration.RemotePort]; group != nil &&
-			group.tcpMembers[clientID] == binding {
-			delete(group.tcpMembers, clientID)
-			if len(group.tcpMembers) == 0 && group.tcpEndpoint == endpoint {
-				for session := range group.tcpSessions {
-					session.Cancel()
-				}
-				group.tcpEndpoint = nil
-				delete(manager.endpoints, binding.declaration.RemotePort)
-				endpoints[binding.declaration.RemotePort] = endpoint
-			}
-		} else if manager.endpoints[binding.declaration.RemotePort] == endpoint {
-			delete(manager.endpoints, binding.declaration.RemotePort)
-			delete(manager.endpointBindings, binding.declaration.RemotePort)
-			endpoints[binding.declaration.RemotePort] = endpoint
-		}
+		manager.detachTCPBindingLocked(binding, endpoints)
 	}
 	udpEndpoints := make(map[uint16]*proxyudp.Endpoint, len(state.udpProxies))
-	udpBindings := make([]*udpProxyBinding, 0, len(state.udpProxies))
 	for _, binding := range state.udpProxies {
-		endpoint := binding.endpoint
-		if group := manager.udpMirrorGroups[binding.declaration.RemotePort]; group != nil &&
-			group.udpMembers[clientID] == binding {
-			delete(group.udpMembers, clientID)
-			if len(group.udpMembers) == 0 && group.udpEndpoint == endpoint {
-				group.udpEndpoint = nil
-				delete(manager.udpEndpoints, binding.declaration.RemotePort)
-				udpEndpoints[binding.declaration.RemotePort] = endpoint
-			}
-		} else if manager.udpEndpoints[binding.declaration.RemotePort] == endpoint {
-			delete(manager.udpEndpoints, binding.declaration.RemotePort)
-			delete(manager.udpEndpointBindings, binding.declaration.RemotePort)
-			udpEndpoints[binding.declaration.RemotePort] = endpoint
-		}
-		udpBindings = append(udpBindings, binding)
+		manager.detachUDPBindingLocked(binding, udpEndpoints)
 	}
-	httpBindings := make([]*httpProxyBinding, 0, len(state.httpProxies))
 	for _, binding := range state.httpProxies {
 		if manager.httpDomains[binding.declaration.Domain] == binding {
 			delete(manager.httpDomains, binding.declaration.Domain)
 		}
-		httpBindings = append(httpBindings, binding)
 	}
 	manager.mutex.Unlock()
 
-	var closeOnce sync.Once
-	return func() {
-		closeOnce.Do(func() {
-			closeTCPEndpoints(endpoints)
-			closeUDPEndpoints(udpEndpoints)
-			manager.linkBroker.CancelSession(clientID, sessionID)
-			for _, binding := range httpBindings {
-				binding.close()
-			}
-			for _, binding := range udpBindings {
-				binding.close()
-			}
-		})
+	return sync.OnceFunc(func() {
+		closeTCPEndpoints(endpoints)
+		closeUDPEndpoints(udpEndpoints)
+		manager.linkBroker.CancelSession(clientID, sessionID)
+		closeHTTPBindings(state.httpProxies, nil)
+		closeUDPBindings(state.udpProxies, nil)
+	})
+}
+
+// A replacement may already own the same endpoint. Only the current binding
+// can detach its route, and only the last mirror member retires the socket.
+func (manager *Registry) detachTCPBindingLocked(binding *tcpProxyBinding, retired map[uint16]*proxytcp.Endpoint) {
+	port := binding.declaration.RemotePort
+	if group := manager.tcpMirrorGroups[port]; group != nil {
+		if group.tcpMembers[binding.clientID] != binding {
+			return
+		}
+		delete(group.tcpMembers, binding.clientID)
+		if len(group.tcpMembers) != 0 {
+			return
+		}
+		for session := range group.tcpSessions {
+			session.Cancel()
+		}
+		group.tcpEndpoint = nil
+	} else if manager.endpointBindings[port] != binding {
+		return
 	}
+	delete(manager.endpoints, port)
+	delete(manager.endpointBindings, port)
+	retired[port] = binding.endpoint
+}
+
+func (manager *Registry) detachUDPBindingLocked(binding *udpProxyBinding, retired map[uint16]*proxyudp.Endpoint) {
+	port := binding.declaration.RemotePort
+	if group := manager.udpMirrorGroups[port]; group != nil {
+		if group.udpMembers[binding.clientID] != binding {
+			return
+		}
+		delete(group.udpMembers, binding.clientID)
+		if len(group.udpMembers) != 0 {
+			group.publishUDPResponder()
+			return
+		}
+		group.udpEndpoint = nil
+	} else if manager.udpEndpointBindings[port] != binding {
+		return
+	}
+	binding.endpoint.SetResponder(nil)
+	delete(manager.udpEndpoints, port)
+	delete(manager.udpEndpointBindings, port)
+	retired[port] = binding.endpoint
 }
 
 // Close releases all registry-owned resources.

@@ -35,7 +35,7 @@ transport:
     # Optional when transport.type=quic.
     # CA bundle used exclusively to verify the server certificate.
     # Leave empty to use the operating system trust store instead.
-    # Copy the root CA from "portwayd gen cert" to this path under the client working directory.
+    # Copy the root CA from "portwayd gen cert" to this path relative to the client YAML file.
     ca_file: ./certs/root-ca.crt
 
 # * Required. Portway application identity settings.
@@ -131,9 +131,9 @@ forwards:
       ip: 127.0.0.1
       # * Required. Client-side listening port, range 1-65535.
       port: 15432
-    # * Required. Canonical target IP reachable from portwayd; hostnames are
-    # not accepted. The server checks this IP and port against its global
-    # Forward allowlist and any Governed client permissions.
+    # * Required. Use a canonical unicast IP reachable from portwayd.
+    # Hostnames, IPv4-mapped IPv6 addresses and IPv6 zones are invalid.
+    # The target must pass the global and any Governed allowlists.
     target:
       ip: 10.20.1.15
       # * Required. Server-side target port, range 1-65535.

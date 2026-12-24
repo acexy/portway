@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/netip"
 	"sync"
 	"time"
 
@@ -118,7 +117,7 @@ func (registry *Registry) Sync(
 	authenticationContext authentication.Context,
 	maxActiveLinks int,
 	declarations []protocol.ForwardDeclaration,
-) ([]protocol.ForwardResult, *protocol.ForwardError) {
+) ([]protocol.ForwardResult, *SyncError) {
 	transaction, synchronizationError := registry.BeginSync(
 		clientID,
 		sessionID,
@@ -132,7 +131,7 @@ func (registry *Registry) Sync(
 	}
 	results := append([]protocol.ForwardResult(nil), transaction.Results()...)
 	if !transaction.Commit() {
-		return nil, forwardError(
+		return nil, newSyncError(
 			protocol.ForwardErrorSessionInactive,
 			"",
 			"Forward generation changed while synchronizing",
@@ -145,29 +144,28 @@ func (registry *Registry) Sync(
 func (registry *Registry) Validate(
 	authenticationContext authentication.Context,
 	declarations []protocol.ForwardDeclaration,
-) *protocol.ForwardError {
+) *SyncError {
 	if len(declarations) > limits.HardMaxBindingsPerClient {
-		return forwardError(protocol.ForwardErrorLimitExceeded, "", "client Forward limit exceeded")
+		return newSyncError(protocol.ForwardErrorLimitExceeded, "", "client Forward limit exceeded")
 	}
 	names := make(map[string]struct{}, len(declarations))
 	for _, declaration := range declarations {
-		address, addressError := netip.ParseAddr(declaration.TargetIP)
 		if config.ValidateResourceName(declaration.Name) != nil || declaration.TargetPort == 0 ||
-			addressError != nil || address.String() != declaration.TargetIP {
-			return forwardError(protocol.ForwardErrorInvalidForward, declaration.Name, "invalid Forward declaration")
+			!config.ValidForwardTargetIP(declaration.TargetIP) {
+			return newSyncError(protocol.ForwardErrorInvalidForward, declaration.Name, "invalid Forward declaration")
 		}
 		switch declaration.Type {
 		case protocol.ForwardTypeTCP, protocol.ForwardTypeUDP:
 		default:
-			return forwardError(protocol.ForwardErrorInvalidForward, declaration.Name, "invalid Forward type")
+			return newSyncError(protocol.ForwardErrorInvalidForward, declaration.Name, "invalid Forward type")
 		}
 		if _, duplicate := names[declaration.Name]; duplicate {
-			return forwardError(protocol.ForwardErrorInvalidForward, declaration.Name, "duplicate Forward name")
+			return newSyncError(protocol.ForwardErrorInvalidForward, declaration.Name, "duplicate Forward name")
 		}
 		names[declaration.Name] = struct{}{}
 		configured, _ := registry.policy(authenticationContext, declaration)
 		if !configured {
-			return forwardError(protocol.ForwardErrorTargetNotAllowed, declaration.Name, "Forward target is not allowed")
+			return newSyncError(protocol.ForwardErrorTargetNotAllowed, declaration.Name, "Forward target is not allowed")
 		}
 	}
 	return nil
@@ -265,10 +263,7 @@ func (registry *Registry) handlerFactory(current binding) link.StreamHandlerFact
 	case protocol.ForwardTypeTCP:
 		return forwardtcp.TargetHandlerFactory(address, forwardTargetDialTimeout, authorize)
 	case protocol.ForwardTypeUDP:
-		configuration := registry.udpConfig()
-		return forwardudp.TargetHandlerFactory(
-			address, configuration.MaxDatagramSize, configuration.LinkWriteTimeout, configuration.AssociationIdleTimeout, authorize,
-		)
+		return forwardudp.TargetHandlerFactory(address, forwardTargetDialTimeout, registry.udpConfig(), authorize)
 	default:
 		return func(context.Context) (link.StreamHandler, func(), error) {
 			return nil, nil, errors.New("unsupported Forward type")
@@ -321,7 +316,7 @@ func (registry *Registry) PublishPolicy(
 			if wasActive && (!active || changed) {
 				notifications.add(current.writer, protocol.MessageForwardBindingRevoked, protocol.ForwardBindingRevoked{
 					Name: current.declaration.Name, Type: current.declaration.Type,
-					BindingID: current.bindingID, Generation: generation, Reason: "policy_changed",
+					BindingID: current.bindingID, Generation: generation, Reason: protocol.ForwardPolicyChanged,
 				})
 			}
 			if active && (!wasActive || changed) {
@@ -363,8 +358,15 @@ func (registry *Registry) bindingLocked(clientID, sessionID, name string) *bindi
 	return nil
 }
 
-func forwardError(code protocol.ForwardErrorCode, name string, message string) *protocol.ForwardError {
-	return &protocol.ForwardError{Code: code, ForwardName: name, Message: message, Retryable: false}
+// SyncError identifies the declaration that prevented the entire set from being applied.
+type SyncError struct {
+	Code        protocol.ForwardErrorCode
+	ForwardName string
+	Message     string
+}
+
+func newSyncError(code protocol.ForwardErrorCode, name string, message string) *SyncError {
+	return &SyncError{Code: code, ForwardName: name, Message: message}
 }
 
 func rejectedOffer(
@@ -377,6 +379,6 @@ func rejectedOffer(
 		Name:      request.Name,
 		Type:      request.Type,
 		BindingID: request.BindingID,
-		Error:     forwardError(code, request.Name, message),
+		Error:     &protocol.ForwardError{Code: code, Message: message},
 	}
 }

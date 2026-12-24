@@ -37,14 +37,7 @@ func TestGeneratedConfigurationsAreValidAndRefuseOverwrite(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			workingDirectory := t.TempDir()
-			previousDirectory, err := os.Getwd()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chdir(workingDirectory); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chdir(previousDirectory) })
+			t.Chdir(workingDirectory)
 
 			path, err := Generate(testCase.target, testCase.full)
 			if err != nil {

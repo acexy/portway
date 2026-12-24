@@ -2,14 +2,10 @@ package server
 
 import (
 	"context"
-	"io"
 	"net"
 	"testing"
-	"time"
 
-	"github.com/acexy/portway/internal/client"
 	"github.com/acexy/portway/internal/config"
-	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
 )
 
@@ -36,23 +32,8 @@ func runTCPForwardEndToEnd(t *testing.T, serverConfiguration config.ServerConfig
 		Target: config.EndpointConfig{IP: "127.0.0.1", Port: uint16(target.Addr().(*net.TCPAddr).Port)},
 	}}
 
-	cancelServer, serverErrors, cancelClient, clientErrors := runForwardServices(
-		t, serverConfiguration, clientConfiguration,
-	)
-	visitor := dialWithRetry(t, listenAddress.String(), 10*time.Second)
-	message := []byte("portway TCP Forward")
-	if _, err := visitor.Write(message); err != nil {
-		t.Fatal(err)
-	}
-	response := make([]byte, len(message))
-	if _, err := io.ReadFull(visitor, response); err != nil {
-		t.Fatal(err)
-	}
-	if string(response) != string(message) {
-		t.Fatalf("unexpected TCP Forward response %q", response)
-	}
-	visitor.Close()
-	stopForwardServices(t, cancelClient, clientErrors, cancelServer, serverErrors)
+	startTestServices(t, serverConfiguration, clientConfiguration)
+	requireTCPEcho(t, listenAddress.String())
 }
 
 func TestUDPForwardEndToEnd(t *testing.T) {
@@ -78,32 +59,8 @@ func runUDPForwardEndToEnd(t *testing.T, serverConfiguration config.ServerConfig
 		Target: config.EndpointConfig{IP: "127.0.0.1", Port: uint16(target.LocalAddr().(*net.UDPAddr).Port)},
 	}}
 
-	cancelServer, serverErrors, cancelClient, clientErrors := runForwardServices(
-		t, serverConfiguration, clientConfiguration,
-	)
-	visitor, err := net.DialUDP("udp", nil, listenAddress)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer visitor.Close()
-	message := []byte("portway UDP Forward")
-	response := make([]byte, 128)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		_, _ = visitor.Write(message)
-		_ = visitor.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		length, err := visitor.Read(response)
-		if err == nil {
-			if string(response[:length]) != string(message) {
-				t.Fatalf("unexpected UDP Forward response %q", response[:length])
-			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("UDP Forward did not become ready: %v", err)
-		}
-	}
-	stopForwardServices(t, cancelClient, clientErrors, cancelServer, serverErrors)
+	startTestServices(t, serverConfiguration, clientConfiguration)
+	requireUDPEcho(t, listenAddress)
 }
 
 func TestTCPForwardGovernedEndToEnd(t *testing.T) {
@@ -167,19 +124,8 @@ func runRestrictedTCPForwardEndToEnd(t *testing.T, mode protocol.ManagementMode)
 			},
 		}
 	}
-	cancelServer, serverErrors, cancelClient, clientErrors := runForwardServices(t, serverConfiguration, clientConfiguration)
-	visitor := dialWithRetry(t, listenAddress.String(), 10*time.Second)
-	message := []byte("portway restricted TCP Forward")
-	_, _ = visitor.Write(message)
-	response := make([]byte, len(message))
-	if _, err := io.ReadFull(visitor, response); err != nil {
-		t.Fatal(err)
-	}
-	if string(response) != string(message) {
-		t.Fatalf("unexpected %s Forward response %q", mode, response)
-	}
-	visitor.Close()
-	stopForwardServices(t, cancelClient, clientErrors, cancelServer, serverErrors)
+	startTestServices(t, serverConfiguration, clientConfiguration)
+	requireTCPEcho(t, listenAddress.String())
 }
 
 func loopbackForwardPolicy() config.ForwardServerConfig {
@@ -189,41 +135,4 @@ func loopbackForwardPolicy() config.ForwardServerConfig {
 		TCP:     config.ForwardPortPermission{PortRanges: ports},
 		UDP:     config.ForwardPortPermission{PortRanges: ports},
 	}}}
-}
-
-func runForwardServices(
-	t *testing.T,
-	serverConfiguration config.ServerConfig,
-	clientConfiguration config.ClientConfig,
-) (context.CancelFunc, chan error, context.CancelFunc, chan error) {
-	t.Helper()
-	serverContext, cancelServer := context.WithCancel(context.Background())
-	serverErrors := make(chan error, 1)
-	go func() {
-		serverErrors <- NewService(logging.New("test-forward-server"), serverConfiguration).Run(serverContext)
-	}()
-	clientContext, cancelClient := context.WithCancel(context.Background())
-	clientErrors := make(chan error, 1)
-	go func() {
-		clientErrors <- client.NewService(logging.New("test-forward-client"), clientConfiguration).Run(clientContext)
-	}()
-	return cancelServer, serverErrors, cancelClient, clientErrors
-}
-
-func stopForwardServices(
-	t *testing.T,
-	cancelClient context.CancelFunc,
-	clientErrors chan error,
-	cancelServer context.CancelFunc,
-	serverErrors chan error,
-) {
-	t.Helper()
-	cancelClient()
-	if err := waitServiceResult(clientErrors); err != nil {
-		t.Fatalf("Forward client stopped with error: %v", err)
-	}
-	cancelServer()
-	if err := waitServiceResult(serverErrors); err != nil {
-		t.Fatalf("Forward server stopped with error: %v", err)
-	}
 }

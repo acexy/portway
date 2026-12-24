@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -19,11 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/acexy/portway/internal/client"
 	"github.com/acexy/portway/internal/config"
-	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
+	"gopkg.in/yaml.v3"
 )
 
 func TestHTTPProxyOverQUICEndToEnd(t *testing.T) {
@@ -40,49 +38,51 @@ func TestHTTPProxyOverQUICEndToEnd(t *testing.T) {
 		writer.WriteHeader(http.StatusCreated)
 		_, _ = writer.Write(body)
 	}))
-	defer backend.Close()
+	t.Cleanup(backend.Close)
 	backendAddress := backend.Listener.Addr().(*net.TCPAddr)
 
-	quicAddress := reserveUDPAddress(t)
+	serverConfiguration, clientConfiguration := testTransportConfigurations(t, transport.TypeQUIC)
 	httpAddress := reserveTCPAddress(t)
-	certificateFile, keyFile := writeQUICServerCertificate(t)
-	token := "test-token-with-at-least-32-random-bytes"
-
-	serverConfiguration := config.DefaultServer()
-	serverConfiguration.Transport.Type = transport.TypeQUIC
-	serverConfiguration.Transport.ListenAddress = quicAddress.String()
-	serverConfiguration.Transport.QUIC.CertFile = certificateFile
-	serverConfiguration.Transport.QUIC.KeyFile = keyFile
-	serverConfiguration.Proxies.BindIP = "127.0.0.1"
 	serverConfiguration.Proxies.HTTP.ListenAddress = httpAddress.String()
-	serverConfiguration.Authentication.SharedToken = &token
-	serverContext, cancelServer := context.WithCancel(context.Background())
-	serverErrors := make(chan error, 1)
-	serverService := NewService(logging.New("test-http-quic-server"), serverConfiguration)
-	go func() {
-		serverErrors <- serverService.Run(serverContext)
-	}()
-
-	clientConfiguration := config.DefaultClient()
 	clientConfiguration.Authentication.ClientID = "http-quic-end-to-end-client"
-	clientConfiguration.Transport.Type = transport.TypeQUIC
-	clientConfiguration.Transport.ServerAddress = quicAddress.String()
-	clientConfiguration.Transport.QUIC.ServerName = "localhost"
-	clientConfiguration.Transport.QUIC.CAFile = certificateFile
-	clientConfiguration.Authentication.Token = token
 	clientConfiguration.Proxies = []config.ProxyConfig{{
 		Name: "web", Type: "http",
 		Local: config.EndpointConfig{IP: "127.0.0.1", Port: uint16(backendAddress.Port)},
 		Public: config.ProxyPublicConfig{Domain: "app.example.com",
 			Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}},
 	}}
-	clientContext, cancelClient := context.WithCancel(context.Background())
-	clientErrors := make(chan error, 1)
-	clientService := client.NewService(logging.New("test-http-quic-client"), clientConfiguration)
-	go func() {
-		clientErrors <- clientService.Run(clientContext)
-	}()
+	// Run from outside the YAML directory so both sides must resolve their own files.
+	directory := filepath.Dir(serverConfiguration.Transport.QUIC.CertFile)
+	serverConfiguration.Transport.QUIC.CertFile = filepath.Base(serverConfiguration.Transport.QUIC.CertFile)
+	serverConfiguration.Transport.QUIC.KeyFile = filepath.Base(serverConfiguration.Transport.QUIC.KeyFile)
+	clientConfiguration.Transport.QUIC.CAFile = filepath.Base(clientConfiguration.Transport.QUIC.CAFile)
+	writeConfig := func(name string, value any) string {
+		t.Helper()
+		data, err := yaml.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(directory, name)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	server, err := config.LoadServer(writeConfig("server.yaml", map[string]any{
+		"authentication": serverConfiguration.Authentication, "transport": serverConfiguration.Transport,
+		"proxies": serverConfiguration.Proxies,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := config.LoadClient(writeConfig("client.yaml", clientConfiguration))
+	if err != nil {
+		t.Fatal(err)
+	}
+	startTestServices(t, server, client)
 
+	visitor := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+	defer visitor.CloseIdleConnections()
 	var response *http.Response
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -95,7 +95,7 @@ func TestHTTPProxyOverQUICEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		request.Host = "app.example.com"
-		response, err = http.DefaultClient.Do(request)
+		response, err = visitor.Do(request)
 		if err == nil && response.StatusCode == http.StatusCreated {
 			break
 		}
@@ -116,98 +116,6 @@ func TestHTTPProxyOverQUICEndToEnd(t *testing.T) {
 		response.Header.Get("X-Backend") != "quic" {
 		t.Fatalf("unexpected HTTP over QUIC response: header=%q body=%q",
 			response.Header.Get("X-Backend"), body)
-	}
-
-	cancelClient()
-	if err := waitServiceResult(clientErrors); err != nil {
-		t.Fatalf("QUIC client stopped with error: %v", err)
-	}
-	cancelServer()
-	if err := waitServiceResult(serverErrors); err != nil {
-		t.Fatalf("QUIC server stopped with error: %v", err)
-	}
-}
-
-func TestTCPProxyOverQUICEndToEnd(t *testing.T) {
-	echoListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echoListener.Close()
-	echoAddress := echoListener.Addr().(*net.TCPAddr)
-	echoContext, cancelEcho := context.WithCancel(context.Background())
-	defer cancelEcho()
-	go runEchoServer(echoContext, echoListener)
-
-	quicAddress := reserveUDPAddress(t)
-	proxyAddress := reserveTCPAddress(t)
-	certificateFile, keyFile := writeQUICServerCertificate(t)
-	token := "test-token-with-at-least-32-random-bytes"
-
-	serverConfiguration := config.DefaultServer()
-	serverConfiguration.Transport.Type = transport.TypeQUIC
-	serverConfiguration.Transport.ListenAddress = quicAddress.String()
-	serverConfiguration.Transport.QUIC.CertFile = certificateFile
-	serverConfiguration.Transport.QUIC.KeyFile = keyFile
-	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Authentication.SharedToken = &token
-	serverContext, cancelServer := context.WithCancel(context.Background())
-	serverErrors := make(chan error, 1)
-	serverService := NewService(logging.New("test-quic-server"), serverConfiguration)
-	go func() {
-		serverErrors <- serverService.Run(serverContext)
-	}()
-
-	clientConfiguration := config.DefaultClient()
-	clientConfiguration.Authentication.ClientID = "quic-end-to-end-client"
-	clientConfiguration.Transport.Type = transport.TypeQUIC
-	clientConfiguration.Transport.ServerAddress = quicAddress.String()
-	clientConfiguration.Transport.QUIC.ServerName = "localhost"
-	clientConfiguration.Transport.QUIC.CAFile = certificateFile
-	clientConfiguration.Authentication.Token = token
-	clientConfiguration.Proxies = []config.ProxyConfig{{
-		Name: "echo", Type: "tcp",
-		Local:  config.EndpointConfig{IP: "127.0.0.1", Port: uint16(echoAddress.Port)},
-		Public: config.ProxyPublicConfig{Port: uint16(proxyAddress.Port)},
-	}}
-	clientContext, cancelClient := context.WithCancel(context.Background())
-	clientErrors := make(chan error, 1)
-	clientService := client.NewService(logging.New("test-quic-client"), clientConfiguration)
-	go func() {
-		clientErrors <- clientService.Run(clientContext)
-	}()
-
-	visitor := dialWithRetry(t, proxyAddress.String(), 10*time.Second)
-	message := []byte("portway TCP proxy over QUIC")
-	if _, err := visitor.Write(message); err != nil {
-		t.Fatal(err)
-	}
-	response := make([]byte, len(message))
-	if _, err := io.ReadFull(visitor, response); err != nil {
-		t.Fatal(err)
-	}
-	if string(response) != string(message) {
-		t.Fatalf("unexpected proxy response %q", response)
-	}
-	visitor.Close()
-
-	cancelClient()
-	select {
-	case err := <-clientErrors:
-		if err != nil {
-			t.Fatalf("QUIC client stopped with error: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("QUIC client did not stop")
-	}
-	cancelServer()
-	select {
-	case err := <-serverErrors:
-		if err != nil {
-			t.Fatalf("QUIC server stopped with error: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("QUIC server did not stop")
 	}
 }
 

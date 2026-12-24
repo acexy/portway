@@ -14,7 +14,7 @@ func (manager *clientVNetManager) preparePeerEndpoint(assignment protocol.VNetAs
 	existing := manager.peerEndpoint
 	previous := manager.assignment
 	var stale *peer.PeerEndpoint
-	if existing != nil && (previous.ClientIP != assignment.ClientIP || previous.MTU != assignment.MTU) {
+	if existing != nil && (!existing.Healthy() || previous.ClientIP != assignment.ClientIP || previous.MTU != assignment.MTU) {
 		stale = existing
 		manager.peerEndpoint = nil
 		existing = nil

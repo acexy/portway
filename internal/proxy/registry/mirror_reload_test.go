@@ -28,7 +28,7 @@ func TestMirrorReloadPreservesLiveSessionsAndSwitchesResponder(t *testing.T) {
 	}
 	for _, client := range []string{"a", "b"} {
 		manager.AttachAuthenticated(client, client, control.NewWriter(io.Discard), authentication.Context{Mode: authentication.ModeGoverned, ClientID: client}, 10)
-		result := manager.Sync(client, client, "request-"+client, SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("first", port), tcpProxyDeclaration("second", otherPort)}})
+		result := manager.Sync(client, client, SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("first", port), tcpProxyDeclaration("second", otherPort)}}, nil)
 		if result.Status != SyncStatusApplied {
 			t.Fatalf("sync: %+v", result)
 		}

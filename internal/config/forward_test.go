@@ -113,6 +113,33 @@ func TestValidateForwardServerRules(t *testing.T) {
 	}
 }
 
+func TestForwardRulesRequireConcreteUnicastTargets(t *testing.T) {
+	rules := []ForwardIPRule{
+		testForwardRule("::/0", protocol.ForwardTypeUDP, 53, 53),
+		testForwardRule("0.0.0.0/0", protocol.ForwardTypeUDP, 53, 53),
+	}
+	if err := validateForwardRules("rules", rules); err != nil {
+		t.Fatal(err)
+	}
+	index := IndexForwardRules(rules)
+	for _, ip := range []string{"0.0.0.0", "::", "::ffff:127.0.0.1", "ff02::1", "224.0.0.1", "255.255.255.255", "fe80::1%en0"} {
+		if _, allowed := index.Match(protocol.ForwardTypeUDP, ip, 53); allowed {
+			t.Errorf("broad rule admitted %s", ip)
+		}
+	}
+	for _, ip := range []string{"127.0.0.1", "::1", "169.254.1.1", "fe80::1", "192.0.2.1", "2001:db8::1"} {
+		if _, allowed := index.Match(protocol.ForwardTypeUDP, ip, 53); !allowed {
+			t.Errorf("explicitly allowed unicast target %s rejected", ip)
+		}
+	}
+	for _, cidr := range []string{"0.0.0.0/32", "::/128", "::ffff:0.0.0.0/96", "224.0.0.0/4", "ff00::/8", "255.255.255.255/32"} {
+		rule := testForwardRule(cidr, protocol.ForwardTypeUDP, 53, 53)
+		if err := validateForwardRules("rules", []ForwardIPRule{rule}); err == nil {
+			t.Errorf("accepted rule with no valid target %s", cidr)
+		}
+	}
+}
+
 func TestLoadServerRequiresRulesWhenDisabledForwardSectionIsPresent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.yaml")
 	writeTestConfiguration(t, path, "forwards:\n  enabled: false\n")

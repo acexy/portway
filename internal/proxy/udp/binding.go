@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/acexy/golang-toolkit/util/coll"
@@ -21,20 +20,19 @@ type TargetResolver func() (link.Target, error)
 
 // Binding owns all associations for one registered UDP proxy.
 type Binding struct {
-	context         context.Context
-	cancel          context.CancelFunc
-	configuration   config.UDPConfig
-	endpoint        *Endpoint
-	broker          *link.Broker
-	limiter         *Limiter
-	filter          *ipfilter.Filter
-	resolveTarget   TargetResolver
-	mutex           sync.Mutex
-	associations    map[netip.AddrPort]*association
-	sweeping        bool
-	closeOnce       sync.Once
-	waitGroup       sync.WaitGroup
-	responseEnabled atomic.Bool
+	context       context.Context
+	cancel        context.CancelFunc
+	configuration config.UDPConfig
+	endpoint      *Endpoint
+	broker        *link.Broker
+	limiter       *Limiter
+	filter        *ipfilter.Filter
+	resolveTarget TargetResolver
+	mutex         sync.Mutex
+	associations  map[netip.AddrPort]*association
+	sweeping      bool
+	closeOnce     sync.Once
+	waitGroup     sync.WaitGroup
 }
 
 // NewBinding creates a UDP runtime without changing the endpoint handler.
@@ -48,7 +46,7 @@ func NewBinding(
 	resolveTarget TargetResolver,
 ) *Binding {
 	ctx, cancel := context.WithCancel(parent)
-	binding := &Binding{
+	return &Binding{
 		context:       ctx,
 		cancel:        cancel,
 		configuration: configuration,
@@ -59,13 +57,6 @@ func NewBinding(
 		resolveTarget: resolveTarget,
 		associations:  make(map[netip.AddrPort]*association),
 	}
-	binding.responseEnabled.Store(true)
-	return binding
-}
-
-// SetResponseEnabled controls whether association responses reach the visitor.
-func (binding *Binding) SetResponseEnabled(enabled bool) {
-	binding.responseEnabled.Store(enabled)
 }
 
 // HandleDatagram routes one public datagram to its association.
@@ -396,8 +387,8 @@ func (association *association) forward(
 			association.traffic.downlinkDatagrams.Add(1)
 			association.traffic.downlinkBytes.Add(uint64(len(payload)))
 		}
-		if association.binding.responseEnabled.Load() {
-			if err := association.binding.endpoint.WriteTo(association.context, payload, association.source, association.binding.configuration.LinkWriteTimeout); err != nil {
+		if endpoint := association.binding.endpoint; endpoint.responder.Load() == association.binding {
+			if err := endpoint.responses.Write(association.context, payload, association.source, association.binding.configuration.LinkWriteTimeout); err != nil {
 				association.recordWriteTimeout(err)
 				return err
 			}
@@ -454,9 +445,14 @@ func (association *association) touch() {
 }
 
 func (association *association) recordWriteTimeout(err error) {
+	// Interrupting a shared socket write sets an immediate deadline. Its
+	// timeout is a cancellation side effect, not a slow response.
+	if association.traffic == nil || errors.Is(err, context.Canceled) {
+		return
+	}
 	var networkError net.Error
-	if association.traffic != nil && (errors.Is(err, context.DeadlineExceeded) ||
-		(errors.As(err, &networkError) && networkError.Timeout())) {
+	if errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &networkError) && networkError.Timeout()) {
 		association.traffic.writeTimeouts.Add(1)
 	}
 }

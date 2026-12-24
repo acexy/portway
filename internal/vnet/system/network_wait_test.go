@@ -4,22 +4,73 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-func TestNetworkConflictWaitRechecksUntilClear(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	calls := 0
-	err := waitForNetworkConflicts(ctx, func(context.Context) error {
-		calls++
-		if calls == 1 {
-			return ErrForeignResource
-		}
-		return nil
-	})
-	if err != nil || calls != 2 {
-		t.Fatalf("calls=%d error=%v", calls, err)
+func TestNetworkInspectionWait(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		wait     func(context.Context, func(context.Context) error) error
+		retry    error
+		timeout  time.Duration
+		category error
+	}{
+		{"conflict", waitForNetworkConflicts, ErrForeignResource, networkCleanupTimeout, ErrForeignResource},
+		{"configuration", waitForNetworkConfiguration, errors.New("address not ready"), networkConfigurationTimeout, ErrNetworkNotReady},
+	} {
+		t.Run(test.name+"/recovery", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				calls := 0
+				err := test.wait(t.Context(), func(ctx context.Context) error {
+					if deadline, ok := ctx.Deadline(); !ok || deadline != started.Add(test.timeout) {
+						t.Fatalf("inspection deadline = %v", deadline)
+					}
+					calls++
+					if calls == 1 {
+						return test.retry
+					}
+					return nil
+				})
+				if err != nil || calls != 2 || time.Since(started) != networkInspectionInterval {
+					t.Fatalf("calls=%d elapsed=%v error=%v", calls, time.Since(started), err)
+				}
+			})
+		})
+		t.Run(test.name+"/timeout", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				failure := errors.New("inspection process terminated")
+				calls := 0
+				err := test.wait(t.Context(), func(ctx context.Context) error {
+					calls++
+					if calls == 1 {
+						return test.retry
+					}
+					// Platform commands may return a process error after cancellation.
+					<-ctx.Done()
+					return failure
+				})
+				if time.Since(started) != test.timeout || !errors.Is(err, context.DeadlineExceeded) ||
+					!errors.Is(err, test.category) || !errors.Is(err, failure) || errors.Is(err, ErrStateMismatch) {
+					t.Fatalf("elapsed=%v error=%v", time.Since(started), err)
+				}
+			})
+		})
+		t.Run(test.name+"/cancel", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			err := test.wait(ctx, func(context.Context) error {
+				calls++
+				cancel()
+				return test.retry
+			})
+			if calls != 1 || !errors.Is(err, context.Canceled) || errors.Is(err, test.category) {
+				t.Fatalf("calls=%d error=%v", calls, err)
+			}
+		})
 	}
 }
 
@@ -35,81 +86,13 @@ func TestNetworkConflictWaitStopsOnInspectionFailure(t *testing.T) {
 	}
 }
 
-func TestNetworkConflictWaitCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	calls := 0
-	err := waitForNetworkConflicts(ctx, func(context.Context) error {
-		calls++
-		cancel()
-		return ErrForeignResource
-	})
-	if !errors.Is(err, context.Canceled) || calls != 1 {
-		t.Fatalf("calls=%d error=%v", calls, err)
-	}
-}
-
 func TestNetworkConditionDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-	defer cancel()
-	err := waitForNetworkCondition(ctx, func() (bool, error) { return false, nil })
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("persistent state escaped deadline: %v", err)
-	}
-}
-
-func TestNetworkConflictWaitPreservesPersistentConflict(t *testing.T) {
-	calls := 0
-	err := waitForNetworkConflicts(context.Background(), func(ctx context.Context) error {
-		calls++
-		if calls == 1 {
-			return ErrForeignResource
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		err := waitForNetworkCondition(ctx, func() (bool, error) { return false, nil })
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("persistent state escaped deadline: %v", err)
 		}
-		// A canceled platform command may report a process error rather than ctx.Err().
-		<-ctx.Done()
-		return errors.New("route inspection process terminated")
 	})
-	if !errors.Is(err, ErrForeignResource) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("persistent conflict lost its category or deadline: %v", err)
-	}
-}
-
-func TestNetworkConfigurationWaitRecovers(t *testing.T) {
-	calls := 0
-	err := waitForNetworkConfiguration(context.Background(), func(ctx context.Context) error {
-		if _, ok := ctx.Deadline(); !ok {
-			t.Fatal("inspection has no deadline")
-		}
-		calls++
-		if calls == 1 {
-			return errors.New("address is not ready")
-		}
-		return nil
-	})
-	if err != nil || calls != 2 {
-		t.Fatalf("calls=%d error=%v", calls, err)
-	}
-}
-
-func TestNetworkConfigurationWaitTimeoutPreservesCause(t *testing.T) {
-	failure := errors.New("address cannot be bound")
-	err := waitForNetworkConfiguration(context.Background(), func(ctx context.Context) error {
-		<-ctx.Done()
-		return failure
-	})
-	if !errors.Is(err, ErrNetworkNotReady) || !errors.Is(err, context.DeadlineExceeded) ||
-		!errors.Is(err, failure) || errors.Is(err, ErrStateMismatch) {
-		t.Fatalf("unexpected timeout classification: %v", err)
-	}
-}
-
-func TestNetworkConfigurationWaitCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	err := waitForNetworkConfiguration(ctx, func(context.Context) error {
-		cancel()
-		return errors.New("inspection canceled")
-	})
-	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrNetworkNotReady) {
-		t.Fatalf("unexpected cancellation classification: %v", err)
-	}
 }

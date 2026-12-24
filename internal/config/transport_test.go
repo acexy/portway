@@ -47,25 +47,30 @@ authentication:
 	}
 }
 
-func TestQUICTransportConfigurationIsAccepted(t *testing.T) {
-	clientConfiguration := DefaultClient()
-	clientConfiguration.Authentication.Token = "cG9ydHdheS10ZXN0LWNsaWVudC10b2tlbi0wMDAwMDA"
-	clientConfiguration.Transport.Type = transport.TypeQUIC
-	clientConfiguration.Transport.QUIC = QUICClientTransportConfig{
-		ServerName: "gateway.example.com",
+func TestQUICPathsResolveFromConfiguration(t *testing.T) {
+	directory := t.TempDir()
+	clientPath, serverPath := filepath.Join(directory, "client.yaml"), filepath.Join(directory, "server.yaml")
+	writeTestConfiguration(t, clientPath, `transport:
+  type: quic
+  quic:
+    server_name: gateway.example.com
+    ca_file: ./certs/root-ca.crt
+authentication:
+  token: `+strings.Repeat("t", 40))
+	client, err := LoadClient(clientPath)
+	if err != nil || client.Transport.QUIC.CAFile != filepath.Join(directory, "certs", "root-ca.crt") {
+		t.Fatalf("client CA path = %q, error = %v", client.Transport.QUIC.CAFile, err)
 	}
-	if err := validateClient(clientConfiguration); err != nil {
-		t.Fatalf("valid client QUIC configuration was rejected: %v", err)
-	}
-
-	serverConfiguration := DefaultServer()
-	serverConfiguration.Transport.Type = transport.TypeQUIC
-	serverConfiguration.Transport.QUIC = QUICServerTransportConfig{
-		CertFile: "server.crt",
-		KeyFile:  "server.key",
-	}
-	if err := validateServer(serverConfiguration); err != nil {
-		t.Fatalf("valid server QUIC configuration was rejected: %v", err)
+	absoluteKey := filepath.Join(directory, "keys", "server.key")
+	writeTestConfiguration(t, serverPath, `transport:
+  type: quic
+  quic:
+    cert_file: certs/server.crt
+    key_file: '`+strings.ReplaceAll(absoluteKey, "'", "''")+`'
+`)
+	server, err := LoadServer(serverPath)
+	if err != nil || server.Transport.QUIC.CertFile != filepath.Join(directory, "certs", "server.crt") || server.Transport.QUIC.KeyFile != absoluteKey {
+		t.Fatalf("server QUIC paths: %+v, error = %v", server.Transport.QUIC, err)
 	}
 }
 

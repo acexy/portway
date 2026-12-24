@@ -125,15 +125,7 @@ func TestRunServerUsesDefaultConfigurationFile(t *testing.T) {
 		t.Fatalf("serverConfigurationPath(nil) = %q, %t", path, valid)
 	}
 
-	workingDirectory := t.TempDir()
-	previousDirectory, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(workingDirectory); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(previousDirectory) })
+	t.Chdir(t.TempDir())
 
 	exitCode := run([]string{"run"}, io.Discard, io.Discard)
 	if exitCode != 1 {
@@ -239,29 +231,9 @@ func TestRunCertificateGenerateAcceptsRepeatedSANFlags(t *testing.T) {
 	}
 }
 
-func TestRunCertificateRejectsInvalidCommand(t *testing.T) {
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-
-	exitCode := run([]string{"cert"}, &stdout, &stderr)
-	if exitCode != 2 {
-		t.Fatalf("run() exit code = %d, want 2", exitCode)
-	}
-	if !strings.Contains(stderr.String(), `unknown command "cert"`) {
-		t.Fatalf("stderr = %q, want unknown legacy command", stderr.String())
-	}
-}
-
 func TestRunGenerateServerConfiguration(t *testing.T) {
 	workingDirectory := t.TempDir()
-	previousDirectory, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(workingDirectory); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(previousDirectory) })
+	t.Chdir(workingDirectory)
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer

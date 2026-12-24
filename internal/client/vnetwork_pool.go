@@ -14,12 +14,13 @@ import (
 func (manager *clientVNetManager) activate(activation protocol.VNetActivate) error {
 	manager.mutex.Lock()
 	defer manager.mutex.Unlock()
-	if manager.device == nil || manager.assignment.State != protocol.VNetStateEnabled ||
+	if manager.device == nil || manager.activated || manager.assignment.State != protocol.VNetStateEnabled ||
 		activation.PoolGeneration != manager.assignment.PoolGeneration ||
 		activation.ConfigGeneration != manager.assignment.ConfigGeneration {
 		return fmt.Errorf("%w: invalid VNet activation", transport.ErrProtocol)
 	}
 	manager.activated = true
+	manager.offers = make(map[uint8]protocol.OpenVNetChannel, manager.assignment.PacketChannels)
 	return nil
 }
 
@@ -36,7 +37,7 @@ func (manager *clientVNetManager) offer(offer protocol.OpenVNetChannel) error {
 		manager.mutex.Unlock()
 		return fmt.Errorf("%w: invalid VNet channel offer", transport.ErrProtocol)
 	}
-	if _, duplicate := manager.offers[offer.ChannelIndex]; duplicate {
+	if _, duplicate := manager.offers[offer.ChannelIndex]; duplicate || manager.offers == nil {
 		manager.mutex.Unlock()
 		return fmt.Errorf("%w: duplicate VNet channel offer", transport.ErrProtocol)
 	}
@@ -46,12 +47,15 @@ func (manager *clientVNetManager) offer(offer protocol.OpenVNetChannel) error {
 		return nil
 	}
 	manager.offers[offer.ChannelIndex] = offer
-	complete := len(manager.offers) == int(assignment.PacketChannels)
-	sessionID := manager.sessionID
-	manager.mutex.Unlock()
-	if complete {
-		manager.waitGroup.Go(func() { manager.openPool(sessionID, assignment) })
+	if len(manager.offers) < int(assignment.PacketChannels) {
+		manager.mutex.Unlock()
+		return nil
 	}
+	// Transfer tickets to exactly one opener. The active pool retains no raw tickets.
+	offers, sessionContext := manager.offers, manager.sessionContext
+	manager.offers = nil
+	manager.mutex.Unlock()
+	manager.waitGroup.Go(func() { manager.openPool(sessionContext, assignment, offers) })
 	return nil
 }
 
@@ -59,6 +63,7 @@ func (manager *clientVNetManager) offer(offer protocol.OpenVNetChannel) error {
 // asynchronously keeps heartbeat and unrelated control dispatch responsive.
 func (manager *clientVNetManager) retryPoolLocked(assignment protocol.VNetAssignment) {
 	manager.activated = false
+	manager.offers = nil
 	manager.poolFailures++
 	if manager.recoveryStarted.IsZero() {
 		manager.recoveryStarted = time.Now()
@@ -93,25 +98,21 @@ func (manager *clientVNetManager) retryPoolLocked(assignment protocol.VNetAssign
 	})
 }
 
-func (manager *clientVNetManager) openPool(sessionID string, assignment protocol.VNetAssignment) {
+func (manager *clientVNetManager) openPool(
+	sessionContext context.Context,
+	assignment protocol.VNetAssignment,
+	offers map[uint8]protocol.OpenVNetChannel,
+) {
 	manager.mutex.Lock()
-	sessionContext := manager.sessionContext
-	if sessionContext == nil && manager.writer != nil {
-		sessionContext = manager.context
-	}
 	if manager.assignment.PoolGeneration != assignment.PoolGeneration || !manager.activated ||
-		sessionContext == nil || manager.transport == nil || manager.sessionID != sessionID {
+		sessionContext == nil || sessionContext.Err() != nil || manager.transport == nil {
 		manager.mutex.Unlock()
 		return
 	}
 	ctx, cancel := context.WithCancel(sessionContext)
 	manager.poolCancel = cancel
 	transportSession := manager.transport
-	clientID := manager.clientID
-	offers := make(map[uint8]protocol.OpenVNetChannel, len(manager.offers))
-	for index, offer := range manager.offers {
-		offers[index] = offer
-	}
+	clientID, sessionID := manager.clientID, manager.sessionID
 	manager.mutex.Unlock()
 	channels := make([]clientVNetChannel, int(assignment.PacketChannels))
 	for index := range channels {
@@ -153,8 +154,8 @@ func (manager *clientVNetManager) openPool(sessionID string, assignment protocol
 	}
 	device := manager.device
 	manager.mutex.Unlock()
-	if err := manager.reportAssignmentStatus(assignment, protocol.VNetStateActive, ""); err != nil {
-		manager.failPool(assignment.PoolGeneration, vnetFailureStatusReportFailed)
+	if err := manager.reportAssignmentStatus(ctx, assignment, protocol.VNetStateActive, ""); err != nil {
+		manager.failPool(ctx, assignment.PoolGeneration, vnetFailureStatusReportFailed)
 		return
 	}
 	manager.logger.InfoWithFields("VNet is active", map[string]any{
@@ -165,9 +166,10 @@ func (manager *clientVNetManager) openPool(sessionID string, assignment protocol
 		"channel_count":  len(channels),
 	})
 	for _, channel := range channels {
-		manager.waitGroup.Go(func() { manager.readChannel(device, assignment, channel.stream) })
+		manager.waitGroup.Go(func() { manager.readChannel(ctx, device, assignment, channel.stream) })
 	}
 }
+
 // The ticket bounds stream admission as well as binding I/O. A successful
 // channel outlives the ticket and is subsequently owned by the pool.
 func bindVNetChannel(

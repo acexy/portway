@@ -136,9 +136,9 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 	defer clientControl.Close()
 	manager.AttachAuthenticated("client-a", "session-a", control.NewWriter(serverControl),
 		authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-a"}, 10)
-	if result := manager.Sync("client-a", "session-a", "request-a", SyncRequest{
+	if result := manager.Sync("client-a", "session-a", SyncRequest{
 		Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("proxy-a", port)},
-	}); result.Status != SyncStatusApplied {
+	}, nil); result.Status != SyncStatusApplied {
 		t.Fatalf("register mirror member: %+v", result)
 	}
 	manager.Activate("client-a", "session-a")

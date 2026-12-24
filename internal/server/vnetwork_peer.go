@@ -78,53 +78,52 @@ func (runtime *serverVNetRuntime) stopPeerCoordinator() {
 }
 
 func (runtime *serverVNetRuntime) readPeerRegistrations(connection *net.UDPConn) {
-	buffer := make([]byte, 4096)
+	buffer := make([]byte, peer.MaximumSignalSize+1)
 	for {
 		length, address, err := connection.ReadFromUDP(buffer)
 		if err != nil {
 			return
 		}
-		data := append([]byte(nil), buffer[:length]...)
+		data := buffer[:length]
 		signal, err := peer.ParsePeerSignal(data)
 		if err != nil || signal.Kind != peer.PeerSignalRegister || signal.SessionID == "" || signal.Fingerprint == "" {
 			continue
 		}
-		runtime.mutex.Lock()
+		runtime.mutex.RLock()
 		session, exists := runtime.sessions[signal.ClientID]
+		runtime.mutex.RUnlock()
 		if !exists || session.suspended || session.sessionID != signal.SessionID ||
 			peer.VerifyPeerSignal(data, session.peerRegistrationSecret) != nil {
-			runtime.mutex.Unlock()
 			continue
 		}
-		runtime.mutex.Unlock()
 		candidates := normalizePeerCandidates(signal.HostCandidates)
 		candidates = append(candidates, protocol.VNetPeerCandidate{
 			Address: address.String(), Type: protocol.VNetPeerCandidateServerReflexive,
 		})
 		runtime.mutex.Lock()
-		session, exists = runtime.sessions[signal.ClientID]
-		if !exists || session.suspended || session.sessionID != signal.SessionID ||
-			peer.VerifyPeerSignal(data, session.peerRegistrationSecret) != nil {
+		// The registration secret is immutable for this assignment generation.
+		current, exists := runtime.sessions[signal.ClientID]
+		if !exists || current.suspended || current.sessionID != session.sessionID ||
+			current.poolGeneration != session.poolGeneration || runtime.peerConnection != connection {
 			runtime.mutex.Unlock()
 			continue
 		}
-		session.peerFingerprint = signal.Fingerprint
-		session.peerCandidates = candidates
-		session.peerAddress = address.String()
-		runtime.sessions[signal.ClientID] = session
+		current.peerFingerprint = signal.Fingerprint
+		current.peerCandidates = candidates
+		runtime.sessions[signal.ClientID] = current
 		runtime.mutex.Unlock()
 	}
 }
 
 func normalizePeerCandidates(values []string) []protocol.VNetPeerCandidate {
-	if len(values) > 15 {
-		values = values[:15]
+	if len(values) > peer.MaximumHostCandidates {
+		values = values[:peer.MaximumHostCandidates]
 	}
 	result := make([]protocol.VNetPeerCandidate, 0, len(values))
 	seen := make(map[string]struct{})
 	for _, value := range values {
 		address, err := netip.ParseAddrPort(value)
-		if err != nil || !address.Addr().Is4() || address.Port() == 0 || address.Addr().IsUnspecified() || address.Addr().IsLoopback() || address.Addr().IsMulticast() {
+		if err != nil || !address.Addr().Is4() || address.Port() == 0 || !address.Addr().IsGlobalUnicast() {
 			continue
 		}
 		normalized := address.String()
@@ -160,7 +159,7 @@ func (runtime *serverVNetRuntime) offerPeer(sourceID string, targetID string) {
 	}
 	runtime.mutex.Lock()
 	if !runtime.canOfferPeerLocked(sourceID, targetID) ||
-		runtime.brokerActiveMissing(sourceID) || runtime.brokerActiveMissing(targetID) {
+		!runtime.hasCurrentPoolLocked(sourceID) || !runtime.hasCurrentPoolLocked(targetID) {
 		runtime.mutex.Unlock()
 		return
 	}
@@ -224,9 +223,10 @@ func (runtime *serverVNetRuntime) removePeerPairLocked(key string, pair *serverV
 	}
 }
 
-func (runtime *serverVNetRuntime) brokerActiveMissing(clientID string) bool {
-	_, exists := runtime.broker.Active(clientID)
-	return !exists
+func (runtime *serverVNetRuntime) hasCurrentPoolLocked(clientID string) bool {
+	session := runtime.sessions[clientID]
+	pool, exists := runtime.broker.Active(clientID)
+	return exists && !session.suspended && pool.MatchesSession(session.sessionID, session.poolGeneration)
 }
 
 func peerPortRanges(ranges []config.PortRange) []protocol.VNetPeerPortRange {
@@ -360,20 +360,6 @@ func (runtime *serverVNetRuntime) notifyPeerRevocationLocked(pair *serverVNetPee
 			})
 		}
 	}
-}
-
-func (runtime *serverVNetRuntime) revokeClientPeers(clientID string, reason string) {
-	runtime.revokePeers(clientID, reason)
-}
-
-func (runtime *serverVNetRuntime) revokeAllPeers(reason string) {
-	runtime.revokePeers("", reason)
-}
-
-func (runtime *serverVNetRuntime) revokePeers(clientID, reason string) {
-	runtime.mutex.Lock()
-	defer runtime.mutex.Unlock()
-	runtime.revokePeersLocked(clientID, reason)
 }
 
 func (runtime *serverVNetRuntime) revokePeersLocked(clientID, reason string) {

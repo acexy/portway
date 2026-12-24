@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"reflect"
 	"testing"
@@ -88,101 +89,16 @@ func TestApplyConfigurationCandidateReusesGeneratedTokenWhenSourceOmitsIt(t *tes
 	if updated.Context != previous.Context {
 		t.Fatal("generated Token authentication generation changed during reload")
 	}
-}
-
-func TestRevokedAuthenticationContextsSelectsChangedClient(t *testing.T) {
-	governedToken := "governed-token-with-at-least-32-random-bytes"
-	managedToken := "managed-token-with-at-least-32-random-bytes"
-	current := config.DefaultServer()
-	current.GovernedClients = map[string]config.GovernedClientConfig{
-		"governed": {
-			Authentication: config.ClientAuthenticationConfig{ClientID: "governed", Token: governedToken},
-			Permissions: config.GovernedPermissions{
-				Proxies: config.GovernedProxyPermissions{
-					TCP: &config.ProxyPermission{}, Limits: config.DefaultProxyPermissionLimits(),
-				},
-				Forwards: config.GovernedForwardPermissions{Limits: config.DefaultForwardPermissionLimits()},
-			},
-		},
-	}
-	current.ManagedClients = map[string]config.ManagedClientConfig{
-		"managed": {
-			Authentication: config.ClientAuthenticationConfig{ClientID: "managed", Token: managedToken},
-			Configuration: config.ManagedConfiguration{
-				Revision: 1,
-			},
-		},
-	}
-	candidate := current
-	candidate.GovernedClients = map[string]config.GovernedClientConfig{
-		"governed": current.GovernedClients["governed"],
-	}
-	changed := candidate.GovernedClients["governed"]
-	changed.Permissions.Proxies.Limits.MaxTotal = 1
-	candidate.GovernedClients["governed"] = changed
-
-	currentSnapshot, err := config.BuildAuthenticationSnapshot(current)
-	if err != nil {
+	candidate.Authentication.SharedToken = &generatedToken
+	if err := service.applyConfigurationCandidate(candidate); err != nil {
 		t.Fatal(err)
 	}
-	store := authentication.NewStore(currentSnapshot)
-	candidateSnapshot, err := config.BuildAuthenticationSnapshot(candidate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revoked := revokedAuthenticationContexts(
-		store.Load(),
-		candidateSnapshot,
-		current,
-		candidate,
-	)
-	if len(revoked) != 1 ||
-		revoked[0].Mode != authentication.ModeGoverned ||
-		revoked[0].ClientID != "governed" {
-		t.Fatalf("unexpected revoked contexts: %+v", revoked)
+	if service.configuration.snapshot().SharedTokenGenerated || !store.IsCurrent(previous.Context) {
+		t.Fatal("writing the generated credential to the file should only change its source")
 	}
 }
 
-func TestRevokedAuthenticationContextsRejectsModeMigration(t *testing.T) {
-	token := "client-token-with-at-least-32-random-bytes"
-	current := config.DefaultServer()
-	current.GovernedClients = map[string]config.GovernedClientConfig{
-		"client-one": {
-			Authentication: config.ClientAuthenticationConfig{ClientID: "client-one", Token: token},
-		},
-	}
-	candidate := config.DefaultServer()
-	candidate.ManagedClients = map[string]config.ManagedClientConfig{
-		"client-one": {
-			Authentication: config.ClientAuthenticationConfig{ClientID: "client-one", Token: token},
-			Configuration: config.ManagedConfiguration{
-				Revision: 1,
-			},
-		},
-	}
-	currentSnapshot, err := config.BuildAuthenticationSnapshot(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := authentication.NewStore(currentSnapshot)
-	candidateSnapshot, err := config.BuildAuthenticationSnapshot(candidate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revoked := revokedAuthenticationContexts(
-		store.Load(),
-		candidateSnapshot,
-		current,
-		candidate,
-	)
-	if len(revoked) != 1 ||
-		revoked[0].Mode != authentication.ModeGoverned ||
-		revoked[0].ClientID != "client-one" {
-		t.Fatalf("mode migration did not revoke the old context: %+v", revoked)
-	}
-}
-
-func TestRevokedAuthenticationContextsScopesTokenRotationToRecord(t *testing.T) {
+func TestAuthenticationChangeScope(t *testing.T) {
 	sharedToken := "shared-token-with-at-least-32-random-bytes"
 	governedToken := "governed-token-with-at-least-32-random-bytes"
 	managedToken := "managed-token-with-at-least-32-random-bytes"
@@ -201,21 +117,40 @@ func TestRevokedAuthenticationContextsScopesTokenRotationToRecord(t *testing.T) 
 		return configuration
 	}
 	testCases := []struct {
-		name     string
-		change   func(*config.ServerConfig)
-		wantMode authentication.Mode
-		wantID   string
+		name               string
+		change             func(*config.ServerConfig)
+		wantMode           authentication.Mode
+		wantID             string
+		credentialsChanged bool
 	}{
-		{name: "Shared", wantMode: authentication.ModeShared, change: func(configuration *config.ServerConfig) {
+		{name: "equivalent records"},
+		{name: "governed permission", wantMode: authentication.ModeGoverned, wantID: "governed", change: func(configuration *config.ServerConfig) {
+			record := configuration.GovernedClients["governed"]
+			record.Permissions.Proxies.Limits.MaxTotal = 1
+			configuration.GovernedClients["governed"] = record
+		}},
+		{name: "managed rollout", change: func(configuration *config.ServerConfig) {
+			record := configuration.ManagedClients["managed"]
+			record.Configuration.Revision++
+			configuration.ManagedClients["managed"] = record
+		}},
+		{name: "mode migration", credentialsChanged: true, wantMode: authentication.ModeGoverned, wantID: "governed", change: func(configuration *config.ServerConfig) {
+			record := configuration.GovernedClients["governed"]
+			delete(configuration.GovernedClients, "governed")
+			configuration.ManagedClients["governed"] = config.ManagedClientConfig{
+				Authentication: record.Authentication, Configuration: config.ManagedConfiguration{Revision: 1},
+			}
+		}},
+		{name: "Shared", credentialsChanged: true, wantMode: authentication.ModeShared, change: func(configuration *config.ServerConfig) {
 			replacement := "replacement-shared-token-with-at-least-32-random-bytes"
 			configuration.Authentication.SharedToken = &replacement
 		}},
-		{name: "Governed", wantMode: authentication.ModeGoverned, wantID: "governed", change: func(configuration *config.ServerConfig) {
+		{name: "Governed", credentialsChanged: true, wantMode: authentication.ModeGoverned, wantID: "governed", change: func(configuration *config.ServerConfig) {
 			record := configuration.GovernedClients["governed"]
 			record.Authentication.Token = "replacement-governed-token-with-at-least-32-random-bytes"
 			configuration.GovernedClients["governed"] = record
 		}},
-		{name: "Managed", wantMode: authentication.ModeManaged, wantID: "managed", change: func(configuration *config.ServerConfig) {
+		{name: "Managed", credentialsChanged: true, wantMode: authentication.ModeManaged, wantID: "managed", change: func(configuration *config.ServerConfig) {
 			record := configuration.ManagedClients["managed"]
 			record.Authentication.Token = "replacement-managed-token-with-at-least-32-random-bytes"
 			configuration.ManagedClients["managed"] = record
@@ -225,7 +160,12 @@ func TestRevokedAuthenticationContextsScopesTokenRotationToRecord(t *testing.T) 
 		t.Run(testCase.name, func(t *testing.T) {
 			current := base()
 			candidate := base()
-			testCase.change(&candidate)
+			if testCase.change != nil {
+				testCase.change(&candidate)
+			}
+			if changed := authenticationTokensChanged(current, candidate); changed != testCase.credentialsChanged {
+				t.Fatalf("credentials changed = %t, want %t", changed, testCase.credentialsChanged)
+			}
 			currentSnapshot, err := config.BuildAuthenticationSnapshot(current)
 			if err != nil {
 				t.Fatal(err)
@@ -235,35 +175,15 @@ func TestRevokedAuthenticationContextsScopesTokenRotationToRecord(t *testing.T) 
 				t.Fatal(err)
 			}
 			store := authentication.NewStore(currentSnapshot)
-			revoked := revokedAuthenticationContexts(store.Load(), candidateSnapshot, current, candidate)
-			if len(revoked) != 1 || revoked[0].Mode != testCase.wantMode || revoked[0].ClientID != testCase.wantID {
-				t.Fatalf("Token rotation revoked contexts %+v", revoked)
+			revoked := revokedAuthenticationContexts(store.Load().Contexts(), candidateSnapshot, current, candidate)
+			if testCase.wantMode == "" {
+				if len(revoked) != 0 {
+					t.Fatalf("unexpected revocation of %d records", len(revoked))
+				}
+			} else if len(revoked) != 1 || revoked[0].Mode != testCase.wantMode || revoked[0].ClientID != testCase.wantID {
+				t.Fatalf("expected only %s %q to be revoked", testCase.wantMode, testCase.wantID)
 			}
 		})
-	}
-}
-
-func TestAuthenticationTokensChangedIncludesRecordOwnership(t *testing.T) {
-	token := "client-token-with-at-least-32-random-bytes"
-	current := config.DefaultServer()
-	current.GovernedClients = map[string]config.GovernedClientConfig{
-		"client-one": {Authentication: config.ClientAuthenticationConfig{ClientID: "client-one", Token: token}},
-	}
-
-	unchanged := current
-	unchanged.GovernedClients = map[string]config.GovernedClientConfig{
-		"client-one": {Authentication: config.ClientAuthenticationConfig{ClientID: "client-one", Token: token}},
-	}
-	if authenticationTokensChanged(current, unchanged) {
-		t.Fatal("equivalent authentication records were reported as changed")
-	}
-
-	migrated := config.DefaultServer()
-	migrated.ManagedClients = map[string]config.ManagedClientConfig{
-		"client-one": {Authentication: config.ClientAuthenticationConfig{ClientID: "client-one", Token: token}},
-	}
-	if !authenticationTokensChanged(current, migrated) {
-		t.Fatal("authentication record mode migration was not reported as changed")
 	}
 }
 
@@ -388,6 +308,73 @@ func TestApplyConfigurationCandidateTokenChangeRevokesOnlyAffectedRecord(t *test
 	}
 }
 
+func TestReloadReservesIndependentClientIDsWithoutRotatingShared(t *testing.T) {
+	current := config.DefaultServer()
+	sharedToken := "shared-credential-for-client-ownership-test"
+	current.Authentication.SharedToken = &sharedToken
+	snapshot, err := config.BuildAuthenticationSnapshot(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(logging.New("test"), current)
+	service.authenticationStore = authentication.NewStore(snapshot)
+	shared := service.authenticationStore.Load().Contexts()[0]
+	registry := service.clientRegistry
+	peers := make(map[string]net.Conn)
+	for _, id := range []string{"governed", "managed", "unrelated"} {
+		server, peer := net.Pipe()
+		defer server.Close()
+		defer peer.Close()
+		if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		peers[id] = peer
+		_, _, _, rejection := registry.RegisterAuthenticated(id, "", id+"-session", server, time.Now(), shared)
+		if rejection != nil || !registry.Activate(id, id+"-session", time.Now()) {
+			t.Fatalf("could not establish Shared session for %s", id)
+		}
+	}
+	registry.Disconnect("managed", "managed-session", time.Now())
+	candidate := current
+	candidate.GovernedClients = map[string]config.GovernedClientConfig{
+		"governed": {
+			Authentication: config.ClientAuthenticationConfig{
+				ClientID: "governed", Token: "governed-credential-for-client-ownership-test",
+			},
+		},
+	}
+	candidate.ManagedClients = map[string]config.ManagedClientConfig{
+		"managed": {
+			Authentication: config.ClientAuthenticationConfig{
+				ClientID: "managed", Token: "managed-credential-for-client-ownership-test",
+			},
+			Configuration: config.ManagedConfiguration{Revision: 1},
+		},
+	}
+	if err := service.applyConfigurationCandidate(candidate); err != nil {
+		t.Fatal(err)
+	}
+	published := service.authenticationStore.Load()
+	if !published.AuthorizesClient(shared, "unrelated") || !registry.Active("unrelated", "unrelated-session") ||
+		registry.SnapshotStats() != (session.Stats{Active: 1}) {
+		t.Fatal("reload must retain only the unaffected Shared session with its original credential")
+	}
+	for _, id := range []string{"governed", "managed"} {
+		if published.AuthorizesClient(shared, id) {
+			t.Fatalf("Shared can still register reserved client ID %s", id)
+		}
+		if _, err := peers[id].Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("control connection for %s was not closed: %v", id, err)
+		}
+	}
+	if err := service.applyConfigurationCandidate(current); err != nil {
+		t.Fatal(err)
+	}
+	if !service.authenticationStore.Load().AuthorizesClient(shared, "managed") || published.AuthorizesClient(shared, "managed") {
+		t.Fatal("removing a reservation should release the name only in the new snapshot")
+	}
+}
+
 func TestApplyConfigurationCandidateRevokesOnlyChangedGovernedSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -496,19 +483,14 @@ func TestApplyConfigurationCandidateRevokesOnlyChangedGovernedSession(t *testing
 		defer sessions[index].server.Close()
 		defer sessions[index].client.Close()
 	}
-	result := service.proxyRegistry.Sync(
-		"governed-client",
-		"session-1",
-		"request-one",
-		proxyregistry.SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{{
-				Name:       "governed-proxy",
-				Type:       protocol.ProxyTypeTCP,
-				RemotePort: proxyPort,
-			}},
-		},
-	)
+	result := service.proxyRegistry.Sync("governed-client", "session-1", proxyregistry.SyncRequest{
+		Revision: 1,
+		Proxies: []protocol.ProxyDeclaration{{
+			Name:       "governed-proxy",
+			Type:       protocol.ProxyTypeTCP,
+			RemotePort: proxyPort,
+		}},
+	}, nil)
 	if result.Status != proxyregistry.SyncStatusApplied {
 		t.Fatalf("register governed proxy: %+v", result)
 	}
@@ -711,20 +693,6 @@ func TestRejectedConfigurationCandidateKeepsLogLevel(t *testing.T) {
 	}
 }
 
-func TestMapChangeCounts(t *testing.T) {
-	current := map[string]int{"removed": 1, "changed": 1, "same": 1}
-	candidate := map[string]int{"added": 1, "changed": 2, "same": 1}
-	added, changed, removed := mapChangeCounts(current, candidate)
-	if added != 1 || changed != 1 || removed != 1 {
-		t.Fatalf(
-			"change counts = added:%d changed:%d removed:%d",
-			added,
-			changed,
-			removed,
-		)
-	}
-}
-
 func TestApplyConfigurationCandidateReportsRestartField(t *testing.T) {
 	token := "shared-token-with-at-least-32-random-bytes"
 	current := config.DefaultServer()
@@ -818,28 +786,39 @@ func TestApplyConfigurationCandidateReloadsHTTPSCertificatePaths(t *testing.T) {
 	}
 }
 
-func TestApplyConfigurationCandidateRejectsExplicitSharedTokenRemoval(t *testing.T) {
+func TestReloadCannotGenerateNewSharedToken(t *testing.T) {
 	token := "shared-token-with-at-least-32-random-bytes"
-	current := config.DefaultServer()
-	current.Authentication.SharedToken = &token
 	empty := ""
-	candidate := current
-	candidate.Authentication.SharedToken = &empty
-	snapshot, err := config.BuildAuthenticationSnapshot(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	service := &Service{
-		logger:              logging.New("test"),
-		configuration:       newConfigurationManager(current),
-		clientRegistry:      session.NewRegistry(),
-		authenticationStore: authentication.NewStore(snapshot),
-	}
-	err = service.applyConfigurationCandidate(candidate)
-	var restartError restartRequiredError
-	if !errors.As(err, &restartError) ||
-		restartError.field != "authentication.shared_token" {
-		t.Fatalf("expected shared Token restart requirement, got %v", err)
+	for _, test := range []struct {
+		name      string
+		current   config.ServerAuthenticationConfig
+		candidate config.ServerAuthenticationConfig
+	}{
+		{
+			name:      "explicit to empty",
+			current:   config.ServerAuthenticationConfig{SharedToken: &token},
+			candidate: config.ServerAuthenticationConfig{SharedToken: &empty},
+		},
+		{
+			name:      "disabled to empty",
+			current:   config.ServerAuthenticationConfig{ManagedClientsPath: "managed"},
+			candidate: config.ServerAuthenticationConfig{ManagedClientsPath: "managed", SharedToken: &empty},
+		},
+		{
+			name:    "last directory removed",
+			current: config.ServerAuthenticationConfig{GovernedClientsPath: "governed"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			current, candidate := config.DefaultServer(), config.DefaultServer()
+			current.Authentication = test.current
+			candidate.Authentication = test.candidate
+			_, err := new(Service).prepareConfigurationCandidate(current, candidate)
+			var restartError restartRequiredError
+			if !errors.As(err, &restartError) || restartError.field != "authentication.shared_token" {
+				t.Fatalf("expected shared Token restart requirement, got %v", err)
+			}
+		})
 	}
 }
 

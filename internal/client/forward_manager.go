@@ -105,7 +105,7 @@ func (manager *forwardManager) applyBindings(results []protocol.ForwardResult) e
 	for _, result := range results {
 		runtime := manager.runtimes[result.Name]
 		if seen[result.Name] || runtime == nil || runtime.configuration.Type != result.Type ||
-			result.BindingID == "" || bindingIDs[result.BindingID] {
+			protocol.ValidateControlID(result.BindingID) != nil || bindingIDs[result.BindingID] {
 			return errors.New("Forward binding result does not match local configuration")
 		}
 		seen[result.Name] = true
@@ -276,14 +276,14 @@ func (runtime *forwardRuntime) closeListeners() {
 func (manager *forwardManager) revoke(revocation protocol.ForwardBindingRevoked) {
 	manager.mutex.Lock()
 	runtime := manager.runtimes[revocation.Name]
-	matched := runtime != nil && runtime.configuration.Type == revocation.Type &&
-		revocation.BindingID != "" && runtime.bindingID == revocation.BindingID
+	matched := runtime != nil && runtime.state != forwardDisabled && runtime.configuration.Type == revocation.Type &&
+		runtime.bindingID == revocation.BindingID
 	var retired forwardRuntime
 	if matched {
 		retired = *runtime
 		runtime.cancel()
 		runtime.state = forwardDisabled
-		runtime.bindingID = ""
+		// Policy can suspend a binding, but only a full publication can replace its ID.
 		runtime.tcp, runtime.udp = nil, nil
 	}
 	manager.mutex.Unlock()
@@ -299,17 +299,14 @@ func (manager *forwardManager) revoke(revocation protocol.ForwardBindingRevoked)
 func (manager *forwardManager) activate(activation protocol.ForwardBindingActivated) error {
 	manager.mutex.Lock()
 	runtime := manager.runtimes[activation.Name]
-	if runtime == nil || runtime.configuration.Type != activation.Type || activation.BindingID == "" {
+	if runtime == nil || runtime.configuration.Type != activation.Type ||
+		activation.BindingID == "" || runtime.bindingID != activation.BindingID {
 		manager.mutex.Unlock()
 		return errors.New("Forward activation does not match local configuration")
 	}
 	if err := validateForwardUDP(activation.Type, activation.UDP); err != nil {
 		manager.mutex.Unlock()
 		return err
-	}
-	if runtime.bindingID != "" && runtime.bindingID != activation.BindingID {
-		manager.mutex.Unlock()
-		return errors.New("Forward activation does not match the registered binding")
 	}
 	if runtime.state != forwardDisabled {
 		if activation.UDP != nil && runtime.udpConfig != config.ForwardUDPConfigFromProtocol(*activation.UDP) {
@@ -324,10 +321,8 @@ func (manager *forwardManager) activate(activation protocol.ForwardBindingActiva
 	}
 	runtime.cancel()
 	runtime.context, runtime.cancel = context.WithCancel(manager.context)
-	runtime.bindingID = activation.BindingID
 	if err := manager.prepareRuntime(runtime); err != nil {
 		runtime.cancel()
-		runtime.bindingID = ""
 		manager.mutex.Unlock()
 		return err
 	}

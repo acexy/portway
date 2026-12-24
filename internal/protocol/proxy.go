@@ -1,6 +1,11 @@
 package protocol
 
-import "github.com/acexy/golang-toolkit/util/coll"
+import (
+	"errors"
+	"fmt"
+
+	"github.com/acexy/golang-toolkit/util/coll"
+)
 
 // ProxyType identifies end-to-end proxy semantics carried through Portway.
 type ProxyType string
@@ -14,14 +19,14 @@ const (
 	ProxyTypeUDP ProxyType = "udp"
 )
 
+func (kind ProxyType) Valid() bool {
+	return kind == ProxyTypeTCP || kind == ProxyTypeUDP || kind == ProxyTypeHTTP
+}
+
 // Negotiated accepts only proxy capabilities, even if another negotiated
 // capability has the same string as an untrusted proxy type.
 func (kind ProxyType) Negotiated(capabilities []Capability) bool {
-	switch kind {
-	case ProxyTypeTCP, ProxyTypeUDP, ProxyTypeHTTP:
-		return coll.SliceContains(capabilities, Capability(kind))
-	}
-	return false
+	return kind.Valid() && coll.SliceContains(capabilities, Capability(kind))
 }
 
 // HTTPPublicScheme identifies one public listener allowed for an HTTP proxy.
@@ -33,6 +38,26 @@ const (
 	// HTTPPublicSchemeHTTPS allows TLS-terminated requests from the public HTTPS listener.
 	HTTPPublicSchemeHTTPS HTTPPublicScheme = "https"
 )
+
+const maxHTTPPublicSchemes = 2
+
+var ErrTooManyPublicSchemes = errors.New("too many HTTP public schemes")
+
+// ValidateHTTPPublicSchemes checks explicit schemes. The caller supplies the default.
+func ValidateHTTPPublicSchemes(schemes []HTTPPublicScheme) error {
+	if len(schemes) > maxHTTPPublicSchemes {
+		return ErrTooManyPublicSchemes
+	}
+	for index, scheme := range schemes {
+		if scheme != HTTPPublicSchemeHTTP && scheme != HTTPPublicSchemeHTTPS {
+			return fmt.Errorf("item %d must be http or https", index)
+		}
+		if index > 0 && scheme == schemes[0] {
+			return fmt.Errorf("duplicate scheme %q", scheme)
+		}
+	}
+	return nil
+}
 
 // ProxyStatus identifies the effective state of one declared proxy.
 type ProxyStatus string

@@ -9,6 +9,9 @@ import (
 	"strings"
 )
 
+// Bound parsing and per-request source registrations before route admission.
+const maxSourceChainEntries = 32
+
 type httpConnectionContextKey struct{}
 type httpSourceAddressesContextKey struct{}
 
@@ -88,9 +91,14 @@ func parseHTTPSourceHeader(values []string) ([]netip.Addr, error) {
 		return nil, errors.New("configured client IP header is missing")
 	}
 	seen := make(map[netip.Addr]struct{})
-	addresses := make([]netip.Addr, 0, len(values))
+	addresses := make([]netip.Addr, 0, min(len(values), maxSourceChainEntries))
+	entries := 0
 	for _, value := range values {
-		for _, part := range strings.Split(value, ",") {
+		for part := range strings.SplitSeq(value, ",") {
+			entries++
+			if entries > maxSourceChainEntries {
+				return nil, errors.New("configured client IP header contains too many addresses")
+			}
 			source := strings.TrimSpace(part)
 			if source == "" {
 				return nil, errors.New(
@@ -98,7 +106,7 @@ func parseHTTPSourceHeader(values []string) ([]netip.Addr, error) {
 				)
 			}
 			address, err := netip.ParseAddr(source)
-			if err != nil {
+			if err != nil || address.Zone() != "" {
 				return nil, errors.New(
 					"configured client IP header contains an invalid IP",
 				)
@@ -110,9 +118,6 @@ func parseHTTPSourceHeader(values []string) ([]netip.Addr, error) {
 			seen[address] = struct{}{}
 			addresses = append(addresses, address)
 		}
-	}
-	if len(addresses) == 0 {
-		return nil, errors.New("configured client IP header contains no IP")
 	}
 	return addresses, nil
 }

@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet"
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
 	"github.com/acexy/portway/internal/vnet/system"
@@ -36,21 +37,22 @@ func (runtime *serverVNetRuntime) routeClientPacket(clientID, sessionID string, 
 }
 
 func (runtime *serverVNetRuntime) readDevice(device system.Device) {
-	buffer := make([]byte, vnetMTU)
+	buffer := make([]byte, system.MTU)
 	for {
 		length, err := device.ReadPacket(buffer)
 		if err != nil {
-			if runtime.context.Err() == nil {
-				runtime.logger.Error("VNet device reader stopped", err)
-			}
 			runtime.mutex.Lock()
 			var userspaceTCP *userspace.UserspaceTCP
-			if runtime.device == device {
+			current := runtime.device == device
+			if current {
 				runtime.device = nil
 				userspaceTCP = runtime.userspaceTCP
 				runtime.userspaceTCP = nil
 			}
 			runtime.mutex.Unlock()
+			if current && runtime.context.Err() == nil {
+				runtime.logger.Error("VNet device reader stopped", err)
+			}
 			if userspaceTCP != nil {
 				_ = userspaceTCP.Close()
 			}
@@ -59,18 +61,27 @@ func (runtime *serverVNetRuntime) readDevice(device system.Device) {
 		}
 		// Observation and routing borrow this buffer until dispatch returns.
 		// Enqueue takes its own copy only after the destination admits the packet.
-		packet := buffer[:length]
-		runtime.mutex.RLock()
-		userspaceTCP := runtime.userspaceTCP
-		runtime.mutex.RUnlock()
-		if userspaceTCP != nil && !userspaceTCP.ObserveHostPacket(packet) {
-			continue
-		}
-		destination, err := runtime.router.RouteServerPacket(packet, time.Now())
-		if err == nil {
-			_ = runtime.dispatch(destination, packet)
-		}
+		_ = runtime.routeServerPacket(device, buffer[:length], true)
 	}
+}
+
+func (runtime *serverVNetRuntime) routeServerPacket(device system.Device, packet []byte, fromHost bool) error {
+	runtime.mutex.RLock()
+	// A migrating device keeps its reader, but cannot create new flow authority.
+	if runtime.device != device || runtime.assignmentStateLocked() != protocol.VNetStateEnabled {
+		runtime.mutex.RUnlock()
+		return vnet.ErrTargetUnavailable
+	}
+	if fromHost && runtime.userspaceTCP != nil && !runtime.userspaceTCP.ObserveHostPacket(packet) {
+		runtime.mutex.RUnlock()
+		return vnet.ErrFlowRejected
+	}
+	destination, err := runtime.router.RouteServerPacket(packet, time.Now())
+	runtime.mutex.RUnlock()
+	if err != nil {
+		return err
+	}
+	return runtime.dispatch(destination, packet)
 }
 
 func (runtime *serverVNetRuntime) dispatch(destination vnet.Destination, packet []byte) error {
@@ -79,18 +90,23 @@ func (runtime *serverVNetRuntime) dispatch(destination vnet.Destination, packet 
 	}
 	if destination.Kind == vnet.DestinationServer {
 		runtime.mutex.RLock()
+		device := runtime.device
 		userspaceTCP := runtime.userspaceTCP
+		ready := runtime.assignmentStateLocked() == protocol.VNetStateEnabled
 		runtime.mutex.RUnlock()
+		if !ready || !runtime.router.IsCurrent(destination) {
+			return vnet.ErrTargetUnavailable
+		}
 		if userspaceTCP != nil && userspaceTCP.Handle(packet) {
 			return nil
 		}
 		runtime.deviceWrite.Lock()
 		defer runtime.deviceWrite.Unlock()
 		runtime.mutex.RLock()
-		device := runtime.device
+		current := runtime.device == device && runtime.router.IsCurrent(destination)
 		runtime.mutex.RUnlock()
-		if device == nil {
-			return vnet.ErrTargetUnavailable
+		if !current {
+			return vnet.ErrFlowRejected
 		}
 		written, err := device.WritePacket(packet)
 		if err == nil && written != len(packet) {

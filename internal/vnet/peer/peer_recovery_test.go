@@ -136,6 +136,8 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	router.ActivateClient("client-a")
+	router.ActivateClient("client-b")
 	now := time.Unix(100, 0)
 	opener := packetdata.Flow{Protocol: packetdata.ProtocolTCP, SourceIP: netip.MustParseAddr("172.20.0.2"),
 		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 8080, TCPFlags: 2}
@@ -217,7 +219,7 @@ func TestPeerOfferRetirementCancelsProbesAndReleasesCapacity(t *testing.T) {
 	offer := protocol.VNetPeerOffer{
 		PeerGeneration: 1, PeerClientID: "remote", PeerVirtualIP: "172.20.0.3",
 		PairTicket: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
-		Role: protocol.VNetPeerRoleServer, ExpiresAtUnixMS: time.Now().Add(time.Minute).UnixMilli(),
+		Role:       protocol.VNetPeerRoleServer, ExpiresAtUnixMS: time.Now().Add(time.Minute).UnixMilli(),
 	}
 	for i := range limits.HardMaxPeersPerNode {
 		endpoint.offers[uint64(i+2)] = &peerOfferState{}
@@ -322,6 +324,8 @@ func TestDirectResetRetiresBothLocalAndCenterFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	router.ActivateClient("client-a")
+	router.ActivateClient("client-b")
 	now := time.Unix(100, 0)
 	first := packetdata.Flow{Protocol: packetdata.ProtocolTCP, SourceIP: netip.MustParseAddr("172.20.0.2"),
 		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 8080, TCPFlags: 2}

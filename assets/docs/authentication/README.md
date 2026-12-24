@@ -51,10 +51,11 @@ proxies:
       port: 22022
 ```
 
-Shared clients declare their own proxies and forwards. Their generated or
-configured ClientID identifies runtime resources, but is not an independently
-authenticated identity. Every holder of the shared Token has equivalent
-authentication authority.
+Shared clients declare their own proxies and forwards. The ClientID identifies
+runtime resources. Every holder of the shared Token has the same permissions.
+Choose a ClientID distinct from all Governed and Managed records, including
+offline clients. See [reload behavior](../reload/README.md) before reserving
+an ID already in use.
 
 Choose another mode when clients belong to different people, require separate
 revocation, or must receive different permissions.

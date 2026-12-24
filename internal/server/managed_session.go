@@ -73,8 +73,6 @@ func newManagedSession(
 		done:           make(chan struct{}),
 		connection:     connection,
 		writer:         writer,
-		prepared:       make(chan protocol.ManagedConfigStatus, 1),
-		applied:        make(chan protocol.ManagedConfigStatus, 1),
 		authentication: authenticationContext,
 	}
 }
@@ -157,6 +155,9 @@ func (s *Service) rolloutManagedConfiguration(
 	}
 	rolloutContext, cancel := context.WithTimeout(ctx, managedRolloutTimeout)
 	defer cancel()
+	// Enforce the overall deadline even during a blocked control write.
+	stop := context.AfterFunc(rolloutContext, func() { _ = current.connection.Close() })
+	defer stop()
 	if err := s.applyManagedGeneration(
 		rolloutContext,
 		clientID,
@@ -173,23 +174,24 @@ func (s *Service) rolloutManagedConfiguration(
 	return nil
 }
 
-func drainManagedStatus(statuses chan protocol.ManagedConfigStatus) {
-	for {
-		select {
-		case <-statuses:
-		default:
-			return
-		}
-	}
-}
-
-func (session *managedSession) waitStatus(
+func (session *managedSession) requestStatus(
 	ctx context.Context,
-	statuses <-chan protocol.ManagedConfigStatus,
+	requestType protocol.MessageType,
+	payload any,
+	replyType protocol.MessageType,
 	expected protocol.ManagedConfigStatus,
 ) error {
+	pending := &managedStatusWait{
+		messageType: replyType,
+		received:    make(chan protocol.ManagedConfigStatus, 1),
+	}
+	session.pending.Store(pending)
+	defer session.pending.Store(nil)
+	if err := session.writer.Write(requestType, payload); err != nil {
+		return err
+	}
 	select {
-	case actual := <-statuses:
+	case actual := <-pending.received:
 		if actual != expected {
 			return errors.New("managed configuration status does not match")
 		}

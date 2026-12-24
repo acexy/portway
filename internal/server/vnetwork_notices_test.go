@@ -31,7 +31,12 @@ func TestPeerRevocationDoesNotWaitForSlowSession(t *testing.T) {
 	runtime.peerPairs[key] = &serverVNetPeerPair{generation: 1, firstID: first, secondID: second, active: true}
 	runtime.mutex.Unlock()
 	done := make(chan struct{})
-	go func() { runtime.revokeAllPeers("policy_changed"); close(done) }()
+	go func() {
+		runtime.mutex.Lock()
+		runtime.revokePeersLocked("", "policy_changed")
+		runtime.mutex.Unlock()
+		close(done)
+	}()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -119,6 +124,7 @@ func TestPeerOfferDoesNotBlockRelayCaller(t *testing.T) {
 		runtime.attach(node.ClientID, node.ClientID, 1, authentication.Context{}, control.NewWriter(local), true)
 		runtime.mutex.Lock()
 		session := runtime.sessions[node.ClientID]
+		session.poolGeneration = 1
 		session.peerFingerprint = "test-fingerprint"
 		runtime.sessions[node.ClientID] = session
 		runtime.mutex.Unlock()

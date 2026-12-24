@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,7 +60,7 @@ func TestNewLoadsIPAndCIDRRules(t *testing.T) {
 			)
 		}
 	}
-	if actual := filter.snapshot.Load().count; actual != 3 {
+	if actual := filter.snapshot.Load().prefixes.Size(); actual != 3 {
 		t.Fatalf("rule count = %d, want 3", actual)
 	}
 }
@@ -82,15 +83,16 @@ func TestDeniedWarningsAreGloballyBounded(t *testing.T) {
 }
 
 func TestNewRejectsInvalidInitialRules(t *testing.T) {
-	rulesPath := writeRules(t, "192.0.2.0/24\nnot-an-address\n")
-	filter, err := New(
-		context.Background(),
-		logging.New("ip-filter-test"),
-		rulesPath,
-	)
-	if err == nil {
-		filter.Close()
-		t.Fatal("New() error = nil, want invalid rule failure")
+	for _, rule := range []string{"not-an-address", "fe80::1%eth0", "::ffff:192.0.2.1/95"} {
+		path := writeRules(t, "192.0.2.0/24\n"+rule+"\n")
+		filter, err := New(t.Context(), logging.New("ip-filter-test"), path)
+		if err == nil {
+			filter.Close()
+			t.Fatal("accepted invalid rule")
+		}
+		if !strings.Contains(err.Error(), "line 2") || strings.Contains(err.Error(), rule) {
+			t.Error("invalid rule error must identify the line without copying its contents")
+		}
 	}
 }
 
@@ -106,10 +108,10 @@ func TestReloadIsAtomicAndClosesNewlyDeniedSources(t *testing.T) {
 	}
 	defer filter.Close()
 
-	var closed atomic.Bool
+	var closed atomic.Int32
 	release, allowed := filter.Register(
 		netip.MustParseAddr("192.0.2.10"),
-		func() { closed.Store(true) },
+		func() { closed.Add(1) },
 	)
 	if !allowed {
 		t.Fatal("Register() rejected an initially allowed source")
@@ -123,7 +125,7 @@ func TestReloadIsAtomicAndClosesNewlyDeniedSources(t *testing.T) {
 	if filter.Denied(netip.MustParseAddr("192.0.2.10")) {
 		t.Fatal("invalid reload replaced the previous snapshot")
 	}
-	if closed.Load() {
+	if closed.Load() != 0 {
 		t.Fatal("invalid reload closed an allowed connection")
 	}
 
@@ -134,8 +136,12 @@ func TestReloadIsAtomicAndClosesNewlyDeniedSources(t *testing.T) {
 	if !filter.Denied(netip.MustParseAddr("192.0.2.10")) {
 		t.Fatal("valid reload did not install the new snapshot")
 	}
-	if !closed.Load() {
-		t.Fatal("valid reload did not close a newly denied source")
+	if err := os.WriteFile(rulesPath, []byte("192.0.2.0/24\n# unchanged policy\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	filter.reload()
+	if count := closed.Load(); count != 1 {
+		t.Fatalf("registered source closed %d times, want once", count)
 	}
 }
 
@@ -273,7 +279,7 @@ func TestWrappedListenerPreservesTCPHalfClose(t *testing.T) {
 	}
 }
 
-func TestHTTPHandlerUsesConfiguredSingleIPHeader(t *testing.T) {
+func TestHTTPHandlerValidatesSourceChain(t *testing.T) {
 	rulesPath := writeRules(t, "192.0.2.0/24\n")
 	filter, err := New(
 		context.Background(),
@@ -312,12 +318,17 @@ func TestHTTPHandlerUsesConfiguredSingleIPHeader(t *testing.T) {
 			sources: []string{"198.51.100.10", "203.0.113.20"},
 			handled: true,
 		},
+		{
+			name: "chain at limit", values: []string{strings.Repeat("198.51.100.10,", 31) + "203.0.113.20"},
+			sources: []string{"198.51.100.10", "203.0.113.20"}, handled: true,
+		},
+		{name: "overlong chain across headers", values: []string{strings.Repeat("198.51.100.10,", 31) + "198.51.100.10", "203.0.113.20"}},
 		{name: "empty list item", values: []string{"198.51.100.10, "}},
 		{name: "partially invalid", values: []string{"198.51.100.10, invalid"}},
 		{name: "invalid", values: []string{"not-an-ip"}},
+		{name: "scoped IPv6", values: []string{"fe80::1%eth0"}},
 	}
 	for _, testCase := range testCases {
-		testCase := testCase
 		t.Run(testCase.name, func(t *testing.T) {
 			serverConnection, clientConnection := net.Pipe()
 			defer serverConnection.Close()

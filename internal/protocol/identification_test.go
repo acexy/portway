@@ -17,72 +17,20 @@ func TestValidateClientIdentification(t *testing.T) {
 		t.Fatalf("ValidateClientIdentification() error = %v", err)
 	}
 
-	tests := []struct {
-		name           string
-		identification ClientIdentification
-	}{
-		{
-			name: "wrong product",
-			identification: func() ClientIdentification {
-				value := valid
-				value.Product = ProductServer
-				return value
-			}(),
-		},
-		{
-			name: "empty version",
-			identification: func() ClientIdentification {
-				value := valid
-				value.Version = ""
-				return value
-			}(),
-		},
-		{
-			name: "unsupported operating system",
-			identification: func() ClientIdentification {
-				value := valid
-				value.OS = "plan9"
-				return value
-			}(),
-		},
-		{
-			name: "unsupported architecture",
-			identification: func() ClientIdentification {
-				value := valid
-				value.Arch = "386"
-				return value
-			}(),
-		},
-		{
-			name: "unsupported platform",
-			identification: func() ClientIdentification {
-				value := valid
-				value.OS = OperatingSystemWindows
-				return value
-			}(),
-		},
-		{
-			name: "hostname control character",
-			identification: func() ClientIdentification {
-				value := valid
-				value.Hostname = "host\nname"
-				return value
-			}(),
-		},
-		{
-			name: "hostname too long",
-			identification: func() ClientIdentification {
-				value := valid
-				value.Hostname = strings.Repeat("a", maxHostnameLength+1)
-				return value
-			}(),
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if err := ValidateClientIdentification(test.identification); err == nil {
-				t.Fatal("ValidateClientIdentification() error = nil")
+	for name, change := range map[string]func(*ClientIdentification){
+		"wrong product":                func(id *ClientIdentification) { id.Product = ProductServer },
+		"empty version":                func(id *ClientIdentification) { id.Version = "" },
+		"unsupported operating system": func(id *ClientIdentification) { id.OS = "plan9" },
+		"unsupported architecture":     func(id *ClientIdentification) { id.Arch = "386" },
+		"unsupported platform":         func(id *ClientIdentification) { id.OS = OperatingSystemWindows },
+		"hostname control character":   func(id *ClientIdentification) { id.Hostname = "host\nname" },
+		"hostname too long":            func(id *ClientIdentification) { id.Hostname = strings.Repeat("a", maxHostnameLength+1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalid := valid
+			change(&invalid)
+			if err := ValidateClientIdentification(invalid); err == nil {
+				t.Fatal("invalid identification accepted")
 			}
 		})
 	}

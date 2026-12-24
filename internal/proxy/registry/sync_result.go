@@ -16,7 +16,6 @@ func rejectedSyncResult(
 			Code:      code,
 			Message:   message,
 			ProxyName: proxyName,
-			Retryable: code == ErrorSessionInactive,
 		},
 	}
 }

@@ -2,69 +2,81 @@ package client
 
 import (
 	"bytes"
-	"context"
 	"errors"
-	"io"
 	"net"
-	"sync"
+	"net/netip"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet"
+	packetdata "github.com/acexy/portway/internal/vnet/packet"
+	"github.com/acexy/portway/internal/vnet/system"
 )
 
 func TestClientVNetPacketWritesAreSerializedPerChannel(t *testing.T) {
-	server, client := net.Pipe()
-	defer server.Close()
-	defer client.Close()
-	stream := &observedVNetStream{Conn: client}
-	go func() { _, _ = io.Copy(io.Discard, server) }()
-	writer := vnet.NewPacketWriter(context.Background(), stream, 1280, time.Second)
-	start := make(chan struct{})
-	var waitGroup sync.WaitGroup
-	for range 2 {
-		waitGroup.Go(func() {
-			<-start
-			if err := writer.Send([]byte{1}); err != nil {
-				t.Errorf("write VNet packet: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		server, client := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		stream := &observedVNetStream{Conn: client}
+		writer := vnet.NewPacketWriter(t.Context(), stream, system.MTU, time.Second)
+		manager := &clientVNetManager{assignment: lifecycleVNetAssignment(),
+			channels: []clientVNetChannel{{stream: stream, writer: writer}}}
+		flow := packetdata.Flow{Protocol: packetdata.ProtocolUDP, SourceIP: netip.MustParseAddr("172.20.0.2"),
+			SourcePort: 50000, DestinationIP: netip.MustParseAddr("172.20.0.3"), DestinationPort: 53}
+		done := make(chan error, 2)
+		for index := range 2 {
+			go func() { done <- manager.sendPacket(flow, []byte{byte(index)}) }()
+			synctest.Wait()
+		}
+		if stream.writes.Load() != 1 {
+			t.Fatal("a second writer entered the blocked VNet channel")
+		}
+		for index := range 2 {
+			if packet, err := vnet.ReadPacket(server, system.MTU); err != nil || !bytes.Equal(packet, []byte{byte(index)}) {
+				t.Fatalf("packet %d = %v, %v", index, packet, err)
 			}
-		})
-	}
-	close(start)
-	waitGroup.Wait()
-	if stream.overlapped.Load() {
-		t.Fatal("one VNet channel was written concurrently")
-	}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }
 
 func TestValidateVNetAssignment(t *testing.T) {
 	valid := protocol.VNetAssignment{
 		NetworkMode: "tun",
 		CIDR:        "172.20.0.0/16", ClientIP: "172.20.0.2", ServerIP: "172.20.0.1",
-		MTU: 1280, PacketChannels: 4, TransportGeneration: 1,
+		MTU: system.MTU, PacketChannels: 4, TransportGeneration: 1,
 		PoolGeneration: 3, ConfigGeneration: 2,
 		State: protocol.VNetStateEnabled,
 	}
 	if err := validateVNetAssignment(valid, "managed-a"); err != nil {
 		t.Fatalf("validate assignment: %v", err)
 	}
-	invalid := valid
-	invalid.PacketChannels = 9
-	if err := validateVNetAssignment(invalid, "managed-a"); err == nil {
-		t.Fatal("expected excessive channel count to be rejected")
-	}
-	invalid = valid
-	invalid.ClientIP = invalid.ServerIP
-	if err := validateVNetAssignment(invalid, "managed-a"); err == nil {
-		t.Fatal("expected duplicate server and client address to be rejected")
-	}
-	invalid = valid
-	invalid.TransportGeneration = 0
-	if err := validateVNetAssignment(invalid, "managed-a"); err == nil {
-		t.Fatal("expected missing transport generation to be rejected")
+	for _, test := range []struct {
+		name   string
+		mutate func(*protocol.VNetAssignment)
+	}{
+		{"excessive channels", func(value *protocol.VNetAssignment) { value.PacketChannels = 9 }},
+		{"excessive MTU", func(value *protocol.VNetAssignment) { value.MTU = system.MTU + 1 }},
+		{"duplicate address", func(value *protocol.VNetAssignment) { value.ClientIP = value.ServerIP }},
+		{"network address", func(value *protocol.VNetAssignment) { value.ClientIP = "172.20.0.0" }},
+		{"broadcast address", func(value *protocol.VNetAssignment) { value.ServerIP = "172.20.255.255" }},
+		{"partly public CIDR", func(value *protocol.VNetAssignment) {
+			value.CIDR, value.ClientIP, value.ServerIP = "10.0.0.0/7", "10.0.0.2", "10.0.0.1"
+		}},
+		{"missing generation", func(value *protocol.VNetAssignment) { value.TransportGeneration = 0 }},
+	} {
+		invalid := valid
+		test.mutate(&invalid)
+		if err := validateVNetAssignment(invalid, "managed-a"); err == nil {
+			t.Errorf("assignment accepted %s", test.name)
+		}
 	}
 }
 
@@ -76,11 +88,10 @@ func TestVNetReplacementAssignmentPreservesCompatibleDevice(t *testing.T) {
 		assignment: protocol.VNetAssignment{
 			NetworkMode: "tun",
 			CIDR:        "172.20.0.0/16", ClientIP: "172.20.0.2", ServerIP: "172.20.0.1",
-			MTU: 1280, PacketChannels: 1, TransportGeneration: 1,
+			MTU: system.MTU, PacketChannels: 1, TransportGeneration: 1,
 			PoolGeneration: 1, ConfigGeneration: 1, State: protocol.VNetStateEnabled,
 		},
 		device: device,
-		offers: make(map[uint8]protocol.OpenVNetChannel),
 	}
 	replacement := manager.assignment
 	replacement.PoolGeneration = 2
@@ -129,6 +140,9 @@ func TestVNetActivationRequiresExactGenerations(t *testing.T) {
 	if !manager.activated {
 		t.Fatal("expected manager to become activated")
 	}
+	if err := manager.activate(protocol.VNetActivate{PoolGeneration: 8, ConfigGeneration: 5}); err == nil {
+		t.Fatal("duplicate activation reset channel ownership")
+	}
 	if err := manager.activate(protocol.VNetActivate{PoolGeneration: 7, ConfigGeneration: 5}); err == nil {
 		t.Fatal("expected stale pool generation to be rejected")
 	}
@@ -147,16 +161,11 @@ type countingVNetDevice struct {
 
 type observedVNetStream struct {
 	net.Conn
-	active     atomic.Int32
-	overlapped atomic.Bool
+	writes atomic.Int32
 }
 
 func (stream *observedVNetStream) Write(packet []byte) (int, error) {
-	if stream.active.Add(1) != 1 {
-		stream.overlapped.Store(true)
-	}
-	defer stream.active.Add(-1)
-	time.Sleep(time.Millisecond)
+	stream.writes.Add(1)
 	return stream.Conn.Write(packet)
 }
 

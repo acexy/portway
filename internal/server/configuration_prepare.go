@@ -57,19 +57,15 @@ func (s *Service) prepareConfigurationCandidate(
 		return nil, err
 	}
 
-	if serverTokenRequiresGeneration(candidate) &&
-		current.Authentication.SharedToken != nil {
-		if !current.SharedTokenGenerated {
+	if candidate.Authentication.NeedsGeneratedSharedToken() {
+		// Only startup may issue a credential and show it to the operator.
+		if !current.SharedTokenGenerated || current.Authentication.SharedToken == nil {
 			return nil, restartRequiredError{field: "authentication.shared_token"}
 		}
-		sharedToken := *current.Authentication.SharedToken
-		candidate.Authentication.SharedToken = &sharedToken
+		candidate.Authentication.SharedToken = current.Authentication.SharedToken
 		candidate.SharedTokenGenerated = true
 	}
-	if _, _, err := config.EnsureServerToken(&candidate); err != nil {
-		return nil, err
-	}
-	if !reflect.DeepEqual(candidate.Transport, current.Transport) {
+	if candidate.Transport != current.Transport {
 		return nil, restartRequiredError{
 			field: changedYAMLField("transport", current.Transport, candidate.Transport),
 		}
@@ -85,7 +81,7 @@ func (s *Service) prepareConfigurationCandidate(
 	if candidate.Proxies.HTTPS.ListenAddress != current.Proxies.HTTPS.ListenAddress {
 		return nil, restartRequiredError{field: "proxies.https.listen_address"}
 	}
-	if !reflect.DeepEqual(candidate.Proxies.HTTP.HTTPConfig, current.Proxies.HTTP.HTTPConfig) {
+	if candidate.Proxies.HTTP.HTTPConfig != current.Proxies.HTTP.HTTPConfig {
 		return nil, restartRequiredError{
 			field: changedYAMLField(
 				"proxies.http",
@@ -110,17 +106,17 @@ func (s *Service) prepareConfigurationCandidate(
 			return nil, fmt.Errorf("reload HTTPS certificate: %w", err)
 		}
 	}
-	if !reflect.DeepEqual(candidate.Proxies.UDP, current.Proxies.UDP) {
+	if candidate.Proxies.UDP != current.Proxies.UDP {
 		return nil, restartRequiredError{
 			field: changedYAMLField("proxies.udp", current.Proxies.UDP, candidate.Proxies.UDP),
 		}
 	}
-	if !reflect.DeepEqual(candidate.Security, current.Security) {
+	if candidate.Security != current.Security {
 		return nil, restartRequiredError{
 			field: changedYAMLField("security", current.Security, candidate.Security),
 		}
 	}
-	if !reflect.DeepEqual(candidate.Operations, current.Operations) {
+	if candidate.Operations != current.Operations {
 		return nil, restartRequiredError{
 			field: changedYAMLField("operations", current.Operations, candidate.Operations),
 		}
@@ -129,7 +125,8 @@ func (s *Service) prepareConfigurationCandidate(
 		return nil, err
 	}
 	prepared.configuration = candidate
-	prepared.changes.authentication = !reflect.DeepEqual(candidate.Authentication, current.Authentication)
+	prepared.changes.authentication = candidate.SharedTokenGenerated != current.SharedTokenGenerated ||
+		!reflect.DeepEqual(candidate.Authentication, current.Authentication)
 	prepared.changes.governedClients = !reflect.DeepEqual(candidate.GovernedClients, current.GovernedClients)
 	prepared.changes.managedClients = !reflect.DeepEqual(candidate.ManagedClients, current.ManagedClients)
 	prepared.changes.forwards = !reflect.DeepEqual(candidate.Forwards, current.Forwards)

@@ -243,8 +243,9 @@ func (server *Server) handleConnection(
 	generation := transport.Generation(server.nextGeneration.Add(1))
 	connectionID := transport.ConnectionID(fmt.Sprintf("quic-server-%d", generation))
 	remoteAddress := connection.RemoteAddr().String()
+	control := newStream(controlStream, connection, true)
 	if !server.publish(acceptResult{inbound: transport.Inbound{
-		Stream:         newStream(controlStream, connection, true),
+		Stream:         control,
 		Role:           protocol.RoleControl,
 		Authentication: authenticationContext,
 		ConnectionID:   connectionID,
@@ -272,6 +273,7 @@ func (server *Server) handleConnection(
 		}
 		if !server.publish(acceptResult{inbound: transport.Inbound{
 			Stream:         newStream(dataStream, connection, false),
+			ParentControl:  control,
 			Role:           protocol.RoleData,
 			Authentication: authenticationContext,
 			ConnectionID:   connectionID,
@@ -326,7 +328,13 @@ func (server *Server) publish(result acceptResult) bool {
 // Accept returns the next authenticated QUIC control or data stream.
 func (server *Server) Accept(ctx context.Context) (transport.Inbound, error) {
 	select {
-	case result := <-server.results:
+	case result, open := <-server.results:
+		if !open || server.context.Err() != nil {
+			if result.inbound.Stream != nil {
+				_ = result.inbound.Stream.Close()
+			}
+			return transport.Inbound{}, net.ErrClosed
+		}
 		return result.inbound, result.err
 	case <-ctx.Done():
 		return transport.Inbound{}, ctx.Err()
@@ -347,6 +355,12 @@ func (server *Server) Close() error {
 			connection.CloseWithError(applicationErrorShutdown, "server stopped")
 		}
 		server.waitGroup.Wait()
+		close(server.results)
+		for result := range server.results {
+			if result.inbound.Stream != nil {
+				_ = result.inbound.Stream.Close()
+			}
+		}
 	})
 	return server.closeError
 }

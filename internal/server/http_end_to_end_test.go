@@ -228,12 +228,3 @@ func TestHTTPSProxyEndToEnd(t *testing.T) {
 		t.Fatalf("server stopped with error: %v", err)
 	}
 }
-
-func waitServiceResult(results <-chan error) error {
-	select {
-	case err := <-results:
-		return err
-	case <-time.After(5 * time.Second):
-		return context.DeadlineExceeded
-	}
-}

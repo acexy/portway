@@ -26,6 +26,7 @@ transport:
   # Optional when type=tcp. QUIC-specific TLS transport settings.
   quic:
     # * Required when transport.type=quic.
+    # Certificate and key paths for QUIC and HTTPS resolve relative to the server YAML file.
     # Server certificate chain presented to QUIC clients.
     # Run "portwayd gen cert" to create an internal CA and a server
     # certificate under ./certs for local or private deployments. Its DNS SAN
@@ -401,8 +402,9 @@ security:
   # HTTPS header filtering occurs after TLS decryption. This mode requires
   # ip_deny_file and at least one HTTP or HTTPS listener. The trusted upstream
   # must remove client-supplied values and write the verified source IP chain.
-  # Multiple lines and comma-separated IPv4/IPv6 addresses are supported. A
-  # denied, missing, empty, or partially invalid chain closes the connection.
+  # Up to 32 IPv4/IPv6 addresses across all lines, including duplicates.
+  # Use commas to separate entries. A denied, missing, invalid, or overlong
+  # chain closes the connection.
   # Never enable this when clients can bypass the trusted upstream proxy.
   http_client_ip_header: ""
 

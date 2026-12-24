@@ -15,10 +15,7 @@ import (
 func TestFlowRatePreservesExistingTrafficAndOtherPairs(t *testing.T) {
 	configuration := testVNetConfiguration()
 	configuration.Nodes = append(configuration.Nodes, config.VNetNodeConfig{ClientID: "client-c", IP: "172.20.0.4"})
-	router, err := NewRouter(configuration, 65536)
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := newOnlineRouter(t, configuration, 65536)
 	now := time.Unix(100, 0)
 	for index := range flowcontrol.NewFlowBurst {
 		packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, uint16(10000+index), [4]byte{172, 20, 0, 3}, 8080)
@@ -50,7 +47,7 @@ func TestFlowRatePreservesExistingTrafficAndOtherPairs(t *testing.T) {
 func TestPairCapacityLeavesTargetAvailable(t *testing.T) {
 	configuration := testVNetConfiguration()
 	configuration.Nodes = append(configuration.Nodes, config.VNetNodeConfig{ClientID: "client-c", IP: "172.20.0.4"})
-	router, _ := NewRouter(configuration, 65536)
+	router := newOnlineRouter(t, configuration, 65536)
 	now := time.Unix(100, 0)
 	for index := range flowcontrol.MaximumPairFlows {
 		now = now.Add(10 * time.Millisecond)
@@ -78,10 +75,7 @@ func TestNodeQuotaStillBoundsMultipleSources(t *testing.T) {
 	for index := 0; index < 4; index++ {
 		configuration.Nodes = append(configuration.Nodes, config.VNetNodeConfig{ClientID: string(rune('c' + index)), IP: netip.AddrFrom4([4]byte{172, 20, 0, byte(4 + index)}).String()})
 	}
-	router, err := NewRouter(configuration, 65536)
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := newOnlineRouter(t, configuration, 65536)
 	now := time.Unix(100, 0)
 	sources := []string{"client-a", "c", "d", "e"}
 	addresses := [][4]byte{{172, 20, 0, 2}, {172, 20, 0, 4}, {172, 20, 0, 5}, {172, 20, 0, 6}}

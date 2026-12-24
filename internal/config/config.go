@@ -2,7 +2,6 @@
 package config
 
 import (
-	"errors"
 	"regexp"
 
 	"github.com/acexy/portway/internal/protocol"
@@ -126,13 +125,13 @@ func (rule *ForwardIPRule) UnmarshalYAML(decode func(any) error) error {
 	*rule = ForwardIPRule{IPRange: decoded.IPRange}
 	if decoded.TCP != nil {
 		if len(decoded.TCP.PortRanges) == 0 {
-			return errors.New("tcp.port_ranges must not be empty")
+			return yamlFieldError("tcp.port_ranges must not be empty")
 		}
 		rule.TCP = *decoded.TCP
 	}
 	if decoded.UDP != nil {
 		if len(decoded.UDP.PortRanges) == 0 {
-			return errors.New("udp.port_ranges must not be empty")
+			return yamlFieldError("udp.port_ranges must not be empty")
 		}
 		rule.UDP = *decoded.UDP
 	}

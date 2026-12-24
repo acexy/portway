@@ -23,7 +23,8 @@ import (
 // Link authentication and admission are covered by the server end-to-end tests.
 func newNetworkBehaviorProxy(t *testing.T, backend *httptest.Server) (*Binding, *httptest.Server, <-chan RequestResult) {
 	t.Helper()
-	binding, cleanup := newTestBinding(t, config.DefaultServer().Proxies.HTTP.HTTPConfig)
+	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
+	binding, cleanup := newTestBinding(t, configuration)
 	t.Cleanup(cleanup)
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", backend.Listener.Addr().String())
@@ -32,7 +33,14 @@ func newNetworkBehaviorProxy(t *testing.T, backend *httptest.Server) (*Binding, 
 	binding.upgradeTransport.DialContext = dial
 	results := make(chan RequestResult, 1)
 	public := httptest.NewServer(stdhttp.HandlerFunc(func(writer stdhttp.ResponseWriter, request *stdhttp.Request) {
-		results <- binding.ServeHTTPResult(writer, request)
+		upgrade := IsUpgradeRequest(request)
+		requests, allowed := binding.Acquire(upgrade, false, configuration)
+		if !allowed {
+			t.Error("request was not admitted")
+			return
+		}
+		defer binding.Release(upgrade, false)
+		results <- binding.ServeHTTPResult(requests, writer, request)
 	}))
 	t.Cleanup(public.Close)
 	return binding, public, results
@@ -43,6 +51,9 @@ func TestReverseProxyNetworkStreamingTrailersAndInformationalStatus(t *testing.T
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
 	backend := httptest.NewServer(stdhttp.HandlerFunc(func(writer stdhttp.ResponseWriter, request *stdhttp.Request) {
+		if encoding := request.Header.Get("Accept-Encoding"); encoding != "" {
+			t.Errorf("proxy added Accept-Encoding %q", encoding)
+		}
 		body, err := io.ReadAll(request.Body)
 		if err != nil || string(body) != "request" || request.Trailer.Get("X-Request-End") != "complete" {
 			t.Errorf("request/trailer mismatch: body=%q trailer=%v err=%v", body, request.Trailer, err)
@@ -75,7 +86,9 @@ func TestReverseProxyNetworkStreamingTrailersAndInformationalStatus(t *testing.T
 	request = request.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		Got1xxResponse: func(code int, _ textproto.MIMEHeader) error { informational = append(informational, code); return nil },
 	}))
-	response, err := public.Client().Do(request)
+	client := public.Client()
+	client.Transport.(*stdhttp.Transport).DisableCompression = true
+	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +119,100 @@ func TestReverseProxyNetworkStreamingTrailersAndInformationalStatus(t *testing.T
 		}
 	case <-ctx.Done():
 		t.Fatal("proxy handler did not finish")
+	}
+}
+
+func startStalledUpload(t *testing.T, public *httptest.Server) net.Conn {
+	t.Helper()
+	connection, err := net.DialTimeout("tcp", public.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := connection.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		connection.Close()
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(connection, "POST / HTTP/1.1\r\nHost: app.example.com\r\nContent-Length: 16384\r\n\r\n"+strings.Repeat("x", 8192)); err != nil {
+		connection.Close()
+		t.Fatal(err)
+	}
+	return connection
+}
+
+func TestBindingCloseInterruptsStalledUpload(t *testing.T) {
+	started := make(chan struct{})
+	backend := httptest.NewServer(stdhttp.HandlerFunc(func(writer stdhttp.ResponseWriter, request *stdhttp.Request) {
+		close(started)
+		_, _ = io.Copy(io.Discard, request.Body)
+	}))
+	t.Cleanup(backend.Close)
+	binding, public, results := newNetworkBehaviorProxy(t, backend)
+	connection := startStalledUpload(t, public)
+	defer connection.Close()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("backend did not receive upload")
+	}
+	binding.Close()
+	select {
+	case <-results:
+	case <-time.After(time.Second):
+		t.Fatal("stalled upload retained request after binding closed")
+	}
+}
+
+type blockedResponseWriter struct {
+	stdhttp.ResponseWriter
+	stream  net.Conn
+	writing chan struct{}
+}
+
+func (writer *blockedResponseWriter) Write(payload []byte) (int, error) {
+	close(writer.writing)
+	return writer.stream.Write(payload)
+}
+
+func (writer *blockedResponseWriter) SetWriteDeadline(deadline time.Time) error {
+	return writer.stream.SetWriteDeadline(deadline)
+}
+
+func TestSuspensionInterruptsBlockedResponseAndAllowsRecovery(t *testing.T) {
+	binding, cleanup := newTestBinding(t, config.DefaultServer().Proxies.HTTP.HTTPConfig)
+	defer cleanup()
+	binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+		if err := request.Context().Err(); err != nil {
+			return nil, err
+		}
+		return &stdhttp.Response{
+			StatusCode: stdhttp.StatusOK, Header: make(stdhttp.Header),
+			Body: io.NopCloser(strings.NewReader("ok")), ContentLength: 2,
+		}, nil
+	})
+	stream, peer := net.Pipe()
+	defer stream.Close()
+	defer peer.Close()
+	writer := &blockedResponseWriter{httptest.NewRecorder(), stream, make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		binding.ServeHTTP(writer, httptest.NewRequest(stdhttp.MethodGet, "/", nil))
+	}()
+	select {
+	case <-writer.writing:
+	case <-time.After(time.Second):
+		t.Fatal("response never reached visitor")
+	}
+	binding.Suspend()()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("suspended request still writing to visitor")
+	}
+	response := httptest.NewRecorder()
+	binding.ServeHTTP(response, httptest.NewRequest(stdhttp.MethodGet, "/", nil))
+	if response.Body.String() != "ok" {
+		t.Fatal("resumed binding inherited cancellation")
 	}
 }
 

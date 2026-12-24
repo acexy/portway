@@ -48,8 +48,10 @@ proxies:
       port: 22022
 ```
 
-Shared 客户端自行声明完整的 Proxy 和 Forward 集合。客户端生成或配置的 ClientID 用于标识运行时
-资源，但不是独立认证身份。所有持有共享 Token 的客户端具有相同认证权限。
+Shared 客户端自行声明完整的 Proxy 和 Forward 集合，ClientID 用于标识运行时资源。
+所有持有共享 Token 的客户端具有相同权限。Shared 客户端必须避开所有 Governed 和
+Managed 记录的 ClientID，即使对应客户端已离线。为在用 ID 新增独立身份前，请先查看
+[热加载的影响范围](../reload/README_ZH.md)。
 
 如果客户端由不同人员管理、需要单独吊销或者需要不同权限，应选择其他模式。
 

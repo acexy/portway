@@ -6,22 +6,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"syscall"
 )
 
-// Stream is the reliable byte-stream boundary required by the TCP proxy.
-type Stream interface {
-	net.Conn
-}
-
 type writeHalfCloser interface {
 	CloseWrite() error
-}
-
-type copyResult struct {
-	leftToRight bool
-	bytes       int64
-	err         error
 }
 
 // ForwardResult contains exact byte counts for both copy directions.
@@ -45,18 +35,27 @@ func copyStream(destination io.Writer, source io.Reader) (int64, error) {
 }
 
 // Forward copies a pair of streams in both directions while preserving half-close.
-func Forward(ctx context.Context, left Stream, right Stream) (ForwardResult, error) {
-	stopContextClose := context.AfterFunc(ctx, func() {
-		left.Close()
-		right.Close()
-	})
+func Forward(ctx context.Context, left, right net.Conn) (ForwardResult, error) {
+	var transfer struct {
+		counts    ForwardResult
+		closeOnce sync.Once
+	}
+	closeStreams := func() {
+		transfer.closeOnce.Do(func() {
+			left.Close()
+			right.Close()
+		})
+	}
+	stopContextClose := context.AfterFunc(ctx, closeStreams)
 	defer stopContextClose()
-	defer left.Close()
-	defer right.Close()
+	defer closeStreams()
 
-	results := make(chan copyResult, 2)
-	copyDirection := func(destination Stream, source Stream, leftToRight bool) {
-		bytesCopied, err := copyStream(destination, source)
+	// Both directions own separate counters. Publish each error before
+	// interrupting the peer so the original failure remains first.
+	results := make(chan error, 2)
+	copyDirection := func(destination, source net.Conn, count *int64) {
+		written, err := copyStream(destination, source)
+		*count = written
 		if err == nil {
 			if halfCloser, ok := destination.(writeHalfCloser); ok {
 				err = halfCloser.CloseWrite()
@@ -64,37 +63,16 @@ func Forward(ctx context.Context, left Stream, right Stream) (ForwardResult, err
 				err = errors.New("stream does not support CloseWrite")
 			}
 		}
-		results <- copyResult{leftToRight: leftToRight, bytes: bytesCopied, err: err}
+		results <- err
+		if err != nil {
+			closeStreams()
+		}
 	}
 
-	go copyDirection(right, left, true)
-	go copyDirection(left, right, false)
-
-	firstResult := <-results
-	if firstResult.err != nil {
-		left.Close()
-		right.Close()
-	}
-
-	select {
-	case secondResult := <-results:
-		return forwardResult(firstResult, secondResult), errors.Join(firstResult.err, secondResult.err)
-	case <-ctx.Done():
-		left.Close()
-		right.Close()
-		secondResult := <-results
-		return forwardResult(firstResult, secondResult), errors.Join(firstResult.err, secondResult.err)
-	}
-}
-
-func forwardResult(leftToRight copyResult, rightToLeft copyResult) ForwardResult {
-	if !leftToRight.leftToRight {
-		leftToRight, rightToLeft = rightToLeft, leftToRight
-	}
-	return ForwardResult{
-		LeftToRightBytes: leftToRight.bytes,
-		RightToLeftBytes: rightToLeft.bytes,
-	}
+	go copyDirection(right, left, &transfer.counts.LeftToRightBytes)
+	copyDirection(left, right, &transfer.counts.RightToLeftBytes)
+	err := errors.Join(<-results, <-results)
+	return transfer.counts, err
 }
 
 // CloseReason classifies a stream error into a stable logging reason.

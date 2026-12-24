@@ -1,11 +1,11 @@
 package control
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,19 +35,9 @@ func BenchmarkUrgentControlWrite(b *testing.B) {
 	})
 
 	b.Run("Behind800KiBFrame", func(b *testing.B) {
-		largePayload := json.RawMessage(append(
-			append([]byte{'"'}, bytes.Repeat([]byte{'x'}, 800*1024)...),
-			'"',
-		))
+		payload := benchmarkLargePayload()
 		for b.Loop() {
-			connection, peer := net.Pipe()
-			observed := &firstWriteObserver{Conn: connection, started: make(chan struct{})}
-			writer := NewWriter(observed)
-			largeResult := make(chan error, 1)
-			go func() {
-				largeResult <- writer.Write(protocol.MessageManagedConfigPrepare, largePayload)
-			}()
-			<-observed.started
+			writer, peer, largeResult := startBlockedFrame(b, payload)
 			readResult := make(chan error, 1)
 			go func() {
 				for range 2 {
@@ -58,19 +48,36 @@ func BenchmarkUrgentControlWrite(b *testing.B) {
 				}
 				readResult <- nil
 			}()
-			if err := writer.Write(protocol.MessageOpenLink, benchmarkOpenLink()); err != nil {
+			err := writer.Write(protocol.MessageOpenLink, benchmarkOpenLink())
+			writer.Close()
+			if err := errors.Join(err, <-largeResult, <-readResult, peer.Close()); err != nil {
 				b.Fatal(err)
 			}
-			if err := <-largeResult; err != nil {
-				b.Fatal(err)
-			}
-			if err := <-readResult; err != nil {
-				b.Fatal(err)
-			}
-			connection.Close()
-			peer.Close()
 		}
 	})
+}
+
+func benchmarkLargePayload() json.RawMessage {
+	return json.RawMessage(`{"padding":"` + strings.Repeat("x", 800*1024) + `"}`)
+}
+
+// Wait for a blocked write, but also surface encoding failures before the first byte.
+func startBlockedFrame(b *testing.B, payload json.RawMessage) (*Writer, net.Conn, <-chan error) {
+	local, peer := net.Pipe()
+	observed := &firstWriteObserver{Conn: local, started: make(chan struct{})}
+	writer := NewWriter(observed)
+	result := make(chan error, 1)
+	go func() {
+		result <- writer.Write("benchmark_frame", payload)
+	}()
+	select {
+	case <-observed.started:
+	case err := <-result:
+		local.Close()
+		peer.Close()
+		b.Fatalf("large frame finished before first write: %v", err)
+	}
+	return writer, peer, result
 }
 
 type firstWriteObserver struct {
@@ -154,17 +161,10 @@ func BenchmarkControlStages(b *testing.B) {
 
 // Time Ping separately from the ordinary frame's encoding and pipe setup.
 func BenchmarkHeartbeatBehindFrame(b *testing.B) {
-	large := json.RawMessage(append(append([]byte{'"'}, bytes.Repeat([]byte{'x'}, 800*1024)...), '"'))
+	payload := benchmarkLargePayload()
 	var elapsed time.Duration
 	for b.Loop() {
-		local, remote := net.Pipe()
-		observed := &firstWriteObserver{Conn: local, started: make(chan struct{})}
-		writer := NewWriter(observed)
-		sent := make(chan error, 1)
-		go func() {
-			sent <- writer.Write(protocol.MessageManagedConfigPrepare, large)
-		}()
-		<-observed.started
+		writer, remote, sent := startBlockedFrame(b, payload)
 		drained := make(chan error, 1)
 		start := time.Now()
 		go func() {
@@ -173,11 +173,10 @@ func BenchmarkHeartbeatBehindFrame(b *testing.B) {
 		}()
 		err := writer.Write(protocol.MessagePing, protocol.Heartbeat{Sequence: 1})
 		elapsed += time.Since(start)
-		local.Close()
-		if err := errors.Join(err, <-sent, <-drained); err != nil {
+		writer.Close()
+		if err := errors.Join(err, <-sent, <-drained, remote.Close()); err != nil {
 			b.Fatal(err)
 		}
-		remote.Close()
 	}
 	b.ReportMetric(float64(elapsed.Nanoseconds())/float64(b.N), "ns/ping")
 }

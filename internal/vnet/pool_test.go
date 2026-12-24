@@ -98,8 +98,9 @@ func TestPoolBrokerActivatesCompletePoolAndTransfersPacket(t *testing.T) {
 	}
 }
 
-func TestPoolBrokerRejectsTicketForDifferentIndex(t *testing.T) {
+func TestPoolBrokerRejectsInvalidChannelTickets(t *testing.T) {
 	broker := NewPoolBroker()
+	defer broker.Close()
 	spec := PoolSpec{
 		ClientID: "client-a", SessionID: "session-a", VirtualIP: "172.20.0.2",
 		PoolGeneration: 1, ChannelCount: 2, MTU: 1280, WriteTimeout: time.Second,
@@ -116,8 +117,15 @@ func TestPoolBrokerRejectsTicketForDifferentIndex(t *testing.T) {
 		PoolGeneration: spec.PoolGeneration, ChannelIndex: 1, ChannelCount: spec.ChannelCount,
 		Ticket: offers[0].Ticket,
 	}
-	if err := broker.Bind(context.Background(), server, binding, authentication.Context{}, nil, nil); err == nil {
-		t.Fatal("ticket was accepted for a different channel index")
+	for _, ticket := range []string{offers[0].Ticket, offers[1].Ticket + "\n"} {
+		binding.Ticket = ticket
+		err := broker.Bind(t.Context(), server, binding, authentication.Context{}, func() error {
+			t.Error("accepted a wrong-index or noncanonical ticket")
+			return net.ErrClosed
+		}, nil)
+		if err == nil || broker.Statistics().Pending != 1 {
+			t.Fatal("a rejected ticket must leave the candidate pool intact")
+		}
 	}
 }
 

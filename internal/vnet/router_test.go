@@ -14,10 +14,7 @@ import (
 )
 
 func TestRouterPairQuotaAndRevocationRelease(t *testing.T) {
-	router, err := NewRouter(testVNetConfiguration(), routerMaximumNodeFlows*2)
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := newOnlineRouter(t, testVNetConfiguration(), routerMaximumNodeFlows*2)
 	now := time.Unix(100, 0)
 	for index := 0; index < flowcontrol.MaximumPairFlows; index++ {
 		now = now.Add(10 * time.Millisecond)
@@ -34,6 +31,7 @@ func TestRouterPairQuotaAndRevocationRelease(t *testing.T) {
 	if len(router.nodeFlows) != 0 || len(router.flows) != 0 {
 		t.Fatal("session revocation leaked flow quota")
 	}
+	router.ActivateClient("client-a")
 	if _, err := router.RouteClientPacket("client-a", packet, now); err != nil {
 		t.Fatal(err)
 	}
@@ -49,10 +47,7 @@ func TestRouterPairQuotaAndRevocationRelease(t *testing.T) {
 func TestQueuedPacketRevocationIsScopedToBothEndpoints(t *testing.T) {
 	configuration := testVNetConfiguration()
 	configuration.Nodes = append(configuration.Nodes, config.VNetNodeConfig{ClientID: "client-c", IP: "172.20.0.4"})
-	router, err := NewRouter(configuration, 32)
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := newOnlineRouter(t, configuration, 32)
 	packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 8080)
 	route := func() Destination {
 		destination, err := router.RouteClientPacket("client-a", packet, time.Now())
@@ -71,6 +66,7 @@ func TestQueuedPacketRevocationIsScopedToBothEndpoints(t *testing.T) {
 		if router.IsCurrent(destination) {
 			t.Fatalf("packet survived disconnect of %s", client)
 		}
+		router.ActivateClient(client)
 		destination = route()
 	}
 	if err := router.ApplyPolicy(configuration); err != nil || router.IsCurrent(destination) {
@@ -153,6 +149,30 @@ func TestRouterPolicyReloadRevokesFlow(t *testing.T) {
 	}
 }
 
+func TestRouterAddressMigrationDropsOverlappingFlows(t *testing.T) {
+	for _, change := range []func(*config.VirtualNetworkConfig){
+		func(network *config.VirtualNetworkConfig) { network.CIDR = "172.20.0.0/24" },
+		func(network *config.VirtualNetworkConfig) { network.ServerIP = "172.20.0.10" },
+	} {
+		router := testRouter(t)
+		packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 8080)
+		if _, err := router.RouteClientPacket("client-a", packet, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		configuration := testVNetConfiguration()
+		change(&configuration)
+		if err := router.ApplyPolicy(configuration); err != nil {
+			t.Fatal(err)
+		}
+		if router.Statistics().Active != 0 {
+			t.Fatal("network migration retained old flows")
+		}
+		if _, err := router.RouteClientPacket("client-a", packet, time.Now()); !errors.Is(err, ErrFlowRejected) {
+			t.Fatalf("network migration retained online endpoints: %v", err)
+		}
+	}
+}
+
 func TestRouterPolicyReloadRevokesDeletedClientFlows(t *testing.T) {
 	router := testRouter(t)
 	now := time.Unix(1, 0)
@@ -182,6 +202,10 @@ func TestRouterRemoveClientRevokesRelatedFlows(t *testing.T) {
 	router.RemoveClient("client-a")
 	reply := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 3}, 8080, [4]byte{172, 20, 0, 2}, 50000)
 	reply[33] = 0x10
+	if _, err := router.RouteClientPacket("client-b", reply, now); !errors.Is(err, ErrTargetUnavailable) {
+		t.Fatalf("offline node was still reachable: %v", err)
+	}
+	router.ActivateClient("client-a")
 	if _, err := router.RouteClientPacket("client-b", reply, now.Add(time.Millisecond)); !errors.Is(err, ErrFlowRejected) {
 		t.Fatalf("expected disconnected client flow to be revoked, got %v", err)
 	}
@@ -199,6 +223,10 @@ func TestRouterReassignedIPDoesNotInheritPreviousFlows(t *testing.T) {
 	if err := router.ApplyPolicy(configuration); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := router.RouteClientPacket("client-a", request, now); !errors.Is(err, ErrTargetUnavailable) {
+		t.Fatalf("new IP owner inherited online status: %v", err)
+	}
+	router.ActivateClient("replacement-client")
 	reply := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 3}, 8080, [4]byte{172, 20, 0, 2}, 50000)
 	reply[33] = 0x10
 	if _, err := router.RouteClientPacket("replacement-client", reply, now); !errors.Is(err, ErrFlowRejected) {
@@ -208,9 +236,17 @@ func TestRouterReassignedIPDoesNotInheritPreviousFlows(t *testing.T) {
 
 func testRouter(t *testing.T) *Router {
 	t.Helper()
-	router, err := NewRouter(testVNetConfiguration(), 16)
+	return newOnlineRouter(t, testVNetConfiguration(), 16)
+}
+
+func newOnlineRouter(t testing.TB, configuration config.VirtualNetworkConfig, maxFlows int) *Router {
+	t.Helper()
+	router, err := NewRouter(configuration, maxFlows)
 	if err != nil {
 		t.Fatalf("create router: %v", err)
+	}
+	for _, node := range configuration.Nodes {
+		router.ActivateClient(node.ClientID)
 	}
 	return router
 }
@@ -264,10 +300,7 @@ func testVNetConfiguration() config.VirtualNetworkConfig {
 
 func TestRouterCapacityCleanupIsBoundedAndReleasesIndices(t *testing.T) {
 	const total = 3 * routerCleanupBatchSize
-	router, err := NewRouter(testVNetConfiguration(), total)
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := newOnlineRouter(t, testVNetConfiguration(), total)
 	now := time.Unix(100, 0)
 	packet := func(port uint16) []byte {
 		return testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, port, [4]byte{172, 20, 0, 3}, 8080)
@@ -306,10 +339,7 @@ func TestRouterCapacityCleanupIsBoundedAndReleasesIndices(t *testing.T) {
 func TestRouterRefreshesChannelIndexWhenChannelCountChanges(t *testing.T) {
 	configuration := testVNetConfiguration()
 	configuration.PacketChannels = 1
-	router, err := NewRouter(configuration, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
+	router := newOnlineRouter(t, configuration, 16)
 	packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 8080)
 	flow, err := packetdata.ParseIPv4(packet)
 	if err != nil {

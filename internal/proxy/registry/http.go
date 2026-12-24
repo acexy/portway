@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -75,24 +77,29 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	startedAt := time.Now()
 	if request.Method == http.MethodConnect {
 		manager.logHTTPRequest(request, "rejected", "method_not_allowed", "")
-		http.Error(writer, "Method Not Allowed", http.StatusMethodNotAllowed)
+		proxyhttp.WriteError(writer, request, http.StatusMethodNotAllowed)
 		return
 	}
 	domain, err := proxyhttp.NormalizeRequestHost(request.Host)
 	if err != nil {
 		manager.logHTTPRequest(request, "rejected", "invalid_host", "")
-		http.Error(writer, "Bad Request", http.StatusBadRequest)
+		proxyhttp.WriteError(writer, request, http.StatusBadRequest)
 		return
 	}
 	if request.TLS != nil {
 		serverName, serverNameError := proxyhttp.NormalizeServerName(request.TLS.ServerName)
 		if serverNameError != nil || serverName != domain {
 			manager.logHTTPRequest(request, "rejected", "sni_host_mismatch", domain)
-			http.Error(writer, "Misdirected Request", http.StatusMisdirectedRequest)
+			proxyhttp.WriteError(writer, request, http.StatusMisdirectedRequest)
 			return
 		}
 	}
 	upgrade := proxyhttp.IsUpgradeRequest(request)
+	if upgrade && proxyhttp.HeaderContainsToken(request.Header.Values("Upgrade"), "h2c") {
+		manager.logHTTPRequest(request, "rejected", "unsupported_upgrade", domain)
+		proxyhttp.WriteError(writer, request, http.StatusBadRequest)
+		return
+	}
 	http2 := request.ProtoMajor == 2
 
 	manager.mutex.Lock()
@@ -100,14 +107,14 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 	if binding == nil {
 		manager.mutex.Unlock()
 		manager.logHTTPRequest(request, "rejected", "domain_not_registered", domain)
-		http.Error(writer, "Misdirected Request", http.StatusMisdirectedRequest)
+		proxyhttp.WriteError(writer, request, http.StatusMisdirectedRequest)
 		return
 	}
 	publicScheme := protocol.HTTPPublicScheme(requestScheme(request))
 	if !binding.declaration.AllowsPublicScheme(publicScheme) {
 		manager.mutex.Unlock()
 		manager.logHTTPRequest(request, "rejected", "public_scheme_not_registered", domain)
-		http.Error(writer, "Misdirected Request", http.StatusMisdirectedRequest)
+		proxyhttp.WriteError(writer, request, http.StatusMisdirectedRequest)
 		return
 	}
 	state := manager.clients[binding.clientID]
@@ -115,17 +122,21 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		state.httpProxies[binding.declaration.Name] != binding {
 		manager.mutex.Unlock()
 		manager.logHTTPRequest(request, "rejected", "proxy_inactive", domain)
-		http.Error(writer, "Service Unavailable", http.StatusServiceUnavailable)
+		proxyhttp.WriteError(writer, request, http.StatusServiceUnavailable)
 		return
 	}
-	if manager.httpActiveRequests >= manager.httpConfiguration.MaxConcurrentRequests ||
-		state.httpActiveRequests >= manager.httpConfiguration.MaxConcurrentRequestsPerClient ||
-		(upgrade && (manager.httpActiveUpgrades >= manager.httpConfiguration.MaxUpgradeConnections ||
-			state.httpActiveUpgrades >= manager.httpConfiguration.MaxUpgradeConnectionsPerClient)) ||
-		!binding.runtime.Acquire(upgrade, http2, manager.httpConfiguration) {
+	var requests context.Context
+	allowed := manager.httpActiveRequests < manager.httpConfiguration.MaxConcurrentRequests &&
+		state.httpActiveRequests < manager.httpConfiguration.MaxConcurrentRequestsPerClient &&
+		(!upgrade || (manager.httpActiveUpgrades < manager.httpConfiguration.MaxUpgradeConnections &&
+			state.httpActiveUpgrades < manager.httpConfiguration.MaxUpgradeConnectionsPerClient))
+	if allowed {
+		requests, allowed = binding.runtime.Acquire(upgrade, http2, manager.httpConfiguration)
+	}
+	if !allowed {
 		manager.mutex.Unlock()
 		manager.logHTTPRequest(request, "rejected", "capacity_exceeded", domain)
-		http.Error(writer, "Service Unavailable", http.StatusServiceUnavailable)
+		proxyhttp.WriteError(writer, request, http.StatusServiceUnavailable)
 		return
 	}
 	manager.httpActiveRequests++
@@ -148,7 +159,7 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		}
 		manager.mutex.Unlock()
 	}()
-	requestResult := binding.runtime.ServeHTTPResult(writer, request)
+	requestResult := binding.runtime.ServeHTTPResult(requests, writer, request)
 	if requestResult.ErrorCode != "" {
 		if count, emit := manager.httpFailureLogs.Record(time.Now()); emit {
 			manager.logger.WithComponent("proxy_http").WarnWithFields(
@@ -189,7 +200,8 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		fields["error_code"] = requestResult.ErrorCode
 	}
 	if requestResult.Err != nil {
-		fields["error"] = requestResult.Err
+		// HTTP parser errors can include fragments of untrusted headers.
+		fields["error_type"] = fmt.Sprintf("%T", requestResult.Err)
 	}
 
 	manager.logger.WithComponent("proxy_http").DebugWithFields(

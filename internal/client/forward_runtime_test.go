@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
 	forwardtcp "github.com/acexy/portway/internal/forward/tcp"
@@ -127,20 +128,36 @@ func TestForwardCancellationBetweenOfferAndBind(t *testing.T) {
 	}
 }
 
-func TestControlRejectsUnnegotiatedLinksBeforeDispatch(t *testing.T) {
+func TestControlRejectsInvalidLinksBeforeDispatch(t *testing.T) {
+	ticket, _, err := authentication.NewTicket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	expires := time.Now().Add(time.Second).UnixMilli()
 	session := &controlSession{
-		hello:    protocol.ServerHello{Capabilities: []protocol.Capability{protocol.CapabilityTCPForward}},
+		hello:    protocol.ServerHello{Capabilities: []protocol.Capability{protocol.CapabilityTCPForward, protocol.CapabilityUDP}},
 		forwards: newForwardManager(t.Context(), logging.New("test"), "client", "session", nil, nil, nil),
+		vnet:     &clientVNetManager{},
 	}
 	defer session.closeForwards()
+	offer := protocol.ForwardLinkOffer{Name: "web", Type: protocol.ForwardTypeTCP, BindingID: "binding", RequestID: "request",
+		LinkID: "link", Ticket: ticket, ExpiresAtUnixMS: expires}
+	unnegotiated, invalidTicket, rejected := offer, offer, offer
+	unnegotiated.Type = protocol.ForwardTypeUDP
+	invalidTicket.Ticket = "malformed"
+	rejected.Error = &protocol.ForwardError{Code: protocol.ForwardErrorBindingInvalid}
 	for _, test := range []struct {
 		kind    protocol.MessageType
 		payload any
 	}{
-		{protocol.MessageOpenLink, protocol.OpenLink{ProxyType: protocol.ProxyTypeTCP, LinkID: "link", BindingID: "binding", Ticket: "test-ticket"}},
-		{protocol.MessageForwardLinkOffer, protocol.ForwardLinkOffer{Type: protocol.ForwardTypeUDP}},
-		{protocol.MessageForwardBindingRevoked, protocol.ForwardBindingRevoked{Type: protocol.ForwardTypeUDP}},
-		{protocol.MessageForwardBindingActivated, protocol.ForwardBindingActivated{Type: "unknown"}},
+		{protocol.MessageOpenLink, protocol.OpenLink{ProxyName: "proxy", ProxyType: protocol.ProxyTypeTCP, LinkID: "link", BindingID: "binding", Ticket: ticket, ExpiresAtUnixMS: expires}},
+		{protocol.MessageOpenLink, protocol.OpenLink{ProxyName: "proxy", ProxyType: protocol.ProxyTypeUDP, LinkID: "link", BindingID: "binding", Ticket: "malformed", ExpiresAtUnixMS: expires}},
+		{protocol.MessageOpenVNetChannel, protocol.OpenVNetChannel{PoolGeneration: 1, ChannelCount: 1, Ticket: "malformed", ExpiresAtUnixMS: expires}},
+		{protocol.MessageForwardLinkOffer, unnegotiated},
+		{protocol.MessageForwardLinkOffer, invalidTicket},
+		{protocol.MessageForwardLinkOffer, rejected},
+		{protocol.MessageForwardBindingRevoked, protocol.ForwardBindingRevoked{Name: "dns", Type: protocol.ForwardTypeUDP, BindingID: "binding", Generation: 2, Reason: protocol.ForwardPolicyChanged}},
+		{protocol.MessageForwardBindingActivated, protocol.ForwardBindingActivated{Name: "dns", Type: "unknown", BindingID: "binding", Generation: 2}},
 	} {
 		var buffer bytes.Buffer
 		if err := protocol.WriteControl(&buffer, test.kind, test.payload); err != nil {

@@ -15,63 +15,85 @@ import (
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
+	"github.com/acexy/portway/internal/transport"
 	"github.com/acexy/portway/internal/vnet"
+	"github.com/acexy/portway/internal/vnet/system"
 )
 
 func TestVNetDestinationFailureDoesNotFailSource(t *testing.T) {
-	configuration := config.DefaultServer().VirtualNetwork
-	configuration.Enabled = true
-	configuration.PacketChannels = 1
-	configuration.Nodes = []config.VNetNodeConfig{
-		{ClientID: "source", IP: "172.20.0.2"},
-		{ClientID: "target", IP: "172.20.0.3", Ports: config.VNetPortPermissions{
-			TCP: config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 80, End: 80}}},
-		}},
-	}
-	router, err := vnet.NewRouter(configuration, 16)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runtime := &serverVNetRuntime{router: router, broker: vnet.NewPoolBroker(), sessions: map[string]serverVNetSession{
-		"source": {sessionID: "session-a", poolGeneration: 1},
-		"target": {sessionID: "session", poolGeneration: 1},
-	}}
-	defer runtime.broker.Close()
-	packet := make([]byte, 40)
-	packet[0], packet[9], packet[32], packet[33] = 0x45, 6, 0x50, 2
-	binary.BigEndian.PutUint16(packet[2:4], 40)
-	copy(packet[12:16], []byte{172, 20, 0, 2})
-	copy(packet[16:20], []byte{172, 20, 0, 3})
-	binary.BigEndian.PutUint16(packet[20:22], 50000)
-	binary.BigEndian.PutUint16(packet[22:24], 80)
-	if err := runtime.routeClientPacket("source", "session-a", 1, packet); err != nil {
-		t.Fatalf("offline target failed source: %v", err)
-	}
-	spec := vnet.PoolSpec{ClientID: "target", SessionID: "session", VirtualIP: "172.20.0.3",
-		PoolGeneration: 1, ChannelCount: 1, MTU: 1280, WriteTimeout: 20 * time.Millisecond}
-	offers, err := runtime.broker.Prepare(spec, time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	connection, peer := net.Pipe()
-	defer peer.Close()
-	active := make(chan struct{})
-	bound := make(chan error, 1)
-	go func() {
-		bound <- runtime.broker.Bind(context.Background(), connection, protocol.BindVNetChannel{
-			ClientID: spec.ClientID, SessionID: spec.SessionID, VirtualIP: spec.VirtualIP,
-			PoolGeneration: 1, ChannelCount: 1, Ticket: offers[0].Ticket,
-		}, authentication.Context{}, nil, func(*vnet.Pool) { close(active) })
-	}()
-	<-active
-	if err := runtime.routeClientPacket("source", "session-a", 1, packet); err != nil {
-		t.Fatalf("blocked target failed source: %v", err)
-	}
-	select {
-	case <-bound:
-	case <-time.After(time.Second):
-		t.Fatal("blocked target pool was not closed")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		configuration := config.DefaultServer().VirtualNetwork
+		configuration.Enabled = true
+		configuration.PacketChannels = 1
+		configuration.Nodes = []config.VNetNodeConfig{
+			{ClientID: "source", IP: "172.20.0.2"},
+			{ClientID: "target", IP: "172.20.0.3", Ports: config.VNetPortPermissions{
+				TCP: config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 80, End: 80}}},
+			}},
+		}
+		runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, newBlockingVNetDevice())
+		defer runtime.Close()
+		for _, node := range configuration.Nodes {
+			runtime.attach(node.ClientID, node.ClientID, 1, authentication.Context{}, control.NewWriter(discardConnection{}), false)
+			if err := runtime.assign(node.ClientID, node.ClientID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		source := runtime.sessions["source"]
+		target := runtime.sessions["target"]
+		runtime.router.ActivateClient("source")
+		packet := make([]byte, 40)
+		packet[0], packet[9], packet[32], packet[33] = 0x45, 6, 0x50, 2
+		binary.BigEndian.PutUint16(packet[2:4], 40)
+		copy(packet[12:16], []byte{172, 20, 0, 2})
+		copy(packet[16:20], []byte{172, 20, 0, 3})
+		binary.BigEndian.PutUint16(packet[20:22], 50000)
+		binary.BigEndian.PutUint16(packet[22:24], 80)
+		if err := runtime.routeClientPacket("source", source.sessionID, source.poolGeneration, packet); err != nil {
+			t.Fatalf("offline target failed source: %v", err)
+		}
+		if active := runtime.router.Statistics().Active; active != 0 {
+			t.Fatalf("offline destination reserved %d flows", active)
+		}
+		spec := vnet.PoolSpec{ClientID: "target", SessionID: target.sessionID, VirtualIP: "172.20.0.3",
+			PoolGeneration: target.poolGeneration, ChannelCount: 1, MTU: system.MTU, WriteTimeout: 20 * time.Millisecond}
+		offers, err := runtime.broker.Prepare(spec, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		connection, peer := net.Pipe()
+		defer peer.Close()
+		bound := make(chan error, 1)
+		go func() {
+			bound <- runtime.bind(t.Context(), transport.Inbound{Stream: testStream{connection}}, protocol.BindVNetChannel{
+				ClientID: spec.ClientID, SessionID: spec.SessionID, VirtualIP: spec.VirtualIP,
+				PoolGeneration: target.poolGeneration, ChannelCount: 1, Ticket: offers[0].Ticket,
+			}, func() {}, nil)
+		}()
+		if reply, err := protocol.ReadControl(peer); err != nil || reply.Type != protocol.MessageVNetBindResult {
+			t.Fatalf("target binding: %s, %v", reply.Type, err)
+		}
+		synctest.Wait()
+		if err := runtime.routeClientPacket("source", source.sessionID, source.poolGeneration, packet); err != nil {
+			t.Fatalf("blocked target failed source: %v", err)
+		}
+		if runtime.router.Statistics().Active != 1 {
+			t.Fatal("completed pool did not activate the target")
+		}
+		select {
+		case <-bound:
+		case <-time.After(time.Second):
+			t.Fatal("blocked target pool was not closed")
+		}
+		synctest.Wait()
+		if runtime.router.Statistics().Active != 1 {
+			t.Fatal("pool replacement lost the session's flow")
+		}
+		runtime.detach("target", target.sessionID)
+		if runtime.router.Statistics().Active != 0 {
+			t.Fatal("detached session retained its flow")
+		}
+	})
 }
 
 func TestVNetHeartbeatSuspensionInvalidatesPoolAndResumesOnce(t *testing.T) {

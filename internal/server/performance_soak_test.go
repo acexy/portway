@@ -68,8 +68,7 @@ func TestPerformanceSoak(t *testing.T) {
 	tcpProxyAddress := reserveTCPAddress(t)
 	udpProxyAddress := reserveUDPAddress(t)
 	httpProxyAddress := reserveTCPAddress(t)
-	serverConfiguration, clientConfiguration := benchmarkTransportConfigurations(t, transportType)
-	serverConfiguration.Proxies.BindIP = "127.0.0.1"
+	serverConfiguration, clientConfiguration := testTransportConfigurations(t, transportType)
 	serverConfiguration.Proxies.HTTP.ListenAddress = httpProxyAddress.String()
 	clientConfiguration.Authentication.ClientID = "soak-" + string(transportType)
 	clientConfiguration.Proxies = []config.ProxyConfig{
@@ -90,7 +89,7 @@ func TestPerformanceSoak(t *testing.T) {
 				Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}},
 		},
 	}
-	startBenchmarkServices(t, serverConfiguration, clientConfiguration)
+	startTestServices(t, serverConfiguration, clientConfiguration)
 
 	tcpVisitor := dialWithRetry(t, tcpProxyAddress.String(), 10*time.Second)
 	t.Cleanup(func() { tcpVisitor.Close() })

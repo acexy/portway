@@ -44,8 +44,7 @@ func TestClientShutdownAcknowledgedOverTCPAndQUIC(t *testing.T) {
 
 	for _, transportType := range []transport.Type{transport.TypeTCP, transport.TypeQUIC} {
 		t.Run(string(transportType), func(t *testing.T) {
-			serverConfiguration, clientConfiguration := benchmarkTransportConfigurations(t, transportType)
-			serverConfiguration.Proxies.BindIP = "127.0.0.1"
+			serverConfiguration, clientConfiguration := testTransportConfigurations(t, transportType)
 			clientConfiguration.Authentication.ClientID = "close-regression-client"
 			clientConfiguration.Proxies = []config.ProxyConfig{{
 				Name: "close-test", Type: "tcp",

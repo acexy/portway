@@ -12,9 +12,12 @@ import (
 	"sync"
 
 	"github.com/acexy/golang-toolkit/util/json"
+	"github.com/acexy/portway/internal/vnet/packet"
 )
 
 const (
+	// MTU leaves room for the peer frame and a QUIC Datagram on a minimum-size path.
+	MTU                  = 1150
 	LogicalInterfaceName = "portway0"
 	manifestSchema       = 1
 )
@@ -94,7 +97,7 @@ func PrepareNetworkContext(ctx context.Context, spec NetworkSpec) (Device, error
 	if spec.OwnerUID < 0 {
 		spec.OwnerUID = platformOwnerID()
 	}
-	if err := validateNetworkSpec(spec); err != nil {
+	if err := spec.Validate(); err != nil {
 		return nil, err
 	}
 	return preparePlatformNetwork(ctx, spec)
@@ -122,7 +125,7 @@ func RepairNetwork(spec NetworkSpec) (Device, error) {
 	if spec.OwnerUID < 0 {
 		spec.OwnerUID = platformOwnerID()
 	}
-	if err := validateNetworkSpec(spec); err != nil {
+	if err := spec.Validate(); err != nil {
 		return nil, err
 	}
 	return repairPlatformNetwork(spec)
@@ -192,7 +195,7 @@ func UninstallNetworkAuthorized() (string, error) {
 	return uninstallNetworkAuthorized()
 }
 
-func OpenInstalledNetwork() (Device, error) {
+func OpenInstalledNetwork(spec NetworkSpec) (Device, error) {
 	lock, err := os.Open(manifestPath())
 	if err != nil {
 		return nil, err
@@ -202,7 +205,7 @@ func OpenInstalledNetwork() (Device, error) {
 		return nil, fmt.Errorf("lock VNet ownership manifest: %w", err)
 	}
 	manifest, err := readManifest()
-	if err != nil || !interfaceMatchesManifest(manifest) {
+	if err != nil || !networkSpecMatchesManifest(spec, manifest) || !interfaceMatchesManifest(manifest) {
 		_ = unlockNetworkFile(lock)
 		_ = lock.Close()
 		return nil, errors.Join(ErrStateMismatch, err)
@@ -269,10 +272,11 @@ func readManifest() (ownershipManifest, error) {
 		return ownershipManifest{}, fmt.Errorf("%w: invalid ownership manifest identity", ErrStateMismatch)
 	}
 	identifier, identifierError := hex.DecodeString(manifest.InstallationID)
-	if identifierError != nil || len(identifier) != 16 || validateNetworkSpec(NetworkSpec{
+	spec := NetworkSpec{
 		Role: manifest.Role, CIDR: manifest.CIDR, LocalIP: manifest.LocalIP,
 		ServerIP: manifest.ServerIP, MTU: manifest.MTU,
-	}) != nil {
+	}
+	if identifierError != nil || len(identifier) != 16 || spec.Validate() != nil {
 		return ownershipManifest{}, fmt.Errorf("%w: invalid ownership manifest contents", ErrStateMismatch)
 	}
 	return manifest, nil
@@ -318,12 +322,17 @@ func interfaceConfigurationMatches(manifest ownershipManifest) bool {
 	return found
 }
 
-func validateNetworkSpec(spec NetworkSpec) error {
-	prefix, err := netip.ParsePrefix(spec.CIDR)
-	local, localError := netip.ParseAddr(spec.LocalIP)
-	server, serverError := netip.ParseAddr(spec.ServerIP)
-	if err != nil || localError != nil || serverError != nil || !prefix.Contains(local) ||
-		!prefix.Contains(server) || spec.MTU < 576 || (spec.Role != NetworkRoleClient && spec.Role != NetworkRoleServer) {
+// Validate checks the same host constraints before assignment and privileged setup.
+func (spec NetworkSpec) Validate() error {
+	network, err := packet.ParseNetwork(spec.CIDR)
+	if err != nil {
+		return fmt.Errorf("VNet CIDR %w", err)
+	}
+	local, localError := network.ParseHost(spec.LocalIP)
+	server, serverError := network.ParseHost(spec.ServerIP)
+	if localError != nil || serverError != nil || spec.MTU < 576 ||
+		(spec.Role != NetworkRoleClient && spec.Role != NetworkRoleServer) ||
+		(spec.Role == NetworkRoleServer) != (local == server) {
 		return errors.New("invalid VNet system network specification")
 	}
 	return nil

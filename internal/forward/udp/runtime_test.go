@@ -15,6 +15,17 @@ import (
 	proxyudp "github.com/acexy/portway/internal/proxy/udp"
 )
 
+func TestTargetDialRespectsExpiredDeadline(t *testing.T) {
+	factory := TargetHandlerFactory("127.0.0.1:1", 0, config.DefaultUDPConfig(), func() bool { return true })
+	handler, cleanup, err := factory(t.Context())
+	if cleanup != nil {
+		cleanup()
+	}
+	if handler != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired dial produced a handler or unexpected error: %v", err)
+	}
+}
+
 func TestEndpointPreservesUDPAssociationDatagrams(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -383,9 +394,10 @@ func TestForwardSweepStopsAndRestarts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		configuration := config.DefaultUDPConfig()
 		configuration.AssociationIdleTimeout = time.Second
+		configuration.MaxQueuedDatagramsPerAssociation = 1
 		ctx, cancel := context.WithCancel(t.Context())
 		endpoint := &Endpoint{
-			context: ctx, configuration: configuration, queueSize: 1,
+			context: ctx, configuration: configuration,
 			limiter: proxyudp.NewLimiter(configuration), associations: make(map[netip.AddrPort]*associationRuntime),
 		}
 		defer func() {

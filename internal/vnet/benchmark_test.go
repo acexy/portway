@@ -65,10 +65,7 @@ func BenchmarkVNetRouterDispatch(b *testing.B) {
 			UDP: config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 53, End: 53}}},
 		}},
 	}
-	router, err := NewRouter(configuration, 65536)
-	if err != nil {
-		b.Fatal(err)
-	}
+	router := newOnlineRouter(b, configuration, 65536)
 	packet := testpacket.IPv4(packetdata.ProtocolUDP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 53)
 	now := time.Now()
 	b.ReportAllocs()
@@ -109,10 +106,7 @@ func (writer *fixedBufferWriter) Write(value []byte) (int, error) {
 
 // This isolates router lock contention; it is not an end-to-end throughput claim.
 func BenchmarkVNetRouterParallelEstablished(b *testing.B) {
-	router, err := NewRouter(testVNetConfiguration(), 65536)
-	if err != nil {
-		b.Fatal(err)
-	}
+	router := newOnlineRouter(b, testVNetConfiguration(), 65536)
 	now := time.Now()
 	packets := make([][]byte, 64)
 	for index := range packets {
@@ -167,10 +161,7 @@ func BenchmarkVNetFullRouterEstablished(b *testing.B) {
 			ClientID: strconv.Itoa(i), IP: address.String(), Ports: ports,
 		})
 	}
-	router, err := NewRouter(configuration, pairs*flowcontrol.MaximumPairFlows)
-	if err != nil {
-		b.Fatal(err)
-	}
+	router := newOnlineRouter(b, configuration, pairs*flowcontrol.MaximumPairFlows)
 	start := time.Now().Add(-15 * time.Second)
 	for index := range flowcontrol.MaximumPairFlows {
 		now := start.Add(time.Duration(index) * 10 * time.Millisecond)

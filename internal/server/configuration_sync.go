@@ -4,6 +4,8 @@ import (
 	"errors"
 
 	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/config"
+	forwardregistry "github.com/acexy/portway/internal/forward/registry"
 	"github.com/acexy/portway/internal/protocol"
 	proxyregistry "github.com/acexy/portway/internal/proxy/registry"
 )
@@ -18,7 +20,21 @@ func (s *Service) synchronizeConfiguration(
 	}
 	var request protocol.SyncConfiguration
 	if err := protocol.DecodePayload(envelope, &request); err != nil {
-		return protocol.SyncConfigurationResult{}, err
+		var rejection *protocol.ConfigurationError
+		switch err {
+		case protocol.ErrTooManyProxies:
+			rejection = configurationProxyError(&proxyregistry.Error{Code: proxyregistry.ErrorCapacityExceeded, Message: err.Error()})
+		case protocol.ErrTooManyPublicSchemes:
+			rejection = configurationProxyError(&proxyregistry.Error{Code: proxyregistry.ErrorInvalidProxy, Message: err.Error()})
+		case protocol.ErrTooManyForwards:
+			rejection = configurationForwardError(&forwardregistry.SyncError{Code: protocol.ForwardErrorLimitExceeded, Message: err.Error()})
+		default:
+			return protocol.SyncConfigurationResult{}, err
+		}
+		if session.applied != nil || request.Revision == 0 || envelope.RequestID == "" {
+			rejection = invalidConfigurationRequest("invalid configuration declaration")
+		}
+		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
 	}
 	fingerprint, synchronizationError := session.checkDeclaration(envelope.RequestID, request)
 	if synchronizationError != nil {
@@ -31,11 +47,8 @@ func (s *Service) synchronizeConfiguration(
 	if rejection := validateConfigurationNames(request); rejection != nil {
 		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
 	}
-	if rejection := validateConfigurationCapabilities(
-		request,
-		session.capabilities,
-	); rejection != nil {
-		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection.Error)
+	if rejection := validateConfigurationCapabilities(request, session.capabilities); rejection != nil {
+		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
 	}
 	proxyRequest := proxyregistry.SyncRequest{
 		Revision: request.Revision,
@@ -69,18 +82,12 @@ func (s *Service) synchronizeConfiguration(
 		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
 	}
 	defer forwardTransaction.Retire()
-	proxyResult := s.proxyRegistry.SyncCoordinated(
-		session.clientID, session.sessionID, envelope.RequestID, proxyRequest, forwardTransaction.CommitWith,
+	proxyResult := s.proxyRegistry.Sync(
+		session.clientID, session.sessionID, proxyRequest, forwardTransaction.CommitWith,
 	)
-	committed := proxyResult.Status == proxyregistry.SyncStatusApplied
-	if !committed && proxyResult.Status == proxyregistry.SyncStatusRejected {
+	if proxyResult.Status != proxyregistry.SyncStatusApplied {
 		forwardTransaction.Rollback()
-		rejection := configurationProxyError(proxyResult.Error)
-		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
-	}
-	if !committed {
-		forwardTransaction.Rollback()
-		return protocol.SyncConfigurationResult{}, errors.New("Forward generation changed while synchronizing")
+		return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, configurationProxyError(proxyResult.Error))
 	}
 	result := protocol.SyncConfigurationResult{
 		Revision: request.Revision,
@@ -163,7 +170,7 @@ func validateConfigurationNames(request protocol.SyncConfiguration) *protocol.Co
 	}
 	for _, declaration := range request.Forwards {
 		if _, exists := names[declaration.Name]; exists {
-			return configurationForwardError(&protocol.ForwardError{
+			return configurationForwardError(&forwardregistry.SyncError{
 				Code: protocol.ForwardErrorInvalidForward, ForwardName: declaration.Name,
 				Message: "Forward name duplicates a proxy name",
 			})
@@ -172,35 +179,20 @@ func validateConfigurationNames(request protocol.SyncConfiguration) *protocol.Co
 	return nil
 }
 
-func validateConfigurationCapabilities(
-	request protocol.SyncConfiguration,
-	capabilities []protocol.Capability,
-) *protocol.SyncConfigurationResult {
+func validateConfigurationCapabilities(request protocol.SyncConfiguration, capabilities []protocol.Capability) *protocol.ConfigurationError {
 	for _, declaration := range request.Proxies {
 		if !declaration.Type.Negotiated(capabilities) {
-			return &protocol.SyncConfigurationResult{
-				Revision: request.Revision,
-				Status:   protocol.ConfigurationSyncStatusRejected,
-				Error: &protocol.ConfigurationError{
-					Code:         protocol.ConfigurationErrorProxyTypeNotAllowed,
-					ResourceKind: protocol.ConfigurationResourceProxy,
-					ResourceName: declaration.Name,
-					Message:      "proxy capability is not negotiated",
-				},
+			return &protocol.ConfigurationError{
+				Code: protocol.ConfigurationErrorProxyTypeNotAllowed, ResourceKind: protocol.ConfigurationResourceProxy,
+				ResourceName: declaration.Name, Message: "proxy capability is not negotiated",
 			}
 		}
 	}
 	for _, declaration := range request.Forwards {
 		if !declaration.Type.Negotiated(capabilities) {
-			return &protocol.SyncConfigurationResult{
-				Revision: request.Revision,
-				Status:   protocol.ConfigurationSyncStatusRejected,
-				Error: &protocol.ConfigurationError{
-					Code:         protocol.ConfigurationErrorForwardTypeNotAllowed,
-					ResourceKind: protocol.ConfigurationResourceForward,
-					ResourceName: declaration.Name,
-					Message:      "Forward capability is not negotiated",
-				},
+			return &protocol.ConfigurationError{
+				Code: protocol.ConfigurationErrorForwardTypeNotAllowed, ResourceKind: protocol.ConfigurationResourceForward,
+				ResourceName: declaration.Name, Message: "Forward capability is not negotiated",
 			}
 		}
 	}
@@ -213,11 +205,17 @@ func (s *Service) rejectConfigurationSync(
 	revision uint64,
 	rejection *protocol.ConfigurationError,
 ) (protocol.SyncConfigurationResult, error) {
+	if rejection == nil {
+		return protocol.SyncConfigurationResult{}, errors.New("missing configuration rejection reason")
+	}
+	if rejection.ResourceName != "" && config.ValidateResourceName(rejection.ResourceName) != nil {
+		rejection.ResourceName = ""
+	}
 	if retryable, known := rejection.Code.RetryPolicy(); known {
 		rejection.Retryable = retryable
 	}
 	s.logConfigurationSyncRejected(session, revision, rejection)
-	if err := session.writer.WriteResponse(
+	if err := session.writer.WriteWithRequestID(
 		protocol.MessageSyncConfigurationResult,
 		requestID,
 		protocol.SyncConfigurationResult{
@@ -228,7 +226,7 @@ func (s *Service) rejectConfigurationSync(
 	); err != nil {
 		return protocol.SyncConfigurationResult{}, err
 	}
-	return protocol.SyncConfigurationResult{}, errProxyRegistrationRejected
+	return protocol.SyncConfigurationResult{}, errConfigurationRejected
 }
 
 func configurationProxyError(source *proxyregistry.Error) *protocol.ConfigurationError {
@@ -238,17 +236,17 @@ func configurationProxyError(source *proxyregistry.Error) *protocol.Configuratio
 	return &protocol.ConfigurationError{
 		Code: protocol.ConfigurationErrorCode(source.Code), Message: source.Message,
 		ResourceKind: protocol.ConfigurationResourceProxy,
-		ResourceName: source.ProxyName, Retryable: source.Retryable,
+		ResourceName: source.ProxyName,
 	}
 }
 
-func configurationForwardError(source *protocol.ForwardError) *protocol.ConfigurationError {
+func configurationForwardError(source *forwardregistry.SyncError) *protocol.ConfigurationError {
 	if source == nil {
 		return nil
 	}
 	return &protocol.ConfigurationError{
 		Code: protocol.ConfigurationErrorCode(source.Code), Message: source.Message,
 		ResourceKind: protocol.ConfigurationResourceForward,
-		ResourceName: source.ForwardName, Retryable: source.Retryable,
+		ResourceName: source.ForwardName,
 	}
 }

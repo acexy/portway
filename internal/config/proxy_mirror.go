@@ -3,7 +3,6 @@ package config
 import (
 	"fmt"
 
-	"github.com/acexy/golang-toolkit/util/coll"
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/protocol"
 )
@@ -14,18 +13,19 @@ const (
 	maxProxyMirrorPorts   = 128
 )
 
-type proxyMirrorKey struct {
-	proxyType protocol.ProxyType
-	port      uint16
+type mirrorPortOwner struct {
+	name           string
+	managedMembers map[string]struct{}
 }
 
-func validateProxyMirrorConfiguration(configuration ServerConfig) error {
+// ValidateProxyMirrorConfiguration validates endpoint ownership after authentication files load.
+func ValidateProxyMirrorConfiguration(configuration ServerConfig) error {
 	if len(configuration.Proxies.Mirror.Governed)+len(configuration.Proxies.Mirror.Managed) >
 		maxProxyMirrorGroups {
 		return fmt.Errorf("proxies.mirror may contain at most %d groups", maxProxyMirrorGroups)
 	}
 	names := make(map[string]struct{})
-	ports := make(map[proxyMirrorKey]string)
+	ports := make(map[proxyPortKey]mirrorPortOwner)
 	if err := validateProxyMirrorGroups(
 		"proxies.mirror.governed",
 		authentication.ModeGoverned,
@@ -46,10 +46,7 @@ func validateProxyMirrorConfiguration(configuration ServerConfig) error {
 	); err != nil {
 		return err
 	}
-	if len(ports) > maxProxyMirrorPorts {
-		return fmt.Errorf("proxies.mirror may expand to at most %d public endpoints", maxProxyMirrorPorts)
-	}
-	return validateManagedClientConflicts(configuration.ManagedClients, configuration.Proxies.Mirror)
+	return validateManagedClientConflicts(configuration.ManagedClients, ports)
 }
 
 func validateProxyMirrorGroups(
@@ -58,7 +55,7 @@ func validateProxyMirrorGroups(
 	groups []ProxyMirrorGroupConfig,
 	configuration ServerConfig,
 	names map[string]struct{},
-	ports map[proxyMirrorKey]string,
+	ports map[proxyPortKey]mirrorPortOwner,
 ) error {
 	for index, group := range groups {
 		field := fmt.Sprintf("%s[%d]", path, index)
@@ -78,17 +75,15 @@ func validateProxyMirrorGroups(
 		if err := validateSortedPortRanges(field+".public.port_ranges", group.Public.PortRanges); err != nil {
 			return err
 		}
-		groupPorts := group.Public.Ports()
-		if len(groupPorts) > maxProxyMirrorPorts {
-			return fmt.Errorf("%s.public.port_ranges may expand to at most %d ports", field, maxProxyMirrorPorts)
-		}
-		for _, port := range groupPorts {
-			key := proxyMirrorKey{proxyType: group.Type, port: port}
-			if owner := ports[key]; owner != "" {
-				return fmt.Errorf("%s public endpoint conflicts with mirror group %q", field, owner)
+		// Enforce the global endpoint bound before expanding any ranges.
+		remaining := maxProxyMirrorPorts - len(ports)
+		for _, interval := range group.Public.PortRanges {
+			remaining -= int(interval.End) - int(interval.Start) + 1
+			if remaining < 0 {
+				return fmt.Errorf("proxies.mirror may expand to at most %d public endpoints", maxProxyMirrorPorts)
 			}
-			ports[key] = group.Name
 		}
+		groupPorts := group.Public.Ports()
 		if group.PrimaryClientID == "" {
 			return fmt.Errorf("%s.primary_client_id is required", field)
 		}
@@ -97,8 +92,8 @@ func validateProxyMirrorGroups(
 		}
 		members := make(map[string]struct{}, len(group.ClientIDs))
 		for _, clientID := range group.ClientIDs {
-			if clientID == "" {
-				return fmt.Errorf("%s.client_ids contains an empty ClientID", field)
+			if err := ValidateClientID(clientID); err != nil {
+				return fmt.Errorf("%s.client_ids: %w", field, err)
 			}
 			if _, duplicate := members[clientID]; duplicate {
 				return fmt.Errorf("%s.client_ids contains duplicate ClientID %q", field, clientID)
@@ -110,6 +105,17 @@ func validateProxyMirrorGroups(
 		}
 		if _, primaryMember := members[group.PrimaryClientID]; !primaryMember {
 			return fmt.Errorf("%s.primary_client_id must be present in client_ids", field)
+		}
+		owner := mirrorPortOwner{name: group.Name}
+		if mode == authentication.ModeManaged {
+			owner.managedMembers = members
+		}
+		for _, port := range groupPorts {
+			key := proxyPortKey{proxyType: group.Type, port: port}
+			if previous, exists := ports[key]; exists {
+				return fmt.Errorf("%s public endpoint conflicts with mirror group %q", field, previous.name)
+			}
+			ports[key] = owner
 		}
 	}
 	return nil
@@ -138,7 +144,7 @@ func validateProxyMirrorMember(
 			return fmt.Errorf("client_id %q is not permitted to use the mirror ports", clientID)
 		}
 		for _, port := range ports {
-			if !portAllowed(port, permission.PortRanges) {
+			if !permission.AllowsPort(port) {
 				return fmt.Errorf("client_id %q is not permitted to use mirror port %d", clientID, port)
 			}
 		}
@@ -160,15 +166,4 @@ func validateProxyMirrorMember(
 		}
 	}
 	return nil
-}
-
-func portAllowed(port uint16, ranges []PortRange) bool {
-	return coll.SliceContainsBy(ranges, func(candidate PortRange) bool {
-		return port >= candidate.Start && port <= candidate.End
-	})
-}
-
-// ValidateProxyMirrorConfiguration validates mirror groups after authentication files load.
-func ValidateProxyMirrorConfiguration(configuration ServerConfig) error {
-	return validateProxyMirrorConfiguration(configuration)
 }

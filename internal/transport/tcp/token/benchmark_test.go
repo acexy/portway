@@ -25,7 +25,7 @@ func BenchmarkTokenHandshake(b *testing.B) {
 	for b.Loop() {
 		clientRaw, serverRaw := net.Pipe()
 		go func() {
-			connection, _, err := serverTokenHandshake(
+			connection, _, _, err := serverTokenHandshake(
 				context.Background(),
 				serverRaw,
 				credentials,

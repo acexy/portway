@@ -15,7 +15,7 @@ type appliedConfiguration struct {
 
 func (session *controlSession) checkDeclaration(requestID string, request protocol.SyncConfiguration) ([sha256.Size]byte, *protocol.ConfigurationError) {
 	var fingerprint [sha256.Size]byte
-	if err := protocol.ValidateRequestID(requestID); err != nil {
+	if err := protocol.ValidateControlID(requestID); err != nil {
 		return fingerprint, invalidConfigurationRequest(err.Error())
 	}
 	if request.Revision == 0 || request.Proxies == nil || request.Forwards == nil ||

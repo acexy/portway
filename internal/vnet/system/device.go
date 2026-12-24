@@ -30,10 +30,10 @@ func MigrateNetworkContext(ctx context.Context, device Device, previous, next Ne
 	if !supported {
 		return errors.New("live VNet network migration is unavailable on this platform")
 	}
-	if err := validateNetworkSpec(previous); err != nil {
+	if err := previous.Validate(); err != nil {
 		return err
 	}
-	if err := validateNetworkSpec(next); err != nil {
+	if err := next.Validate(); err != nil {
 		return err
 	}
 	return migrator.MigrateNetwork(ctx, previous, next)

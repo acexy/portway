@@ -207,11 +207,35 @@ func TestControlSetupHonorsRecoveryAndParentDeadlines(t *testing.T) {
 		})
 	}
 }
-func TestHelloRejectsInvalidServerTime(t *testing.T) {
+
+func TestHelloRejectsInvalidNegotiation(t *testing.T) {
 	configuration := config.DefaultClient()
 	configuration.Authentication.ClientID = "client"
 	service := NewService(logging.New("test"), configuration)
-	for _, timestamp := range []int64{0, -1} {
+	for _, test := range []struct {
+		name     string
+		resumeID string
+		mutate   func(*protocol.ServerHello)
+	}{
+		{"missing time", "", func(hello *protocol.ServerHello) { hello.ServerTimeUnixMS = 0 }},
+		{"negative time", "", func(hello *protocol.ServerHello) { hello.ServerTimeUnixMS = -1 }},
+		{"unexpected recovery", "", func(hello *protocol.ServerHello) { hello.Resumed = true }},
+		{"ignored recovery", "old", func(hello *protocol.ServerHello) { hello.Resumed = false }},
+		{"reused session", "old", func(hello *protocol.ServerHello) { hello.SessionID = "old" }},
+		{"unadvertised capability", "", func(hello *protocol.ServerHello) { hello.Capabilities = append(hello.Capabilities, "unadvertised") }},
+		{"duplicate capability", "", func(hello *protocol.ServerHello) {
+			hello.Capabilities = append(hello.Capabilities, protocol.CapabilityJSONControl)
+		}},
+		{"peer without VNet", "", func(hello *protocol.ServerHello) {
+			hello.Capabilities = append(hello.Capabilities, protocol.CapabilityVNetP2PQUIC)
+		}},
+	} {
+		hello := protocol.ServerHello{
+			ClientID: "client", SessionID: "new", ManagementMode: protocol.ManagementModeManaged,
+			Resumed: test.resumeID != "", Capabilities: []protocol.Capability{protocol.CapabilityJSONControl},
+			ServerTimeUnixMS: time.Now().UnixMilli(),
+		}
+		test.mutate(&hello)
 		client, server := net.Pipe()
 		if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 			t.Fatal(err)
@@ -223,18 +247,15 @@ func TestHelloRejectsInvalidServerTime(t *testing.T) {
 				done <- err
 				return
 			}
-			done <- protocol.WriteControl(server, protocol.MessageServerHello, protocol.ServerHello{
-				ClientID: "client", SessionID: "session", ManagementMode: protocol.ManagementModeManaged,
-				Capabilities: []protocol.Capability{protocol.CapabilityJSONControl}, ServerTimeUnixMS: timestamp,
-			})
+			done <- protocol.WriteControl(server, protocol.MessageServerHello, hello)
 		}()
-		_, err := service.exchangeHello(client, "")
+		_, err := service.exchangeHello(client, test.resumeID)
 		client.Close()
 		if sendErr := <-done; sendErr != nil {
 			t.Fatal(sendErr)
 		}
 		if !errors.Is(err, transport.ErrProtocol) {
-			t.Fatalf("server time %d: %v", timestamp, err)
+			t.Errorf("%s: %v", test.name, err)
 		}
 	}
 }

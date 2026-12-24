@@ -18,7 +18,7 @@ transport:
     # 校验证书时，该值可以与 server_address 中的主机不同。
     server_name: localhost
     # 可选。留空使用操作系统信任库；配置后仅信任该 CA 文件。
-    # 将 "portwayd gen cert" 生成的根 CA 证书复制到客户端工作目录下的这个位置。
+    # 将 "portwayd gen cert" 生成的根 CA 证书复制到此处，相对路径以客户端主配置文件所在目录为基准。
     ca_file: ./certs/root-ca.crt
 
 authentication:
@@ -87,8 +87,9 @@ forwards:
     listen:
       ip: 127.0.0.1
       port: 15432
-    # 必填。portwayd 所在网络可达的规范目标 IP，不接受主机名。服务端会按
-    # 全局 Forward Allowlist 和 Governed 客户端权限共同审批。
+    # 必填。填写 portwayd 可达的规范单播 IP，禁止主机名、IPv4 映射的
+    # IPv6 地址和带 Zone 的 IPv6 地址。服务端按全局 Forward Allowlist 和
+    # Governed 客户端权限共同审批。
     target:
       ip: 10.20.1.15
       port: 5432

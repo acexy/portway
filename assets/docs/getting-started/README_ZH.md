@@ -17,6 +17,10 @@ brew install acexy/tap/portwayd
 也可以从 GitHub Releases 下载对应平台的发布包。Windows amd64 发布包已包含 VNet
 所需的官方签名 `wintun.dll`。
 
+**升级已有部署**
+
+请同步升级 `portway` 与 `portwayd`。线协议版本保持为 1，严格的消息校验仍可能拒绝其他版本发送的字段。YAML 字段保持不变。
+
 ## 命令与配置文件
 
 常用命令如下：
@@ -35,6 +39,10 @@ portwayd version
 `gen config` 在当前目录生成最小的 `client.yaml` 或 `server.yaml`；追加 `full` 会生成
 完整注释模板。命令不会覆盖已有文件。省略 `run` 的配置路径时，客户端读取当前目录的
 `client.yaml`，服务端读取 `server.yaml`。
+
+YAML 中的相对路径以各自主配置文件所在目录为基准，包括 QUIC 证书、私钥与 CA 文件、公网 HTTPS
+证书对、认证目录和 IP 拒绝列表。如果从其他目录启动 Portway，升级前请核对这些路径或使用绝对路径。
+`gen cert --output-dir DIR` 等命令行路径仍以调用命令时的工作目录为基准。
 
 以下示例使用 Shared Token。请使用双方相同、密码学安全且超过 32 个 UTF-8 字符的
 随机 Token，不要提交真实凭据。
@@ -174,13 +182,13 @@ VNet 支持 Linux、macOS 和 Windows amd64，并需要相应的 TUN/Wintun 权�
 TCP 和 QUIC Transport 不改变 Proxy、Forward 或 VNet 的业务语义。QUIC 除了 Portway
 Token 认证，还要求客户端验证服务端 TLS 证书。
 
-在服务端进程的工作目录运行 `portwayd gen cert`。默认输出目录为 `./certs/`，无参数生成的证书可用于 `localhost` 和 `127.0.0.1`。跨主机部署时，指定客户端要校验的域名或 IP，例如：
+在 `server.yaml` 所在目录运行 `portwayd gen cert`。默认输出目录为 `./certs/`，无参数生成的证书可用于 `localhost` 和 `127.0.0.1`。跨主机部署时，指定客户端要校验的域名或 IP，例如：
 
 ```bash
 portwayd gen cert --server-name gateway.example.com --ip 10.0.0.10
 ```
 
-完整配置模板使用下方的证书路径。即使 `run` 显式指定了 YAML 文件，QUIC 证书的相对路径也以各自进程的工作目录为基准。如果用 `gen cert --output-dir DIR` 指定了其他目录，请将 `cert_file` 和 `key_file` 指向该目录中的文件。
+在 `server.yaml` 中配置以下字段。
 
 ```yaml
 transport:
@@ -191,7 +199,7 @@ transport:
     key_file: ./certs/server.key
 ```
 
-将 `root-ca.crt` 复制到客户端工作目录下的 `./certs/`，再填写客户端可达的服务端地址和证书中的身份。
+将 `root-ca.crt` 复制到 `client.yaml` 所在目录下的 `./certs/`，再填写客户端可达的服务端地址和证书中的身份。
 
 ```yaml
 transport:

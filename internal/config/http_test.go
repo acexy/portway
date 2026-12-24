@@ -67,24 +67,9 @@ authentication:
 		configuration.Proxies.HTTPS.ListenAddress != "127.0.0.1:8443" ||
 		len(configuration.Proxies.HTTPS.Certificates) != 1 ||
 		configuration.Proxies.HTTPS.Certificates[0].Domains[0] != "app.example.com" ||
-		configuration.Proxies.HTTPS.Certificates[0].CertFile != "server.crt" ||
-		configuration.Proxies.HTTPS.Certificates[0].KeyFile != "server.key" {
-		t.Fatalf("unexpected HTTP settings: %+v", configuration.Proxies.HTTP.HTTPConfig)
-	}
-}
-
-func TestLoadServerRejectsLegacyProxyLayout(t *testing.T) {
-	for _, legacyField := range []string{"tunnel", "http", "https", "udp"} {
-		t.Run(legacyField, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "server.yaml")
-			content := []byte(legacyField + ": {}\n")
-			if err := os.WriteFile(path, content, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := LoadServer(path); err == nil {
-				t.Fatalf("legacy top-level field %q was accepted", legacyField)
-			}
-		})
+		configuration.Proxies.HTTPS.Certificates[0].CertFile != filepath.Join(filepath.Dir(path), "server.crt") ||
+		configuration.Proxies.HTTPS.Certificates[0].KeyFile != filepath.Join(filepath.Dir(path), "server.key") {
+		t.Fatal("unexpected HTTP settings or HTTPS certificate paths")
 	}
 }
 

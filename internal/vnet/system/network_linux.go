@@ -22,7 +22,7 @@ func preparePlatformNetwork(ctx context.Context, spec NetworkSpec) (Device, erro
 	if err := ensureLinuxNetwork(ctx, spec); err != nil {
 		return nil, err
 	}
-	return OpenInstalledNetwork()
+	return OpenInstalledNetwork(spec)
 }
 
 func ensureLinuxNetwork(ctx context.Context, spec NetworkSpec) error {

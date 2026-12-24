@@ -10,6 +10,7 @@ transport:
   # 使用 host:port 地址；可选，默认 0.0.0.0:7000；TCP 与 QUIC 共用。
   listen_address: 0.0.0.0:7000
   quic:
+    # QUIC 与 HTTPS 证书和私钥的相对路径以服务端主配置文件所在目录为基准。
     # transport.type=quic 时必填。证书中的 DNS SAN 或 IP SAN 必须匹配每个
     # 客户端的 transport.quic.server_name；使用 "portwayd gen cert" 时，
     # 域名身份通过 --server-name 生成，IP 身份通过 --ip 生成。
@@ -296,7 +297,9 @@ security:
   # peer IP 过滤，HTTPS 在 TLS 握手前完成过滤。配置后，两种入口都改用该 Header
   # 而不再使用 socket peer IP；HTTPS 在 TLS 解密后检查。启用时必须配置拒绝
   # 列表及至少一个 HTTP/HTTPS Listener，可信上游必须删除客户端原值并写入已
-  # 验证的来源链；客户端可以绕过可信上游时禁止启用。
+  # 验证的来源链。若客户端能绕过可信上游则禁止启用。支持多行或逗号分隔的
+  # IPv4/IPv6 地址，共计最多 32 项，含重复项。命中拒绝列表、缺失、格式非法或
+  # 超出上限时关闭连接。
   http_client_ip_header: ""
 
 # 可选运维 HTTP host:port Listener，提供 /healthz、/readyz 和 /metrics；默认空并禁用。

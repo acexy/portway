@@ -79,7 +79,10 @@ type ClientSession interface {
 
 // Inbound is one authenticated stream accepted by a transport server.
 type Inbound struct {
-	Stream         Stream
+	Stream Stream
+	// ParentControl identifies the owning control stream for multiplexed data.
+	// Borrowed for identity checks only. Independent TCP connections leave it nil.
+	ParentControl  Stream
 	Role           protocol.Role
 	Authentication authentication.Context
 	ConnectionID   ConnectionID

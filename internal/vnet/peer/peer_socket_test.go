@@ -67,7 +67,7 @@ func TestPeerSocketReusesBindingWithFreshSessionAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = collector.SetReadDeadline(time.Now().Add(time.Second))
-	buffer := make([]byte, peerSignalMaximumSize)
+	buffer := make([]byte, MaximumSignalSize+1)
 	count, source, err := collector.ReadFromUDP(buffer)
 	if err != nil {
 		t.Fatal(err)

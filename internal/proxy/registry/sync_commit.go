@@ -1,7 +1,6 @@
 package registry
 
 import (
-	"crypto/sha256"
 	"net"
 	"net/netip"
 
@@ -17,9 +16,7 @@ type syncCommitPreparation struct {
 	resources             *syncCandidateResources
 	clientID              string
 	sessionID             string
-	requestID             string
 	request               SyncRequest
-	fingerprint           [sha256.Size]byte
 	baseRevision          uint64
 	authenticationMode    authentication.Mode
 	results               []protocol.ProxyResult
@@ -42,12 +39,27 @@ func (manager *Registry) publishSync(plan syncCommitPreparation) (SyncResult, fu
 	existingUDPProxies, nextUDPProxies := plan.resources.existingUDPProxies, plan.resources.nextUDPProxies
 	existingHTTPProxies, nextHTTPProxies := plan.resources.existingHTTPProxies, plan.resources.nextHTTPProxies
 	result := SyncResult{Revision: plan.request.Revision, Status: SyncStatusApplied, Proxies: plan.results}
-	removedProxyNames := coll.MapFilterToSlice(existingProxies, func(name string, existing *tcpProxyBinding) (string, bool) {
-		return name, nextProxies[name] != existing
-	})
-	removedUDPBindings := coll.MapFilterToSlice(existingUDPProxies, func(name string, existing *udpProxyBinding) (*udpProxyBinding, bool) {
-		return existing, nextUDPProxies[name] != existing
-	})
+	// Install replacements first so withdrawing old bindings cannot release
+	// a listener reused by another declaration in this same transaction.
+	manager.publishTCPLocked(state, plan)
+	manager.publishUDPLocked(state, plan)
+	removedEndpoints := make(map[uint16]*proxytcp.Endpoint)
+	removedUDPEndpoints := make(map[uint16]*proxyudp.Endpoint)
+	var removedIDs []string
+	var removedUDPBindings []*udpProxyBinding
+	for name, existing := range existingProxies {
+		if nextProxies[name] != existing {
+			manager.detachTCPBindingLocked(existing, removedEndpoints)
+			removedIDs = append(removedIDs, existing.bindingID)
+		}
+	}
+	for name, existing := range existingUDPProxies {
+		if nextUDPProxies[name] != existing {
+			manager.detachUDPBindingLocked(existing, removedUDPEndpoints)
+			removedIDs = append(removedIDs, existing.bindingID)
+			removedUDPBindings = append(removedUDPBindings, existing)
+		}
+	}
 	removedHTTPBindings := coll.MapFilterToSlice(existingHTTPProxies, func(name string, existing *httpProxyBinding) (*httpProxyBinding, bool) {
 		removed := nextHTTPProxies[name] != existing
 		if removed && manager.httpDomains[existing.declaration.Domain] == existing {
@@ -55,8 +67,6 @@ func (manager *Registry) publishSync(plan syncCommitPreparation) (SyncResult, fu
 		}
 		return existing, removed
 	})
-	removedEndpoints := manager.publishTCPLocked(state, plan)
-	removedUDPEndpoints := manager.publishUDPLocked(state, plan)
 	state.tcpProxies = nextProxies
 	state.udpProxies = nextUDPProxies
 	state.httpProxies = nextHTTPProxies
@@ -64,22 +74,12 @@ func (manager *Registry) publishSync(plan syncCommitPreparation) (SyncResult, fu
 		manager.httpDomains[binding.declaration.Domain] = binding
 	}
 	state.revision = plan.request.Revision
-	state.fingerprint = plan.fingerprint
-	state.lastRequestID = plan.requestID
-	state.lastResult = result
 	manager.mutex.Unlock()
 
 	return result, func() {
 		closeTCPEndpoints(removedEndpoints)
 		closeUDPEndpoints(removedUDPEndpoints)
-		ids := make([]string, 0, len(removedProxyNames)+len(removedUDPBindings))
-		for _, name := range removedProxyNames {
-			ids = append(ids, existingProxies[name].bindingID)
-		}
-		for _, binding := range removedUDPBindings {
-			ids = append(ids, binding.bindingID)
-		}
-		manager.linkBroker.CancelBindings(ids)
+		manager.linkBroker.CancelBindings(removedIDs)
 		for _, binding := range removedHTTPBindings {
 			binding.close()
 		}
@@ -162,11 +162,9 @@ func (manager *Registry) revalidateSyncLocked(plan *syncCommitPreparation) *Sync
 	return nil
 }
 
-func (manager *Registry) publishTCPLocked(state *clientState, plan syncCommitPreparation) map[uint16]*proxytcp.Endpoint {
+func (manager *Registry) publishTCPLocked(state *clientState, plan syncCommitPreparation) {
 	clientID := plan.clientID
-	existingProxies, nextProxies := plan.existingProxies, plan.nextProxies
-	nextEndpoints := make(map[uint16]*proxytcp.Endpoint, len(nextProxies))
-	for _, binding := range nextProxies {
+	for _, binding := range plan.nextProxies {
 		if group := manager.tcpMirrorGroups[binding.declaration.RemotePort]; group != nil &&
 			group.allows(clientID, state) {
 			if group.tcpEndpoint == nil {
@@ -184,34 +182,13 @@ func (manager *Registry) publishTCPLocked(state *clientState, plan syncCommitPre
 			})
 			manager.endpointBindings[binding.declaration.RemotePort] = binding
 		}
-		nextEndpoints[binding.declaration.RemotePort] = binding.endpoint
 		manager.endpoints[binding.declaration.RemotePort] = binding.endpoint
 	}
-	removedEndpoints := make(map[uint16]*proxytcp.Endpoint)
-	for _, existing := range existingProxies {
-		endpoint := existing.endpoint
-		remotePort := existing.declaration.RemotePort
-		if group := manager.tcpMirrorGroups[remotePort]; group != nil &&
-			group.tcpMembers[clientID] == existing && nextProxies[existing.declaration.Name] != existing {
-			delete(group.tcpMembers, clientID)
-		}
-		if nextEndpoints[remotePort] != endpoint && manager.tcpMirrorGroups[remotePort] == nil {
-			if manager.endpoints[remotePort] == endpoint {
-				delete(manager.endpoints, existing.declaration.RemotePort)
-				delete(manager.endpointBindings, existing.declaration.RemotePort)
-			}
-			removedEndpoints[existing.declaration.RemotePort] = endpoint
-		}
-	}
-
-	return removedEndpoints
 }
 
-func (manager *Registry) publishUDPLocked(state *clientState, plan syncCommitPreparation) map[uint16]*proxyudp.Endpoint {
+func (manager *Registry) publishUDPLocked(state *clientState, plan syncCommitPreparation) {
 	clientID := plan.clientID
-	existingUDPProxies, nextUDPProxies := plan.resources.existingUDPProxies, plan.resources.nextUDPProxies
-	nextUDPEndpoints := make(map[uint16]*proxyudp.Endpoint, len(nextUDPProxies))
-	for _, binding := range nextUDPProxies {
+	for _, binding := range plan.resources.nextUDPProxies {
 		if group := manager.udpMirrorGroups[binding.declaration.RemotePort]; group != nil &&
 			group.allows(clientID, state) {
 			if group.udpEndpoint == nil {
@@ -220,32 +197,14 @@ func (manager *Registry) publishUDPLocked(state *clientState, plan syncCommitPre
 					manager.handleMirrorDatagram(group, source, payload)
 				})
 			}
-			binding.runtime.SetResponseEnabled(clientID == group.configuration.PrimaryClientID)
 			group.udpMembers[clientID] = binding
+			group.publishUDPResponder()
 			delete(manager.udpEndpointBindings, binding.declaration.RemotePort)
 		} else {
+			binding.endpoint.SetResponder(binding.runtime)
 			binding.endpoint.SetHandler(binding.runtime.HandleDatagram)
 			manager.udpEndpointBindings[binding.declaration.RemotePort] = binding
 		}
-		nextUDPEndpoints[binding.declaration.RemotePort] = binding.endpoint
 		manager.udpEndpoints[binding.declaration.RemotePort] = binding.endpoint
 	}
-	removedUDPEndpoints := make(map[uint16]*proxyudp.Endpoint)
-	for _, existing := range existingUDPProxies {
-		endpoint := existing.endpoint
-		remotePort := existing.declaration.RemotePort
-		if group := manager.udpMirrorGroups[remotePort]; group != nil &&
-			group.udpMembers[clientID] == existing && nextUDPProxies[existing.declaration.Name] != existing {
-			delete(group.udpMembers, clientID)
-		}
-		if nextUDPEndpoints[remotePort] != endpoint && manager.udpMirrorGroups[remotePort] == nil {
-			if manager.udpEndpoints[remotePort] == endpoint {
-				delete(manager.udpEndpoints, remotePort)
-				delete(manager.udpEndpointBindings, remotePort)
-			}
-			removedUDPEndpoints[remotePort] = endpoint
-		}
-	}
-
-	return removedUDPEndpoints
 }

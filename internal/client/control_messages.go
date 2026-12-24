@@ -5,20 +5,22 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
 )
 
 func (session *controlSession) dispatch(ctx context.Context, envelope protocol.Envelope) error {
 	switch envelope.Type {
-	case protocol.MessageSessionError:
-		return decodeRemoteSessionError(envelope)
 	case protocol.MessageOpenLink:
 		var request protocol.OpenLink
 		if err := protocol.DecodePayload(envelope, &request); err != nil {
 			return classifyControlProtocolError(err)
 		}
-		if request.LinkID == "" || request.BindingID == "" || request.Ticket == "" ||
+		if protocol.ValidateControlID(request.LinkID) != nil || protocol.ValidateControlID(request.BindingID) != nil ||
+			config.ValidateResourceName(request.ProxyName) != nil || !authentication.ValidTicket(request.Ticket) ||
+			request.ExpiresAtUnixMS <= 0 ||
 			!request.ProxyType.Negotiated(session.hello.Capabilities) {
 			return fmt.Errorf("%w: invalid or unnegotiated Proxy link", transport.ErrProtocol)
 		}
@@ -32,8 +34,8 @@ func (session *controlSession) dispatch(ctx context.Context, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
 			return classifyControlProtocolError(err)
 		}
-		if cancellation.LinkID == "" {
-			return fmt.Errorf("%w: empty Proxy cancellation link ID", transport.ErrProtocol)
+		if protocol.ValidateControlID(cancellation.LinkID) != nil {
+			return fmt.Errorf("%w: invalid Proxy cancellation link ID", transport.ErrProtocol)
 		}
 		session.links.cancelLink(cancellation.LinkID)
 	case protocol.MessageForwardLinkOffer, protocol.MessageForwardBindingRevoked,
@@ -76,18 +78,30 @@ func (session *controlSession) handleForward(envelope protocol.Envelope) error {
 		if err := protocol.DecodePayload(envelope, &offer); err != nil {
 			return classifyControlProtocolError(err)
 		}
-		if err := protocol.ValidateRequestID(offer.RequestID); err != nil {
-			return fmt.Errorf("%w: invalid Forward offer request ID", transport.ErrProtocol)
+		if protocol.ValidateControlID(offer.RequestID) != nil || protocol.ValidateControlID(offer.BindingID) != nil ||
+			config.ValidateResourceName(offer.Name) != nil || !offer.Type.Negotiated(session.hello.Capabilities) {
+			return fmt.Errorf("%w: invalid or unnegotiated Forward offer", transport.ErrProtocol)
 		}
-		if !offer.Type.Negotiated(session.hello.Capabilities) {
-			return fmt.Errorf("%w: unnegotiated Forward offer", transport.ErrProtocol)
+		if offer.Error != nil {
+			if offer.LinkID != "" || offer.Ticket != "" || offer.ExpiresAtUnixMS != 0 ||
+				!protocol.ValidErrorDetail(string(offer.Error.Code), offer.Error.Message) {
+				return fmt.Errorf("%w: invalid Forward offer rejection", transport.ErrProtocol)
+			}
+		} else {
+			if protocol.ValidateControlID(offer.LinkID) != nil || !authentication.ValidTicket(offer.Ticket) || offer.ExpiresAtUnixMS <= 0 {
+				return fmt.Errorf("%w: invalid Forward link credentials", transport.ErrProtocol)
+			}
+			offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, forwardLinkOfferTimeout)
 		}
-		offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, forwardLinkOfferTimeout)
 		session.forwards.deliverOffer(offer)
 	case protocol.MessageForwardBindingRevoked:
 		var revocation protocol.ForwardBindingRevoked
 		if err := protocol.DecodePayload(envelope, &revocation); err != nil {
 			return classifyControlProtocolError(err)
+		}
+		if protocol.ValidateControlID(revocation.BindingID) != nil || config.ValidateResourceName(revocation.Name) != nil ||
+			revocation.Reason != protocol.ForwardPolicyChanged {
+			return fmt.Errorf("%w: invalid Forward revocation", transport.ErrProtocol)
 		}
 		if !revocation.Type.Negotiated(session.hello.Capabilities) {
 			return fmt.Errorf("%w: unnegotiated Forward revocation", transport.ErrProtocol)
@@ -109,7 +123,7 @@ func (session *controlSession) handleForward(envelope protocol.Envelope) error {
 		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
 			return classifyControlProtocolError(err)
 		}
-		if !protocol.SupportsForward(session.hello.Capabilities) || cancellation.LinkID == "" {
+		if !protocol.SupportsForward(session.hello.Capabilities) || protocol.ValidateControlID(cancellation.LinkID) != nil {
 			return fmt.Errorf("%w: invalid Forward cancellation", transport.ErrProtocol)
 		}
 		session.forwards.cancelLink(cancellation.LinkID)
@@ -137,6 +151,9 @@ func (session *controlSession) handleVNet(envelope protocol.Envelope) error {
 		return handlePayload(envelope, manager.activate)
 	case protocol.MessageOpenVNetChannel:
 		return handlePayload(envelope, func(offer protocol.OpenVNetChannel) error {
+			if !authentication.ValidTicket(offer.Ticket) || offer.ExpiresAtUnixMS <= 0 {
+				return fmt.Errorf("%w: invalid VNet channel credentials", transport.ErrProtocol)
+			}
 			offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, 10*time.Second)
 			return manager.offer(offer)
 		})

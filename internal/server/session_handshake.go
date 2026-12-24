@@ -66,9 +66,9 @@ func (s *Service) handleAdmittedConnection(
 		"remote_address": inbound.RemoteAddress,
 	})
 	s.authenticationBarrier.RLock()
-	if !s.authenticationStore.IsCurrent(inbound.Authentication) {
+	if !s.authenticationStore.Load().AuthorizesClient(inbound.Authentication, clientHello.ClientID) {
 		s.authenticationBarrier.RUnlock()
-		return transport.ErrAuthentication
+		return rejectClientIdentity(connection)
 	}
 	resumed, _, previousConnection, sessionError := s.clientRegistry.RegisterAuthenticated(
 		clientHello.ClientID,
@@ -180,7 +180,7 @@ func (s *Service) serveRegisteredSession(ctx context.Context, inbound transport.
 			err = finishControlSession(connection)
 		}
 	}
-	if errors.Is(err, errProxyRegistrationRejected) {
+	if errors.Is(err, errConfigurationRejected) {
 		defer finishControlSession(connection)
 		s.proxyRegistry.Remove(clientID, sessionID)
 		s.clientRegistry.Remove(clientID, sessionID)
@@ -251,23 +251,16 @@ func readClientHello(inbound transport.Inbound) (protocol.ClientHello, error) {
 	if err := protocol.DecodePayload(envelope, &clientHello); err != nil {
 		return protocol.ClientHello{}, err
 	}
-	if !coll.SliceContains(clientHello.Capabilities, protocol.CapabilityJSONControl) {
-		return protocol.ClientHello{}, errors.New("client does not support json-control capability")
+	if err := protocol.ValidateCapabilities(clientHello.Capabilities); err != nil {
+		return protocol.ClientHello{}, err
 	}
-	idError := config.ValidateClientID(clientHello.ClientID)
-	if inbound.Authentication.Mode != authentication.ModeShared &&
-		(idError != nil ||
-			clientHello.ClientID != inbound.Authentication.ClientID) {
-		if err := writeSessionError(connection, protocol.SessionError{
-			Code:      protocol.SessionErrorAuthenticationFailed,
-			Message:   transport.ErrAuthentication.Error(),
-			Retryable: false,
-		}); err == nil {
-			_ = finishControlSession(connection)
+	if clientHello.ResumeSessionID != "" && protocol.ValidateControlID(clientHello.ResumeSessionID) != nil {
+		return protocol.ClientHello{}, errors.New("invalid resume session ID")
+	}
+	if err := config.ValidateClientID(clientHello.ClientID); err != nil {
+		if inbound.Authentication.Mode != authentication.ModeShared {
+			return protocol.ClientHello{}, rejectClientIdentity(connection)
 		}
-		return protocol.ClientHello{}, transport.ErrAuthentication
-	}
-	if err := idError; err != nil {
 		if err := writeSessionError(connection, protocol.SessionError{
 			Code:      protocol.SessionErrorInvalidClientID,
 			Message:   err.Error(),
@@ -279,6 +272,15 @@ func readClientHello(inbound transport.Inbound) (protocol.ClientHello, error) {
 	}
 
 	return clientHello, nil
+}
+
+func rejectClientIdentity(connection transport.Stream) error {
+	if err := writeSessionError(connection, protocol.SessionError{
+		Code: protocol.SessionErrorAuthenticationFailed, Message: transport.ErrAuthentication.Error(),
+	}); err == nil {
+		_ = finishControlSession(connection)
+	}
+	return transport.ErrAuthentication
 }
 
 func rejectRegistration(connection transport.Stream, sessionLogger *logging.Logger, sessionError protocol.SessionError) error {
@@ -295,5 +297,4 @@ func rejectRegistration(connection transport.Stream, sessionLogger *logging.Logg
 		},
 	)
 	return finishControlSession(connection)
-
 }

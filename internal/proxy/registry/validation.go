@@ -43,7 +43,7 @@ func validateProxyDeclarations(
 		case protocol.ProxyTypeHTTP:
 			if declaration.RemotePort != 0 ||
 				config.ValidateHTTPDomain(declaration.Domain) != nil ||
-				!validPublicSchemes(declaration.PublicSchemes) {
+				protocol.ValidateHTTPPublicSchemes(declaration.PublicSchemes) != nil {
 				result := rejectedSyncResult(revision, ErrorInvalidProxy, declaration.Name, "invalid HTTP proxy declaration")
 				return &result
 			}
@@ -80,18 +80,4 @@ func validateProxyDeclarations(
 		names[declaration.Name] = struct{}{}
 	}
 	return nil
-}
-
-func validPublicSchemes(schemes []protocol.HTTPPublicScheme) bool {
-	// Only HTTP and HTTPS are defined. Reject oversized input without
-	// allocating a set proportional to the untrusted declaration.
-	if len(schemes) > 2 || (len(schemes) == 2 && schemes[0] == schemes[1]) {
-		return false
-	}
-	for _, scheme := range schemes {
-		if scheme != protocol.HTTPPublicSchemeHTTP && scheme != protocol.HTTPPublicSchemeHTTPS {
-			return false
-		}
-	}
-	return true
 }

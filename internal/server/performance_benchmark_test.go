@@ -16,21 +16,10 @@ import (
 
 	toolkitlogger "github.com/acexy/golang-toolkit/logger"
 
-	"github.com/acexy/portway/internal/client"
 	"github.com/acexy/portway/internal/config"
-	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
 )
-
-const benchmarkToken = "benchmark-token-with-at-least-32-random-bytes"
-
-type benchmarkServices struct {
-	cancelClient context.CancelFunc
-	cancelServer context.CancelFunc
-	clientErrors chan error
-	serverErrors chan error
-}
 
 func BenchmarkTCPLinkEstablishmentEndToEnd(b *testing.B) {
 	disableBenchmarkLogging()
@@ -48,15 +37,14 @@ func BenchmarkTCPLinkEstablishmentEndToEnd(b *testing.B) {
 			})
 
 			proxyAddress := reserveTCPAddress(b)
-			serverConfiguration, clientConfiguration := benchmarkTransportConfigurations(b, transportType)
-			serverConfiguration.Proxies.BindIP = "127.0.0.1"
+			serverConfiguration, clientConfiguration := testTransportConfigurations(b, transportType)
 			clientConfiguration.Authentication.ClientID = "benchmark-link-" + string(transportType)
 			clientConfiguration.Proxies = []config.ProxyConfig{{
 				Name: "echo", Type: "tcp",
 				Local:  config.EndpointConfig{IP: "127.0.0.1", Port: uint16(echoListener.Addr().(*net.TCPAddr).Port)},
 				Public: config.ProxyPublicConfig{Port: uint16(proxyAddress.Port)},
 			}}
-			startBenchmarkServices(b, serverConfiguration, clientConfiguration)
+			startTestServices(b, serverConfiguration, clientConfiguration)
 
 			var response [1]byte
 			warmLinkEstablishment(b, proxyAddress.String(), response[:])
@@ -137,15 +125,14 @@ func BenchmarkTCPProxyEndToEnd(b *testing.B) {
 			})
 
 			proxyAddress := reserveTCPAddress(b)
-			serverConfiguration, clientConfiguration := benchmarkTransportConfigurations(b, transportType)
-			serverConfiguration.Proxies.BindIP = "127.0.0.1"
+			serverConfiguration, clientConfiguration := testTransportConfigurations(b, transportType)
 			clientConfiguration.Authentication.ClientID = "benchmark-tcp-" + string(transportType)
 			clientConfiguration.Proxies = []config.ProxyConfig{{
 				Name: "echo", Type: "tcp",
 				Local:  config.EndpointConfig{IP: "127.0.0.1", Port: uint16(echoListener.Addr().(*net.TCPAddr).Port)},
 				Public: config.ProxyPublicConfig{Port: uint16(proxyAddress.Port)},
 			}}
-			startBenchmarkServices(b, serverConfiguration, clientConfiguration)
+			startTestServices(b, serverConfiguration, clientConfiguration)
 
 			for _, payloadSize := range []int{1024, 32 * 1024, 1024 * 1024} {
 				b.Run(benchmarkPayloadName(payloadSize), func(b *testing.B) {
@@ -186,15 +173,14 @@ func BenchmarkUDPProxyEndToEnd(b *testing.B) {
 			})
 
 			proxyAddress := reserveUDPAddress(b)
-			serverConfiguration, clientConfiguration := benchmarkTransportConfigurations(b, transportType)
-			serverConfiguration.Proxies.BindIP = "127.0.0.1"
+			serverConfiguration, clientConfiguration := testTransportConfigurations(b, transportType)
 			clientConfiguration.Authentication.ClientID = "benchmark-udp-" + string(transportType)
 			clientConfiguration.Proxies = []config.ProxyConfig{{
 				Name: "echo", Type: "udp",
 				Local:  config.EndpointConfig{IP: "127.0.0.1", Port: uint16(echoConnection.LocalAddr().(*net.UDPAddr).Port)},
 				Public: config.ProxyPublicConfig{Port: uint16(proxyAddress.Port)},
 			}}
-			startBenchmarkServices(b, serverConfiguration, clientConfiguration)
+			startTestServices(b, serverConfiguration, clientConfiguration)
 
 			for _, payloadSize := range []int{64, 512, 1400, 8 * 1024} {
 				b.Run(benchmarkPayloadName(payloadSize), func(b *testing.B) {
@@ -238,8 +224,7 @@ func BenchmarkHTTPProxyEndToEnd(b *testing.B) {
 			b.Cleanup(backend.Close)
 			backendAddress := backend.Listener.Addr().(*net.TCPAddr)
 			httpAddress := reserveTCPAddress(b)
-			serverConfiguration, clientConfiguration := benchmarkTransportConfigurations(b, transportType)
-			serverConfiguration.Proxies.BindIP = "127.0.0.1"
+			serverConfiguration, clientConfiguration := testTransportConfigurations(b, transportType)
 			serverConfiguration.Proxies.HTTP.ListenAddress = httpAddress.String()
 			clientConfiguration.Authentication.ClientID = "benchmark-http-" + string(transportType)
 			clientConfiguration.Proxies = []config.ProxyConfig{{
@@ -248,7 +233,7 @@ func BenchmarkHTTPProxyEndToEnd(b *testing.B) {
 				Public: config.ProxyPublicConfig{Domain: "benchmark.example.com",
 					Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}},
 			}}
-			startBenchmarkServices(b, serverConfiguration, clientConfiguration)
+			startTestServices(b, serverConfiguration, clientConfiguration)
 			benchmarkHTTPPayloads(b, "http://"+httpAddress.String(), "benchmark.example.com", &http.Client{
 				Transport: &http.Transport{MaxIdleConns: 256, MaxIdleConnsPerHost: 256},
 			})
@@ -263,8 +248,7 @@ func BenchmarkHTTPSProxyEndToEnd(b *testing.B) {
 	backendAddress := backend.Listener.Addr().(*net.TCPAddr)
 	httpsAddress := reserveTCPAddress(b)
 	certificateFile, keyFile := writeServerCertificateForDNSNames(b, "benchmark.example.com")
-	serverConfiguration, clientConfiguration := benchmarkTransportConfigurations(b, transport.TypeTCP)
-	serverConfiguration.Proxies.BindIP = "127.0.0.1"
+	serverConfiguration, clientConfiguration := testTransportConfigurations(b, transport.TypeTCP)
 	serverConfiguration.Proxies.HTTPS.ListenAddress = httpsAddress.String()
 	serverConfiguration.Proxies.HTTPS.Certificates = []config.HTTPSCertificateConfig{{
 		Domains: []string{"benchmark.example.com"}, CertFile: certificateFile, KeyFile: keyFile,
@@ -276,7 +260,7 @@ func BenchmarkHTTPSProxyEndToEnd(b *testing.B) {
 		Public: config.ProxyPublicConfig{Domain: "benchmark.example.com",
 			Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTPS}},
 	}}
-	startBenchmarkServices(b, serverConfiguration, clientConfiguration)
+	startTestServices(b, serverConfiguration, clientConfiguration)
 	certificatePEM, err := os.ReadFile(certificateFile)
 	if err != nil {
 		b.Fatal(err)
@@ -289,62 +273,6 @@ func BenchmarkHTTPSProxyEndToEnd(b *testing.B) {
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{
 			MinVersion: tls.VersionTLS13, ServerName: "benchmark.example.com", RootCAs: roots,
 		}, MaxIdleConns: 256, MaxIdleConnsPerHost: 256},
-	})
-}
-
-func benchmarkTransportConfigurations(
-	testingContext testing.TB,
-	transportType transport.Type,
-) (config.ServerConfig, config.ClientConfig) {
-	serverConfiguration := config.DefaultServer()
-	clientConfiguration := config.DefaultClient()
-	if transportType == transport.TypeQUIC {
-		certificateFile, keyFile := writeQUICServerCertificate(testingContext)
-		address := reserveUDPAddress(testingContext).String()
-		serverConfiguration.Transport.Type = transport.TypeQUIC
-		serverConfiguration.Transport.ListenAddress = address
-		serverConfiguration.Transport.QUIC.CertFile = certificateFile
-		serverConfiguration.Transport.QUIC.KeyFile = keyFile
-		clientConfiguration.Transport.Type = transport.TypeQUIC
-		clientConfiguration.Transport.ServerAddress = address
-		clientConfiguration.Transport.QUIC.ServerName = "localhost"
-		clientConfiguration.Transport.QUIC.CAFile = certificateFile
-	} else {
-		address := reserveTCPAddress(testingContext).String()
-		serverConfiguration.Transport.ListenAddress = address
-		clientConfiguration.Transport.ServerAddress = address
-	}
-	serverConfiguration.Authentication.SharedToken = pointerTo(benchmarkToken)
-	clientConfiguration.Authentication.Token = benchmarkToken
-	return serverConfiguration, clientConfiguration
-}
-
-func startBenchmarkServices(
-	b testing.TB,
-	serverConfiguration config.ServerConfig,
-	clientConfiguration config.ClientConfig,
-) {
-	serverContext, cancelServer := context.WithCancel(context.Background())
-	clientContext, cancelClient := context.WithCancel(context.Background())
-	services := benchmarkServices{
-		cancelClient: cancelClient,
-		cancelServer: cancelServer,
-		clientErrors: make(chan error, 1),
-		serverErrors: make(chan error, 1),
-	}
-	serverService := NewService(logging.New("benchmark-server"), serverConfiguration)
-	clientService := client.NewService(logging.New("benchmark-client"), clientConfiguration)
-	go func() { services.serverErrors <- serverService.Run(serverContext) }()
-	go func() { services.clientErrors <- clientService.Run(clientContext) }()
-	b.Cleanup(func() {
-		services.cancelClient()
-		if err := waitServiceResult(services.clientErrors); err != nil {
-			b.Errorf("stop benchmark client: %v", err)
-		}
-		services.cancelServer()
-		if err := waitServiceResult(services.serverErrors); err != nil {
-			b.Errorf("stop benchmark server: %v", err)
-		}
 	})
 }
 

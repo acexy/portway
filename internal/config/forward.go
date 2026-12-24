@@ -10,6 +10,18 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 )
 
+// ValidForwardTargetIP ensures the authorized address family matches the
+// actual dial and excludes wildcard, multicast and limited broadcast targets.
+func ValidForwardTargetIP(ip string) bool {
+	address, err := netip.ParseAddr(ip)
+	return err == nil && address.String() == ip && validForwardTargetAddress(address)
+}
+
+func validForwardTargetAddress(address netip.Addr) bool {
+	return !address.Is4In6() && address.Zone() == "" &&
+		(address.IsGlobalUnicast() || address.IsLoopback() || address.IsLinkLocalUnicast())
+}
+
 func validateForwards(forwards []ForwardConfig, field string) error {
 	if len(forwards) > hardMaxBindingsPerClient {
 		return fmt.Errorf("%s must contain at most %d entries", field, hardMaxBindingsPerClient)
@@ -36,9 +48,8 @@ func validateForwards(forwards []ForwardConfig, field string) error {
 		if forward.Listen.Port == 0 {
 			return fmt.Errorf("%s[%d].listen.port must be between 1 and 65535", field, index)
 		}
-		targetAddress, err := netip.ParseAddr(forward.Target.IP)
-		if err != nil || targetAddress.String() != forward.Target.IP {
-			return fmt.Errorf("%s[%d].target.ip must be a canonical IP address", field, index)
+		if !ValidForwardTargetIP(forward.Target.IP) {
+			return fmt.Errorf("%s[%d].target.ip must be a canonical unicast IP address", field, index)
 		}
 		if forward.Target.Port == 0 {
 			return fmt.Errorf("%s[%d].target.port must be between 1 and 65535", field, index)
@@ -84,6 +95,13 @@ func validateForwardRules(field string, rules []ForwardIPRule) error {
 		prefix, err := netip.ParsePrefix(rule.IPRange)
 		if err != nil || prefix.String() != rule.IPRange || prefix != prefix.Masked() {
 			return fmt.Errorf("%s[%d].ip_range must be a canonical CIDR", field, index)
+		}
+		// Only reject entire unusable ranges. Broader rules can still contain
+		// unicast addresses, so Match also validates the concrete destination.
+		address := prefix.Addr()
+		multicastOnly := address.IsMulticast() && (address.Is6() || prefix.Bits() >= 4)
+		if address.Is4In6() || multicastOnly || (prefix.IsSingleIP() && !validForwardTargetAddress(address)) {
+			return fmt.Errorf("%s[%d].ip_range must contain a unicast target", field, index)
 		}
 		if len(rule.TCP.PortRanges) == 0 && len(rule.UDP.PortRanges) == 0 {
 			return fmt.Errorf("%s[%d] must contain tcp or udp port ranges", field, index)
@@ -175,7 +193,7 @@ type ForwardRuleMatch struct {
 
 func (index ForwardRuleIndex) Match(kind protocol.ForwardType, ip string, port uint16) (ForwardRuleMatch, bool) {
 	address, err := netip.ParseAddr(ip)
-	if err != nil || port == 0 {
+	if err != nil || !validForwardTargetAddress(address) || port == 0 {
 		return ForwardRuleMatch{}, false
 	}
 	entry, ok := index.lookup(address)
@@ -192,11 +210,11 @@ func (index ForwardRuleIndex) Match(kind protocol.ForwardType, ip string, port u
 	default:
 		return ForwardRuleMatch{}, false
 	}
-	i := sort.Search(len(ranges), func(i int) bool { return ranges[i].End >= port })
-	if i == len(ranges) || ranges[i].Start > port {
+	ports, allowed := portRangeContaining(ranges, port)
+	if !allowed {
 		return ForwardRuleMatch{}, false
 	}
-	return ForwardRuleMatch{IPRange: rule.IPRange, Ports: ranges[i]}, true
+	return ForwardRuleMatch{IPRange: rule.IPRange, Ports: ports}, true
 }
 
 // ValidateForwardConfiguration validates cross-file Forward safety boundaries.
@@ -263,8 +281,8 @@ func validateForwardRuleSubset(global ForwardRuleIndex, child []ForwardIPRule) e
 
 func portRangesAreSubset(child []PortRange, parent []PortRange) bool {
 	for _, interval := range child {
-		i := sort.Search(len(parent), func(i int) bool { return parent[i].End >= interval.End })
-		if i == len(parent) || parent[i].Start > interval.Start {
+		containing, ok := portRangeContaining(parent, interval.End)
+		if !ok || containing.Start > interval.Start {
 			return false
 		}
 	}

@@ -206,6 +206,10 @@ network fields, successful `install` and `repair` print `Installed` and
 operations relay their result back to the original terminal, including when
 output is redirected.
 
+Linux installation, repair, and runtime use an MTU of 1150. With sufficient
+privileges, startup can migrate an unused interface from an older MTU when
+Portway can verify ownership and the existing configuration.
+
 The Linux client receives its network parameters only after authentication, so it has
 no install or repair command. It exposes only `portway vnetwork uninstall`.
 Uninstall removes the single `portway0` network by name but refuses a network
@@ -227,6 +231,8 @@ command help because VNet is managed automatically during `run`.
   authorization is cached. A detached process cannot prompt after startup.
 - Windows amd64 requests UAC for a VNet-enabled process. Other Windows
   architectures are not supported.
+- The entire CIDR must fit within a private IPv4 range and provide at least
+  two usable host addresses. Reserve the network and broadcast addresses.
 - Choose a CIDR that does not overlap LANs, cloud routes, container networks, or
   another VPN. Portway rejects detected conflicts instead of replacing foreign routes.
 - In `tun` mode, bind applications to the virtual address or an appropriate

@@ -12,6 +12,16 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 )
 
+// Complete the control write inline so the next iteration can reuse its buffer.
+func benchmarkRequest(broker *Broker, target Target, handler StreamHandler) (string, error) {
+	target.Direction = protocol.LinkDirectionProxy
+	offer, err := broker.createPending(target, nil, nil, handler, nil)
+	if err != nil {
+		return "", err
+	}
+	return offer.LinkID, broker.sendOpen(offer)
+}
+
 func BenchmarkBrokerPendingLifecycle(b *testing.B) {
 	ctx, cancelContext := context.WithCancel(context.Background())
 	broker := NewBroker(ctx)
@@ -32,7 +42,7 @@ func BenchmarkBrokerPendingLifecycle(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		controlFrames.Reset()
-		linkID, err := broker.request(target, nil, nil, func(context.Context, string, net.Conn) error {
+		linkID, err := benchmarkRequest(broker, target, func(context.Context, string, net.Conn) error {
 			return nil
 		})
 		if err != nil {
@@ -61,7 +71,7 @@ func BenchmarkBrokerPendingLifecycleParallel(b *testing.B) {
 	b.ReportAllocs()
 	b.RunParallel(func(parallel *testing.PB) {
 		for parallel.Next() {
-			linkID, err := broker.request(target, nil, nil, func(context.Context, string, net.Conn) error {
+			linkID, err := benchmarkRequest(broker, target, func(context.Context, string, net.Conn) error {
 				return nil
 			})
 			if err != nil {
@@ -95,7 +105,7 @@ func BenchmarkBrokerBindLifecycle(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		controlFrames.Reset()
-		linkID, err := broker.request(target, nil, nil, func(context.Context, string, net.Conn) error {
+		linkID, err := benchmarkRequest(broker, target, func(context.Context, string, net.Conn) error {
 			handlerReady <- struct{}{}
 			<-releaseHandler
 			return nil

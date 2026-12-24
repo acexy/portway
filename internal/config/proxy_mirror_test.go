@@ -20,6 +20,15 @@ func TestValidateProxyMirrorConfigurationAllowsGovernedGroup(t *testing.T) {
 	if err := ValidateProxyMirrorConfiguration(configuration); err != nil {
 		t.Fatal(err)
 	}
+	outsider := managedMirrorClient("other", 22000)
+	configuration.ManagedClients = map[string]ManagedClientConfig{"other": outsider}
+	if err := ValidateProxyMirrorConfiguration(configuration); err != nil {
+		t.Fatalf("same port on the other protocol should be allowed: %v", err)
+	}
+	outsider.Configuration.Proxies[0].Type = protocol.ProxyTypeTCP
+	if err := ValidateProxyMirrorConfiguration(configuration); err == nil {
+		t.Fatal("Managed reservation collided with a Governed mirror endpoint")
+	}
 }
 
 func TestValidateProxyMirrorConfigurationRejectsPrimaryOutsideMembers(t *testing.T) {

@@ -20,6 +20,14 @@ func (s *Service) validateVNetConfigurationTransition(
 
 func (runtime *serverVNetRuntime) applyConfiguration(configuration config.VirtualNetworkConfig, generation uint64) {
 	runtime.mutex.Lock()
+	if runtime.router != nil {
+		// One policy pass retires every revoked flow, including overlapping address migrations.
+		if err := runtime.router.ApplyPolicy(configuration); err != nil {
+			runtime.mutex.Unlock()
+			runtime.logger.Error("failed to publish VNet routing policy", err)
+			return
+		}
+	}
 	previous := runtime.configuration
 	runtime.configuration = configuration
 	runtime.configGeneration.Store(generation)
@@ -35,41 +43,31 @@ func (runtime *serverVNetRuntime) applyConfiguration(configuration config.Virtua
 		runtime.device = nil
 		runtime.userspaceTCP = nil
 	}
-	if runtime.router != nil {
-		for _, node := range previous.Nodes {
-			replacement, exists := config.VNetNode(configuration, node.ClientID)
-			if networkChanged || !exists || replacement.IP != node.IP {
-				runtime.router.RemoveClient(node.ClientID)
-			}
-		}
-		// Publish the relay policy before any potentially blocking peer notices.
-		_ = runtime.router.ApplyPolicy(configuration)
-	}
 	sessions := runtime.sessionSnapshotsLocked()
+	changed := sessions[:0]
 	for _, session := range sessions {
 		if vnetAssignmentChanged(previous, configuration, session.clientID) {
 			current := runtime.sessions[session.clientID]
-			current.poolGeneration = 0
-			current.channelsOffered = false
+			current.retireAssignment()
 			runtime.sessions[session.clientID] = current
+			changed = append(changed, session)
 		}
 	}
+	// Retire direct and relay authority together, before any blocking resource cleanup.
+	runtime.revokePeersLocked("", "configuration_changed")
+	peerListenAddress := runtime.peerListenAddress
 	runtime.mutex.Unlock()
-	// Invalidate every local pool before attempting any control-plane delivery.
-	for _, session := range sessions {
-		if vnetAssignmentChanged(previous, configuration, session.clientID) {
-			runtime.broker.Remove(session.clientID, session.sessionID)
-		}
+	for _, session := range changed {
+		runtime.broker.Remove(session.clientID, session.sessionID)
 	}
 	if previous.Enabled && !configuration.Enabled {
 		runtime.stopPeerCoordinator()
 	}
 	if !previous.Enabled && configuration.Enabled {
-		if err := runtime.startPeerCoordinator(runtime.peerListenAddress); err != nil {
+		if err := runtime.startPeerCoordinator(peerListenAddress); err != nil {
 			runtime.logger.Warn("VNet P2P UDP port is unavailable; relay remains active", err)
 		}
 	}
-	runtime.revokeAllPeers("configuration_changed")
 	if device != nil && (!configuration.Enabled || networkChanged) && !canMigrateDevice {
 		_ = device.Close()
 	}
@@ -77,9 +75,9 @@ func (runtime *serverVNetRuntime) applyConfiguration(configuration config.Virtua
 		_ = userspaceTCP.Close()
 	}
 	var notifications sync.WaitGroup
-	for _, session := range sessions {
+	for _, session := range changed {
 		notifications.Go(func() {
-			runtime.updateSessionConfiguration(session, previous, configuration, generation, networkChanged)
+			runtime.updateSessionConfiguration(session, previous, configuration, generation)
 		})
 	}
 	notifications.Wait()
@@ -107,19 +105,18 @@ func (runtime *serverVNetRuntime) updateSessionConfiguration(
 	session serverVNetSessionSnapshot,
 	previous, configuration config.VirtualNetworkConfig,
 	generation uint64,
-	networkChanged bool,
 ) {
 	clientID := session.clientID
 	unlock := runtime.lockSession(clientID, session.sessionID)
 	defer unlock()
-	oldNode, oldExists := config.VNetNode(previous, clientID)
-	newNode, newExists := config.VNetNode(configuration, clientID)
-	assignmentChanged := previous.Enabled != configuration.Enabled ||
-		previous.PacketChannels != configuration.PacketChannels || networkChanged ||
-		oldExists != newExists || oldNode.IP != newNode.IP
-	if !assignmentChanged {
+	runtime.mutex.RLock()
+	current := runtime.sessions[clientID]
+	runtime.mutex.RUnlock()
+	if current.sessionID != session.sessionID {
 		return
 	}
+	oldNode, oldExists := config.VNetNode(previous, clientID)
+	newNode, newExists := config.VNetNode(configuration, clientID)
 	reason := protocol.VNetDeactivatePolicyChanged
 	if previous.Enabled && !configuration.Enabled {
 		reason = protocol.VNetDeactivateDisabled
@@ -134,17 +131,8 @@ func (runtime *serverVNetRuntime) updateSessionConfiguration(
 			return
 		}
 	}
-	runtime.mutex.Lock()
-	current := runtime.sessions[clientID]
-	if current.sessionID == session.sessionID {
-		current.poolGeneration = 0
-		runtime.sessions[clientID] = current
-	}
-	runtime.mutex.Unlock()
+	// A Ready handler already in progress at publication may have prepared tickets.
 	runtime.broker.Remove(clientID, session.sessionID)
-	if !newExists && runtime.router != nil {
-		runtime.router.RemoveClient(clientID)
-	}
 	if newExists {
 		if err := runtime.assignLocked(clientID, session.sessionID); err != nil {
 			_ = session.writer.Close()

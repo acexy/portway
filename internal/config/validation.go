@@ -151,7 +151,7 @@ func validateClientTransport(configuration ClientTransportConfig) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("transport.type must be tcp or quic, got %q", configuration.Type)
+		return errors.New("transport.type must be tcp or quic")
 	}
 }
 
@@ -174,7 +174,7 @@ func validateServerTransport(configuration ServerTransportConfig) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("transport.type must be tcp or quic, got %q", configuration.Type)
+		return errors.New("transport.type must be tcp or quic")
 	}
 }
 
@@ -183,10 +183,7 @@ func validateLogLevel(logLevel LogLevel) error {
 	case LogLevelTrace, LogLevelDebug, LogLevelInfo, LogLevelWarn, LogLevelError:
 		return nil
 	default:
-		return fmt.Errorf(
-			"log_level must be trace, debug, info, warn, or error, got %q",
-			logLevel,
-		)
+		return errors.New("log_level must be trace, debug, info, warn, or error")
 	}
 }
 
@@ -220,15 +217,10 @@ func validateToken(token string) error {
 	return nil
 }
 
-// ValidateManagedProxies validates a complete server-owned client proxy set.
-func ValidateManagedProxies(proxies []ProxyConfig) error {
-	return validateProxies(proxies, "configuration.proxies")
-}
-
 // ValidateManagedConfiguration applies the same constraints at file load and
 // when a client accepts a server-owned configuration.
 func ValidateManagedConfiguration(configuration ManagedConfiguration) error {
-	if err := ValidateManagedProxies(configuration.Proxies); err != nil {
+	if err := validateProxies(configuration.Proxies, "configuration.proxies"); err != nil {
 		return err
 	}
 	if err := validateForwards(configuration.Forwards, "configuration.forwards"); err != nil {
@@ -289,6 +281,11 @@ func validatePublicSchemeListener(
 	return nil
 }
 
+type proxyPortKey struct {
+	proxyType protocol.ProxyType
+	port      uint16
+}
+
 func validateProxies(proxies []ProxyConfig, field string) error {
 	if len(proxies) > hardMaxBindingsPerClient {
 		return fmt.Errorf(
@@ -298,8 +295,7 @@ func validateProxies(proxies []ProxyConfig, field string) error {
 		)
 	}
 	names := make(map[string]struct{}, len(proxies))
-	tcpPorts := make(map[uint16]struct{})
-	udpPorts := make(map[uint16]struct{})
+	ports := make(map[proxyPortKey]struct{})
 	httpDomains := make(map[string]struct{})
 	for index, proxy := range proxies {
 		if err := ValidateResourceName(proxy.Name); err != nil {
@@ -310,32 +306,16 @@ func validateProxies(proxies []ProxyConfig, field string) error {
 		}
 		names[proxy.Name] = struct{}{}
 		switch proxy.Type {
-		case protocol.ProxyTypeTCP:
+		case protocol.ProxyTypeTCP, protocol.ProxyTypeUDP:
 			if proxy.Public.Port == 0 || proxy.Public.Domain != "" ||
 				len(proxy.Public.Schemes) != 0 {
 				return fmt.Errorf("%s[%d] has invalid %s fields", field, index, proxy.Type)
 			}
-			if _, duplicate := tcpPorts[proxy.Public.Port]; duplicate {
-				return fmt.Errorf(
-					"%s[%d].public.port is duplicated for tcp",
-					field,
-					index,
-				)
+			key := proxyPortKey{proxyType: proxy.Type, port: proxy.Public.Port}
+			if _, duplicate := ports[key]; duplicate {
+				return fmt.Errorf("%s[%d].public.port is duplicated for %s", field, index, proxy.Type)
 			}
-			tcpPorts[proxy.Public.Port] = struct{}{}
-		case protocol.ProxyTypeUDP:
-			if proxy.Public.Port == 0 || proxy.Public.Domain != "" ||
-				len(proxy.Public.Schemes) != 0 {
-				return fmt.Errorf("%s[%d] has invalid %s fields", field, index, proxy.Type)
-			}
-			if _, duplicate := udpPorts[proxy.Public.Port]; duplicate {
-				return fmt.Errorf(
-					"%s[%d].public.port is duplicated for udp",
-					field,
-					index,
-				)
-			}
-			udpPorts[proxy.Public.Port] = struct{}{}
+			ports[key] = struct{}{}
 		case protocol.ProxyTypeHTTP:
 			if proxy.Public.Port != 0 {
 				return fmt.Errorf("%s[%d].public.port is not allowed for http", field, index)
@@ -349,11 +329,8 @@ func validateProxies(proxies []ProxyConfig, field string) error {
 				}
 				proxies[index].Public.Schemes = proxy.Public.Schemes
 			}
-			if err := validateHTTPPublicSchemes(
-				proxy.Public.Schemes,
-				fmt.Sprintf("%s[%d].public.schemes", field, index),
-			); err != nil {
-				return err
+			if err := protocol.ValidateHTTPPublicSchemes(proxy.Public.Schemes); err != nil {
+				return fmt.Errorf("%s[%d].public.schemes: %w", field, index, err)
 			}
 			if _, duplicate := httpDomains[proxy.Public.Domain]; duplicate {
 				return fmt.Errorf(
@@ -374,28 +351,6 @@ func validateProxies(proxies []ProxyConfig, field string) error {
 		if proxy.Local.Port == 0 {
 			return fmt.Errorf("%s[%d].local.port must be between 1 and 65535", field, index)
 		}
-	}
-	return nil
-}
-
-func validateHTTPPublicSchemes(
-	schemes []protocol.HTTPPublicScheme,
-	field string,
-) error {
-	if len(schemes) == 0 {
-		return fmt.Errorf("%s must not be empty for http", field)
-	}
-	seen := make(map[protocol.HTTPPublicScheme]struct{}, len(schemes))
-	for index, scheme := range schemes {
-		switch scheme {
-		case protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS:
-		default:
-			return fmt.Errorf("%s[%d] must be http or https", field, index)
-		}
-		if _, duplicate := seen[scheme]; duplicate {
-			return fmt.Errorf("%s contains duplicate scheme %q", field, scheme)
-		}
-		seen[scheme] = struct{}{}
 	}
 	return nil
 }

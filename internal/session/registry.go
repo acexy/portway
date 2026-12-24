@@ -25,12 +25,11 @@ type clientRecord struct {
 	authentication        authentication.Context
 }
 
-// ExpiredClient identifies a session whose recovery window elapsed.
+// ExpiredClient transfers cleanup to the owner after expiry or revocation.
 type ExpiredClient struct {
-	ClientID       string
-	SessionID      string
-	Connection     net.Conn
-	Authentication authentication.Context
+	ClientID   string
+	SessionID  string
+	Connection net.Conn
 }
 
 // Client identifies one current client session.
@@ -231,37 +230,21 @@ func (registry *Registry) Activate(clientID string, sessionID string, now time.T
 	return true
 }
 
-// RevokeAuthentication removes sessions authenticated by the specified records.
-func (registry *Registry) RevokeAuthentication(
-	contexts []authentication.Context,
-) []ExpiredClient {
+// RevokeStale revalidates individual identities against the published snapshot.
+// A shared credential can remain current while one of its client IDs is reserved.
+func (registry *Registry) RevokeStale(current *authentication.Snapshot) []ExpiredClient {
 	registry.mutex.Lock()
 	defer registry.mutex.Unlock()
 
-	type revokedRecord struct {
-		credentialID [32]byte
-		generation   uint64
-	}
-	revokedCredentials := make(map[revokedRecord]struct{}, len(contexts))
-	for _, context := range contexts {
-		revokedCredentials[revokedRecord{
-			credentialID: context.CredentialID,
-			generation:   context.Generation,
-		}] = struct{}{}
-	}
-	revoked := make([]ExpiredClient, 0)
+	var revoked []ExpiredClient
 	for clientID, record := range registry.clients {
-		if _, exists := revokedCredentials[revokedRecord{
-			credentialID: record.authentication.CredentialID,
-			generation:   record.authentication.Generation,
-		}]; !exists {
+		if current.AuthorizesClient(record.authentication, clientID) {
 			continue
 		}
 		revoked = append(revoked, ExpiredClient{
-			ClientID:       clientID,
-			SessionID:      record.sessionID,
-			Connection:     record.connection,
-			Authentication: record.authentication,
+			ClientID:   clientID,
+			SessionID:  record.sessionID,
+			Connection: record.connection,
 		})
 		delete(registry.clients, clientID)
 	}
@@ -296,11 +279,18 @@ func (registry *Registry) Heartbeat(
 
 // Active reports whether the specified Session is currently active.
 func (registry *Registry) Active(clientID string, sessionID string) bool {
+	return registry.ActiveForStream(clientID, sessionID, nil)
+}
+
+// ActiveForStream also checks the server-owned control stream when the data
+// stream belongs to a multiplexed connection.
+func (registry *Registry) ActiveForStream(clientID, sessionID string, parentControl net.Conn) bool {
 	registry.mutex.Lock()
 	defer registry.mutex.Unlock()
 
 	record, exists := registry.clients[clientID]
-	return exists && record.sessionID == sessionID && record.state == stateActive
+	return exists && record.sessionID == sessionID && record.state == stateActive &&
+		(parentControl == nil || record.connection == parentControl)
 }
 
 func (registry *Registry) Disconnect(clientID string, sessionID string, now time.Time) {
@@ -349,10 +339,9 @@ func (registry *Registry) Sweep(
 		if !record.suspendedAt.IsZero() && now.Sub(record.suspendedAt) >= RecoveryWindow {
 			delete(registry.clients, clientID)
 			expiredClients = append(expiredClients, ExpiredClient{
-				ClientID:       clientID,
-				SessionID:      record.sessionID,
-				Connection:     record.connection,
-				Authentication: record.authentication,
+				ClientID:   clientID,
+				SessionID:  record.sessionID,
+				Connection: record.connection,
 			})
 		}
 	}

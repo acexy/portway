@@ -60,6 +60,10 @@ func TestPendingManagedConfigurationActivationTransfersOwnership(t *testing.T) {
 		t.Fatal(err)
 	}
 	preparation.Digest = digest
+	if _, err := session.prepareManagedConfiguration(t.Context(), preparation); !transport.IsPermanent(err) {
+		t.Fatalf("unnegotiated managed Proxy was accepted: %v", err)
+	}
+	session.hello.Capabilities = []protocol.Capability{protocol.CapabilityTCP}
 	pending, err := session.prepareManagedConfiguration(t.Context(), preparation)
 	if err != nil {
 		t.Fatal(err)

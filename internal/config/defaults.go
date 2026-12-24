@@ -76,23 +76,21 @@ func DefaultServer() ServerConfig {
 	}
 }
 
-// EnsureServerToken generates a token when token mode has no configured value.
-func EnsureServerToken(configuration *ServerConfig) (string, bool, error) {
-	if configuration.Authentication.SharedToken != nil {
-		if *configuration.Authentication.SharedToken != "" {
-			return *configuration.Authentication.SharedToken, false, nil
-		}
-		token, err := GenerateToken()
-		if err != nil {
-			return "", false, err
-		}
-		configuration.Authentication.SharedToken = &token
-		configuration.SharedTokenGenerated = true
-		return token, true, nil
+// NeedsGeneratedSharedToken distinguishes an empty entry from disabled Shared authentication.
+func (authentication ServerAuthenticationConfig) NeedsGeneratedSharedToken() bool {
+	if authentication.SharedToken != nil {
+		return *authentication.SharedToken == ""
 	}
-	if configuration.Authentication.GovernedClientsPath != "" ||
-		configuration.Authentication.ManagedClientsPath != "" {
-		return "", false, nil
+	return authentication.GovernedClientsPath == "" && authentication.ManagedClientsPath == ""
+}
+
+// EnsureServerToken resolves the effective Shared credential once at startup.
+func EnsureServerToken(configuration *ServerConfig) (string, bool, error) {
+	if !configuration.Authentication.NeedsGeneratedSharedToken() {
+		if configuration.Authentication.SharedToken == nil {
+			return "", false, nil
+		}
+		return *configuration.Authentication.SharedToken, false, nil
 	}
 
 	token, err := GenerateToken()

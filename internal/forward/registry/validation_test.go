@@ -18,6 +18,9 @@ func TestForwardValidationEnforcesWireBoundary(t *testing.T) {
 		{"invalid_name", func(d *protocol.ForwardDeclaration) { d.Name = "bad\x00name" }},
 		{"hostname", func(d *protocol.ForwardDeclaration) { d.TargetIP = "localhost" }},
 		{"noncanonical_ip", func(d *protocol.ForwardDeclaration) { d.TargetIP = "0:0:0:0:0:0:0:1" }},
+		{"mapped_ipv4", func(d *protocol.ForwardDeclaration) { d.TargetIP = "::ffff:127.0.0.1" }},
+		{"unspecified", func(d *protocol.ForwardDeclaration) { d.TargetIP = "0.0.0.0" }},
+		{"scoped_ipv6", func(d *protocol.ForwardDeclaration) { d.TargetIP = "fe80::1%eth0" }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			registry := newSessionRegistry(t)

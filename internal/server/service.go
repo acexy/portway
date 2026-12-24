@@ -26,7 +26,7 @@ import (
 	"github.com/acexy/portway/internal/vnet/system"
 )
 
-var errProxyRegistrationRejected = errors.New("proxy registration rejected")
+var errConfigurationRejected = errors.New("configuration registration rejected")
 
 type restartRequiredError struct {
 	field string
@@ -149,7 +149,7 @@ func (s *Service) Run(ctx context.Context) error {
 	); err != nil {
 		return fmt.Errorf("configure managed reservations: %w", err)
 	}
-	publicAdmission := &publicHTTPAdmission{limit: maxPublicHTTPConnections, connections: make(map[*publicHTTPConnection]struct{})}
+	publicAdmission := newHTTPAdmission(maxPublicHTTPConnections)
 	defer publicAdmission.close()
 	for _, scheme := range []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS} {
 		server, listener, err := s.listenPublicHTTP(sessionContext, configuration, sourceFilter, publicAdmission, scheme)
@@ -160,7 +160,7 @@ func (s *Service) Run(ctx context.Context) error {
 			continue
 		}
 		sessions.Go(func() { s.serveHTTP(server, listener, listenerErrors) })
-		defer shutdownHTTP(server, configuration.Proxies.HTTP.GracefulShutdownTimeout)
+		defer s.shutdownHTTP(server, configuration.Proxies.HTTP.GracefulShutdownTimeout)
 		if scheme == protocol.HTTPPublicSchemeHTTPS {
 			sessions.Go(func() { s.watchHTTPSCertificate(sessionContext) })
 		}
@@ -184,13 +184,20 @@ func (s *Service) Run(ctx context.Context) error {
 				listenError,
 			)
 		}
+		operationsAdmission := newHTTPAdmission(maxOperationsConnections)
+		defer operationsAdmission.close()
 		operationsServer := &http.Server{
-			Handler:           s.operationsHandler(),
-			ReadHeaderTimeout: operationsReadHeaderTimeout,
-			MaxHeaderBytes:    operationsMaxHeaderBytes,
+			Handler:        s.operationsHandler(),
+			BaseContext:    httpBaseContext(sessionContext),
+			ReadTimeout:    operationsIOTimeout,
+			WriteTimeout:   operationsIOTimeout,
+			IdleTimeout:    operationsIOTimeout,
+			MaxHeaderBytes: operationsMaxHeaderBytes,
 		}
-		sessions.Go(func() { s.serveHTTP(operationsServer, operationsListener, listenerErrors) })
-		defer shutdownHTTP(operationsServer, operationsShutdownTimeout)
+		sessions.Go(func() {
+			s.serveHTTP(operationsServer, operationsAdmission.wrap(operationsListener, nil), listenerErrors)
+		})
+		defer s.shutdownHTTP(operationsServer, operationsShutdownTimeout)
 	}
 	s.logServerStarted(configuration)
 	defer s.logger.InfoWithField("server stopped", "event", "server_stopped")
@@ -212,18 +219,13 @@ func (s *Service) logServerStarted(configuration config.ServerConfig) {
 		fields["https_listen_address"] = configuration.Proxies.HTTPS.ListenAddress
 	}
 	s.logger.InfoWithFields("server started", fields)
-
 }
 
 func (s *Service) startVNet(sessionContext context.Context, configuration config.ServerConfig) {
 	var err error
 	var vnetDevice system.Device
 	if configuration.VirtualNetwork.Enabled {
-		vnetDevice, err = system.PrepareNetwork(system.NetworkSpec{
-			Role: system.NetworkRoleServer, CIDR: configuration.VirtualNetwork.CIDR,
-			LocalIP: configuration.VirtualNetwork.ServerIP, ServerIP: configuration.VirtualNetwork.ServerIP,
-			MTU: vnetMTU, OwnerUID: -1,
-		})
+		vnetDevice, err = system.PrepareNetwork(serverNetworkSpec(configuration.VirtualNetwork))
 		if err != nil {
 			s.logger.WithComponent("vnet").Warn("VNet device is not ready; VNet remains installation required", err)
 		}
@@ -240,7 +242,6 @@ func (s *Service) startVNet(sessionContext context.Context, configuration config
 			s.logger.WithComponent("vnet").Warn("VNet P2P UDP port is unavailable; relay remains active", err)
 		}
 	}
-
 }
 
 func (s *Service) acceptConnections(ctx context.Context, sessions *sync.WaitGroup, listenerErrors <-chan error) error {

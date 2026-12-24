@@ -17,18 +17,23 @@ func TestSnapshotResolvesUniqueTokenContext(t *testing.T) {
 		t.Fatal("authentication record was not resolved")
 	}
 	if record.Context.Mode != ModeGoverned || record.Context.ClientID != "customer-a" {
-		t.Fatalf("unexpected authentication context: %+v", record.Context)
+		t.Fatal("unexpected authentication context")
+	}
+	if !snapshot.AuthorizesClient(record.Context, "customer-a") || snapshot.AuthorizesClient(record.Context, "customer-b") {
+		t.Fatal("dedicated credential did not bind its exact client ID")
 	}
 }
 
-func TestSnapshotRejectsDuplicateToken(t *testing.T) {
+func TestSnapshotRejectsDuplicateCredentialsOrClientIDs(t *testing.T) {
 	token := "duplicate-token-with-at-least-32-random-bytes"
-	_, err := NewSnapshot([]Record{
-		{Context: Context{Mode: ModeGoverned, ClientID: "a"}, Token: token},
+	first := Record{Context: Context{Mode: ModeGoverned, ClientID: "a"}, Token: token}
+	for _, conflicting := range []Record{
 		{Context: Context{Mode: ModeManaged, ClientID: "b"}, Token: token},
-	})
-	if err == nil {
-		t.Fatal("duplicate Token was accepted")
+		{Context: Context{Mode: ModeManaged, ClientID: "a"}, Token: token + "-other"},
+	} {
+		if _, err := NewSnapshot([]Record{first, conflicting}); err == nil {
+			t.Fatal("ambiguous identity was accepted")
+		}
 	}
 }
 
@@ -48,32 +53,18 @@ func TestStorePreservesAndRotatesPerRecordGeneration(t *testing.T) {
 		t.Fatal("initial record generation was not assigned")
 	}
 
-	unchanged, err := NewSnapshot([]Record{{
-		Context: Context{Mode: ModeGoverned, ClientID: "customer-a"},
-		Token:   token,
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.Replace(unchanged)
+	store.ReplaceRevoking(initial, nil)
 	second, _ := store.Resolve(selector[:])
 	if second.Context.Generation != first.Context.Generation {
 		t.Fatal("unchanged record generation was rotated")
 	}
 
-	rotated, err := NewSnapshot([]Record{{
-		Context: Context{Mode: ModeGoverned, ClientID: "customer-a"},
-		Token:   token,
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.ReplaceRevoking(rotated, []Context{first.Context})
+	store.ReplaceRevoking(initial, []Context{first.Context})
 	third, _ := store.Resolve(selector[:])
 	if third.Context.Generation == first.Context.Generation {
 		t.Fatal("revoked record generation was not rotated")
 	}
-	if store.IsCurrent(first.Context) {
+	if store.IsCurrent(first.Context) || store.Load().AuthorizesClient(first.Context, "customer-a") {
 		t.Fatal("revoked authentication context remained current")
 	}
 	if !store.IsCurrent(third.Context) {

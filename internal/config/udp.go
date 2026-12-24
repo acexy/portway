@@ -3,13 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 )
 
 // EffectiveForwardUDPConfig supplies defaults for programmatic Forward configurations.
 func EffectiveForwardUDPConfig(configuration ForwardServerConfig) UDPConfig {
-	if reflect.DeepEqual(configuration.UDP, UDPConfig{}) {
+	if configuration.UDP == (UDPConfig{}) {
 		return DefaultUDPConfig()
 	}
 	return configuration.UDP

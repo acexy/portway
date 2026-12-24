@@ -51,6 +51,7 @@ type Destination struct {
 // Queued packets retain only the two generations they depend on. The router
 // owner only revokes a generation once. A reconnect always gets a new one.
 type nodeGeneration struct {
+	online  bool // protected by Router.mutex
 	revoked atomic.Bool
 }
 
@@ -63,6 +64,7 @@ type endpointPolicy struct {
 
 type routingPolicy struct {
 	enabled        bool
+	cidr           string
 	serverIP       netip.Addr
 	packetChannels uint8
 	byIP           map[netip.Addr]endpointPolicy
@@ -127,13 +129,25 @@ func (router *Router) ApplyPolicy(configuration config.VirtualNetworkConfig) err
 	}
 	router.mutex.Lock()
 	previous := router.policy
+	networkChanged := previous.cidr != policy.cidr || previous.serverIP != policy.serverIP
+	if previous.enabled && policy.enabled && !networkChanged {
+		for address, node := range policy.byIP {
+			if prior, exists := previous.byIP[address]; exists && prior.clientID == node.clientID {
+				node.generation.online = prior.generation.online
+			}
+		}
+	}
 	router.policy = policy
 	router.policyGeneration.Add(1)
 	for key, state := range router.flows {
+		if !policy.enabled || networkChanged {
+			router.removeFlowLocked(key)
+			continue
+		}
 		firstIP, secondIP := netip.AddrFrom4(key.FirstIP), netip.AddrFrom4(key.SecondIP)
 		first, firstExists := policy.byIP[firstIP]
 		second, secondExists := policy.byIP[secondIP]
-		if !policy.enabled || !firstExists || !secondExists ||
+		if !firstExists || !secondExists ||
 			first.clientID != previous.byIP[firstIP].clientID || second.clientID != previous.byIP[secondIP].clientID ||
 			!policy.serviceAllowed(state.serviceIP, state.protocol, state.servicePort) {
 			router.removeFlowLocked(key)
@@ -141,6 +155,16 @@ func (router *Router) ApplyPolicy(configuration config.VirtualNetworkConfig) err
 	}
 	router.mutex.Unlock()
 	return nil
+}
+
+// ActivateClient marks the first complete pool of an authenticated session.
+// A pool rebuild alone preserves the session's flow authority.
+func (router *Router) ActivateClient(clientID string) {
+	router.mutex.Lock()
+	defer router.mutex.Unlock()
+	if address, exists := router.policy.byClientID[clientID]; exists && router.policy.enabled {
+		router.policy.byIP[address].generation.online = true
+	}
 }
 
 // RemoveClient removes authorization state involving one disconnected client.
@@ -262,12 +286,12 @@ func (router *Router) route(clientID string, server bool, flow packetdata.Flow, 
 		router.policyRejected++
 		return Destination{}, ErrSourceRejected
 	}
-	if !router.policy.enabled {
+	if !router.policy.enabled || !router.policy.byIP[flow.SourceIP].generation.online {
 		router.policyRejected++
 		return Destination{}, ErrFlowRejected
 	}
 	target, exists := router.policy.byIP[flow.DestinationIP]
-	if !exists {
+	if !exists || !target.generation.online || flow.DestinationIP == flow.SourceIP {
 		router.policyRejected++
 		return Destination{}, ErrTargetUnavailable
 	}
@@ -424,6 +448,7 @@ func buildRoutingPolicy(configuration config.VirtualNetworkConfig) (routingPolic
 	}
 	policy := routingPolicy{
 		enabled:        configuration.Enabled,
+		cidr:           configuration.CIDR,
 		serverIP:       serverIP,
 		packetChannels: uint8(configuration.PacketChannels),
 		byIP:           make(map[netip.Addr]endpointPolicy, len(configuration.Nodes)+1),
@@ -450,7 +475,7 @@ func buildRoutingPolicy(configuration config.VirtualNetworkConfig) (routingPolic
 func newEndpointPolicy(clientID string, ports config.VNetPortPermissions) endpointPolicy {
 	return endpointPolicy{
 		clientID:   clientID,
-		generation: &nodeGeneration{},
+		generation: &nodeGeneration{online: clientID == ""},
 		tcp:        append([]config.PortRange(nil), ports.TCP.PortRanges...),
 		udp:        append([]config.PortRange(nil), ports.UDP.PortRanges...),
 	}

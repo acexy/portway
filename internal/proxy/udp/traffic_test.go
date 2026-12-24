@@ -2,9 +2,11 @@ package udp
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 	"time"
 
@@ -88,6 +90,7 @@ func TestEndpointTrafficCountsAdmissionQueueAndExpiry(t *testing.T) {
 	current.closeIfIdle(time.Now().Add(time.Hour))
 	current.closeIfIdle(time.Now().Add(time.Hour))
 	current.recordWriteTimeout(context.Canceled)
+	current.recordWriteTimeout(errors.Join(os.ErrDeadlineExceeded, context.Canceled))
 	current.recordWriteTimeout(context.DeadlineExceeded)
 	fields, active := endpoint.traffic.drain()
 	if !active {

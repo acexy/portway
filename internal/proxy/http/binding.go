@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net"
 	stdhttp "net/http"
 	"net/http/httputil"
@@ -30,7 +31,12 @@ type RequestResult struct {
 	Err        error
 }
 
-type requestResultContextKey struct{}
+type requestStateKey struct{}
+
+type requestState struct {
+	lifetime context.Context
+	result   RequestResult
+}
 
 type statusResponseWriter struct {
 	stdhttp.ResponseWriter
@@ -67,9 +73,10 @@ func (writer *statusResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error
 // Binding owns one HTTP reverse proxy, its connection pool, and local limits.
 type Binding struct {
 	bindingID           string
-	domain              string
 	context             context.Context
 	cancel              context.CancelFunc
+	requests            context.Context
+	cancelRequests      context.CancelFunc
 	broker              *link.Broker
 	connectionLimiter   *ConnectionLimiter
 	unregisterPool      func()
@@ -97,11 +104,13 @@ func NewBinding(
 	resolve TargetResolver,
 ) *Binding {
 	ctx, cancel := context.WithCancel(parent)
+	requests, cancelRequests := context.WithCancel(ctx)
 	binding := &Binding{
 		bindingID:           bindingID,
-		domain:              domain,
 		context:             ctx,
 		cancel:              cancel,
+		requests:            requests,
+		cancelRequests:      cancelRequests,
 		broker:              broker,
 		connectionLimiter:   connectionLimiter,
 		resolve:             resolve,
@@ -112,6 +121,7 @@ func NewBinding(
 	protocols.SetHTTP1(true)
 	binding.transport = &stdhttp.Transport{
 		Protocols:              protocols,
+		DisableCompression:     true,
 		MaxIdleConns:           configuration.MaxIdleConnections,
 		MaxIdleConnsPerHost:    configuration.MaxIdleConnectionsPerDomain,
 		MaxResponseHeaderBytes: int64(configuration.MaxHeaderBytes),
@@ -131,6 +141,8 @@ func NewBinding(
 		return newIdleTimeoutConnection(connection, configuration.UpgradeIdleTimeout), nil
 	}
 	binding.proxy = &httputil.ReverseProxy{
+		// Raw upstream errors can include header values. Registry logs failure categories.
+		ErrorLog:   log.New(io.Discard, "", 0),
 		BufferPool: connectionLimiter.responseBuffers,
 		Transport: routingTransport{
 			regular: connectionLimiter.track(binding.transport, clientID),
@@ -140,10 +152,7 @@ func NewBinding(
 			// Incoming trailers are populated only when Body reaches EOF. Clone's
 			// initial snapshot would lose their values before the upstream sends them.
 			request.Out.Trailer = request.In.Trailer
-			request.Out.Header.Del("Forwarded")
-			request.Out.Header.Del("X-Forwarded-For")
-			request.Out.Header.Del("X-Forwarded-Host")
-			request.Out.Header.Del("X-Forwarded-Proto")
+			// ReverseProxy strips untrusted forwarding headers before Rewrite.
 			request.SetXForwarded()
 			if addresses := ipfilter.HTTPSourceAddresses(request.In); len(addresses) > 0 {
 				parts := make([]string, len(addresses))
@@ -158,34 +167,39 @@ func NewBinding(
 		},
 		ErrorHandler: func(writer stdhttp.ResponseWriter, request *stdhttp.Request, err error) {
 			status := stdhttp.StatusBadGateway
-			message := "Bad Gateway"
 			var networkError net.Error
 			var maximumBytesError *stdhttp.MaxBytesError
 			if errors.Is(err, errConnectionCapacity) || errors.Is(err, link.ErrCapacityReached) {
 				status = stdhttp.StatusServiceUnavailable
-				message = "Service Unavailable"
 			} else if errors.Is(context.Cause(request.Context()), errRequestBodyTimeout) {
 				status = stdhttp.StatusRequestTimeout
-				message = "Request Timeout"
 			} else if errors.As(err, &maximumBytesError) {
 				status = stdhttp.StatusRequestEntityTooLarge
-				message = "Request Entity Too Large"
 			} else if errors.Is(err, context.DeadlineExceeded) ||
 				(errors.As(err, &networkError) && networkError.Timeout()) {
 				status = stdhttp.StatusGatewayTimeout
-				message = "Gateway Timeout"
 			}
-			if result, ok := request.Context().Value(requestResultContextKey{}).(*RequestResult); ok {
-				result.ErrorCode = httpProxyErrorCode(status)
-				result.Err = err
+			if state, ok := request.Context().Value(requestStateKey{}).(*requestState); ok {
+				state.result.ErrorCode = httpProxyErrorCode(status)
+				state.result.Err = err
 			}
-			stdhttp.Error(writer, message, status)
+			WriteError(writer, request, status)
 		},
 	}
 	return binding
 }
 
 func (binding *Binding) dialContext(ctx context.Context, _, _ string) (net.Conn, error) {
+	// Transport may detach a dial for reuse. A pending Link still consumes
+	// scarce session capacity, so only an established connection may outlive
+	// its original request.
+	if state, ok := ctx.Value(requestStateKey{}).(*requestState); ok {
+		dialContext, cancel := context.WithCancel(state.lifetime)
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		ctx = dialContext
+	}
 	target, err := binding.resolve()
 	if err != nil {
 		return nil, err
@@ -202,13 +216,20 @@ func (binding *Binding) dialContext(ctx context.Context, _, _ string) (net.Conn,
 	return &limitedConnection{Conn: connection, release: release}, nil
 }
 
-// ID returns the immutable binding identifier.
-func (binding *Binding) ID() string {
-	return binding.bindingID
+// Suspend detaches the current requests under the registry admission lock.
+// Run the returned cleanup after unlocking, even if the session has resumed.
+func (binding *Binding) Suspend() func() {
+	binding.mutex.Lock()
+	cancel := binding.cancelRequests
+	binding.requests, binding.cancelRequests = context.WithCancel(binding.context)
+	binding.mutex.Unlock()
+	return func() {
+		cancel()
+		binding.closeIdleConnections()
+	}
 }
 
-// CloseIdleConnections closes pooled idle backend links.
-func (binding *Binding) CloseIdleConnections() {
+func (binding *Binding) closeIdleConnections() {
 	binding.transport.CloseIdleConnections()
 	binding.upgradeTransport.CloseIdleConnections()
 }
@@ -217,23 +238,22 @@ func (binding *Binding) CloseIdleConnections() {
 func (binding *Binding) Close() {
 	binding.cancel()
 	binding.unregisterPool()
-	binding.transport.CloseIdleConnections()
-	binding.upgradeTransport.CloseIdleConnections()
+	binding.closeIdleConnections()
 	binding.broker.CancelBinding(binding.bindingID)
 }
 
-// Acquire reserves this binding's request capacity.
+// Acquire reserves capacity and captures the current request lifetime.
 func (binding *Binding) Acquire(
 	upgrade bool,
 	http2 bool,
 	configuration config.HTTPConfig,
-) bool {
+) (context.Context, bool) {
 	binding.mutex.Lock()
 	defer binding.mutex.Unlock()
 	if binding.activeRequests >= configuration.MaxConcurrentRequestsPerDomain ||
 		(http2 && binding.activeHTTP2 >= configuration.MaxConcurrentHTTP2Streams) ||
 		(upgrade && binding.activeUpgrades >= configuration.MaxUpgradeConnectionsPerDomain) {
-		return false
+		return nil, false
 	}
 	binding.activeRequests++
 	if upgrade {
@@ -242,7 +262,7 @@ func (binding *Binding) Acquire(
 	if http2 {
 		binding.activeHTTP2++
 	}
-	return true
+	return binding.requests, true
 }
 
 // Release returns capacity reserved by Acquire.
@@ -260,27 +280,46 @@ func (binding *Binding) Release(upgrade bool, http2 bool) {
 
 // ServeHTTP forwards one request and binds its cancellation to this runtime.
 func (binding *Binding) ServeHTTP(writer stdhttp.ResponseWriter, request *stdhttp.Request) {
-	binding.ServeHTTPResult(writer, request)
+	binding.mutex.Lock()
+	requests := binding.requests
+	binding.mutex.Unlock()
+	binding.ServeHTTPResult(requests, writer, request)
 }
 
 // ServeHTTPResult forwards one request and reports failures generated by Portway.
 func (binding *Binding) ServeHTTPResult(
+	requests context.Context,
 	writer stdhttp.ResponseWriter,
 	request *stdhttp.Request,
 ) RequestResult {
-	result := RequestResult{}
+	var state requestState
 	statusWriter := &statusResponseWriter{ResponseWriter: writer}
 	if binding.maxRequestBodyBytes > 0 && request.ContentLength > binding.maxRequestBodyBytes {
-		result.ErrorCode = "request_body_too_large"
-		stdhttp.Error(statusWriter, "Request Entity Too Large", stdhttp.StatusRequestEntityTooLarge)
-		result.StatusCode = statusWriter.statusCode
-		return result
+		WriteError(statusWriter, request, stdhttp.StatusRequestEntityTooLarge)
+		return RequestResult{StatusCode: statusWriter.statusCode, ErrorCode: "request_body_too_large"}
 	}
 	requestContext, cancelRequest := context.WithCancelCause(request.Context())
-	stopBindingCancel := context.AfterFunc(binding.context, func() { cancelRequest(context.Canceled) })
-	defer stopBindingCancel()
 	defer cancelRequest(context.Canceled)
-	if request.Body != nil && request.Body != stdhttp.NoBody && request.ContentLength != 0 {
+	hasBody := hasRequestBody(request)
+	// Canceling the outbound request cannot interrupt blocked public I/O.
+	// Join before net/http reuses the ResponseWriter or connection.
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(requests, func() {
+		defer close(interrupted)
+		cancelRequest(context.Canceled)
+		controller := stdhttp.NewResponseController(writer)
+		now := time.Now()
+		_ = controller.SetWriteDeadline(now)
+		if hasBody {
+			_ = controller.SetReadDeadline(now)
+		}
+	})
+	defer func() {
+		if !stop() {
+			<-interrupted
+		}
+	}()
+	if hasBody {
 		if binding.maxRequestBodyBytes > 0 {
 			request.Body = stdhttp.MaxBytesReader(statusWriter, request.Body, binding.maxRequestBodyBytes)
 		}
@@ -295,13 +334,28 @@ func (binding *Binding) ServeHTTPResult(
 			request.Body = body
 		}
 	}
-	requestContext = context.WithValue(requestContext, requestResultContextKey{}, &result)
+	state.lifetime = requestContext
+	requestContext = context.WithValue(requestContext, requestStateKey{}, &state)
 	binding.proxy.ServeHTTP(statusWriter, request.WithContext(requestContext))
-	result.StatusCode = statusWriter.statusCode
-	if result.StatusCode == 0 {
-		result.StatusCode = stdhttp.StatusOK
+	state.result.StatusCode = statusWriter.statusCode
+	if state.result.StatusCode == 0 {
+		state.result.StatusCode = stdhttp.StatusOK
 	}
-	return result
+	return state.result
+}
+
+func hasRequestBody(request *stdhttp.Request) bool {
+	return request.Body != nil && request.Body != stdhttp.NoBody && request.ContentLength != 0
+}
+
+// WriteError prevents net/http from draining a stalled upload before sending
+// a proxy rejection. HTTP/2 already isolates the rejected stream.
+func WriteError(writer stdhttp.ResponseWriter, request *stdhttp.Request, status int) {
+	if request.ProtoMajor == 1 && hasRequestBody(request) {
+		writer.Header().Set("Connection", "close")
+		_ = stdhttp.NewResponseController(writer).SetReadDeadline(time.Now())
+	}
+	stdhttp.Error(writer, stdhttp.StatusText(status), status)
 }
 
 func httpProxyErrorCode(statusCode int) string {
@@ -373,12 +427,15 @@ func (body *timedRequestBody) stopTimer() {
 
 // IsUpgradeRequest reports whether a request asks for an HTTP/1.1 Upgrade.
 func IsUpgradeRequest(request *stdhttp.Request) bool {
-	if request.Header.Get("Upgrade") == "" {
-		return false
-	}
-	for _, value := range request.Header.Values("Connection") {
+	return request.Header.Get("Upgrade") != "" &&
+		HeaderContainsToken(request.Header.Values("Connection"), "upgrade")
+}
+
+// HeaderContainsToken matches a complete token in a comma-separated header list.
+func HeaderContainsToken(values []string, expected string) bool {
+	for _, value := range values {
 		for token := range strings.SplitSeq(value, ",") {
-			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+			if strings.EqualFold(strings.TrimSpace(token), expected) {
 				return true
 			}
 		}

@@ -317,7 +317,6 @@ func acquireWindowsNetworkLock() (windows.Handle, bool, error) {
 
 // The named object's existence is the ownership lease. Do not acquire thread
 // ownership: preparation and cleanup may run on different Go scheduler threads.
-// Existing handles, including those held by older clients, still report InUse.
 func acquireNamedWindowsNetworkLock(lockName string) (windows.Handle, bool, error) {
 	name, err := windows.UTF16PtrFromString(lockName)
 	if err != nil {

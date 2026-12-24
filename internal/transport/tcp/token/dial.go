@@ -23,8 +23,10 @@ func DialToken(ctx context.Context, address string, token string, role protocol.
 	stopContextClose := context.AfterFunc(ctx, func() {
 		rawConnection.Close()
 	})
-	defer stopContextClose()
 	secureConnection, err := clientTokenHandshake(ctx, rawConnection, token, role)
+	if !stopContextClose() {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		rawConnection.Close()
 		return nil, err
@@ -39,12 +41,15 @@ func AcceptToken(
 	credentials *authentication.Store,
 	allowedRoles ...protocol.Role,
 ) (transport.Stream, protocol.Role, authentication.Context, error) {
-	if credentials == nil {
-		return nil, protocol.RoleUnknown, authentication.Context{}, ErrAuthentication
-	}
-	secureConnection, role, authenticationContext, err := serverTokenHandshakeContext(
+	stopContextClose := context.AfterFunc(ctx, func() {
+		rawConnection.Close()
+	})
+	secureConnection, role, authenticationContext, err := serverTokenHandshake(
 		ctx, rawConnection, credentials, allowedRoles,
 	)
+	if !stopContextClose() {
+		return nil, protocol.RoleUnknown, authentication.Context{}, ctx.Err()
+	}
 	if err != nil {
 		return nil, protocol.RoleUnknown, authentication.Context{}, err
 	}

@@ -26,6 +26,7 @@ type Endpoint struct {
 	logger             *logging.Logger
 	connection         *net.UDPConn
 	responses          *ResponseWriter
+	responder          atomic.Pointer[Binding]
 	filter             *ipfilter.Filter
 	maxSize            int
 	mutex              sync.RWMutex
@@ -151,9 +152,10 @@ func (endpoint *Endpoint) summaryLoop() {
 	}
 }
 
-// WriteTo writes one response datagram to its public visitor.
-func (endpoint *Endpoint) WriteTo(ctx context.Context, payload []byte, destination netip.AddrPort, timeout time.Duration) error {
-	return endpoint.responses.Write(ctx, payload, destination, timeout)
+// SetResponder publishes one eligible binding, or nil when the primary is absent.
+// Writes admitted before a change may finish on the shared socket.
+func (endpoint *Endpoint) SetResponder(binding *Binding) {
+	endpoint.responder.Store(binding)
 }
 
 // Close stops the read loop and releases the UDP socket.

@@ -21,12 +21,10 @@ const (
 	ForwardErrorBindingInvalid   ForwardErrorCode = "forward_binding_invalid"
 )
 
-// ForwardError describes a Forward-specific declaration or offer failure.
+// ForwardError rejects a single offer. The offer already identifies the binding.
 type ForwardError struct {
-	Code        ForwardErrorCode `json:"code"`
-	Message     string           `json:"message"`
-	ForwardName string           `json:"forward_name,omitempty"`
-	Retryable   bool             `json:"retryable"`
+	Code    ForwardErrorCode `json:"code"`
+	Message string           `json:"message,omitempty"`
 }
 
 const (
@@ -114,13 +112,18 @@ type CancelForwardLink struct {
 	LinkID string `json:"link_id"`
 }
 
+// ForwardRevocationReason identifies the policy event that disabled a binding.
+type ForwardRevocationReason string
+
+const ForwardPolicyChanged ForwardRevocationReason = "policy_changed"
+
 // ForwardBindingRevoked deactivates one client-side Forward endpoint.
 type ForwardBindingRevoked struct {
-	Name       string      `json:"name"`
-	Type       ForwardType `json:"type"`
-	BindingID  string      `json:"binding_id"`
-	Generation uint64      `json:"generation"`
-	Reason     string      `json:"reason"`
+	Name       string                  `json:"name"`
+	Type       ForwardType             `json:"type"`
+	BindingID  string                  `json:"binding_id"`
+	Generation uint64                  `json:"generation"`
+	Reason     ForwardRevocationReason `json:"reason"`
 }
 
 // ForwardBindingActivated restores one client-side Forward endpoint.

@@ -2,10 +2,6 @@ package vnet
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -16,8 +12,6 @@ import (
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/protocol"
 )
-
-const vnetChannelTicketBytes = 32
 
 // PoolSpec binds a complete channel pool to one authenticated transport generation.
 type PoolSpec struct {
@@ -33,7 +27,7 @@ type PoolSpec struct {
 }
 
 type pendingChannel struct {
-	ticketDigest [sha256.Size]byte
+	ticketDigest authentication.TicketDigest
 	connection   net.Conn
 	ready        bool
 }
@@ -98,17 +92,17 @@ func (broker *PoolBroker) Prepare(spec PoolSpec, lifetime time.Duration) ([]prot
 	}
 	offers := make([]protocol.OpenVNetChannel, int(spec.ChannelCount))
 	for index := range pending.channels {
-		ticket := make([]byte, vnetChannelTicketBytes)
-		if _, err := rand.Read(ticket); err != nil {
+		ticket, digest, err := authentication.NewTicket()
+		if err != nil {
 			closePendingPool(pending)
 			return nil, fmt.Errorf("generate VNet channel ticket: %w", err)
 		}
-		pending.channels[index].ticketDigest = sha256.Sum256(ticket)
+		pending.channels[index].ticketDigest = digest
 		offers[index] = protocol.OpenVNetChannel{
 			PoolGeneration:  spec.PoolGeneration,
 			ChannelIndex:    uint8(index),
 			ChannelCount:    spec.ChannelCount,
-			Ticket:          base64.RawURLEncoding.EncodeToString(ticket),
+			Ticket:          ticket,
 			ExpiresAtUnixMS: expiresAt.UnixMilli(),
 		}
 	}
@@ -149,11 +143,10 @@ func (broker *PoolBroker) BindGuarded(
 	onBound func() error,
 	onActive func(*Pool),
 ) error {
-	ticket, err := base64.RawURLEncoding.DecodeString(binding.Ticket)
-	if err != nil || len(ticket) != vnetChannelTicketBytes {
+	digest, valid := authentication.DigestTicket(binding.Ticket)
+	if !valid {
 		return errors.New("invalid VNet channel ticket")
 	}
-	digest := sha256.Sum256(ticket)
 	release, err := guard.Enter()
 	if err != nil {
 		return err
@@ -173,7 +166,7 @@ func (broker *PoolBroker) BindGuarded(
 		return errors.New("invalid VNet channel binding")
 	}
 	channel := &pending.channels[binding.ChannelIndex]
-	if channel.connection != nil || subtle.ConstantTimeCompare(digest[:], channel.ticketDigest[:]) != 1 {
+	if channel.connection != nil || !digest.Equal(channel.ticketDigest) {
 		broker.mutex.Unlock()
 		release()
 		return errors.New("invalid VNet channel binding")

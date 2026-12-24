@@ -224,95 +224,87 @@ func TestManagedConfigurationRolloutCompletesOnActiveSession(t *testing.T) {
 	<-controlErrors
 }
 
-func TestManagedConfigurationRolloutRejectsMismatchedPreparedStatus(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	serverConnection, clientConnection := net.Pipe()
-	defer clientConnection.Close()
-	broker := link.NewBroker(ctx)
-	defer broker.Close()
-	service := &Service{
-		logger:         logging.New("test"),
-		clientRegistry: session.NewRegistry(),
-		linkBroker:     broker,
-		managed:        newManagedCoordinator(),
-	}
-	service.proxyRegistry = proxyregistry.New(
-		ctx,
-		logging.New("test"),
-		"127.0.0.1",
-		broker,
-		false,
-		config.DefaultServer().Proxies.HTTP.HTTPConfig,
-	)
-	defer service.proxyRegistry.Close()
-	writer := control.NewWriter(serverConnection)
-	service.proxyRegistry.AttachAuthenticated(
-		"managed-client",
-		"session-one",
-		writer,
-		authentication.Context{
-			Mode:     authentication.ModeManaged,
-			ClientID: "managed-client",
-		},
-		0,
-	)
-	service.managed.register("managed-client", newManagedSession(
-		"session-one", serverConnection, writer,
-		authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
-	))
-	defer service.unregisterManagedSession("managed-client", "session-one")
+func TestManagedStatusRequiresCurrentStep(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	current := newManagedSession("session", server, control.NewWriter(server), authentication.Context{})
+	coordinator := newManagedCoordinator()
+	coordinator.register("client", current)
+	defer coordinator.unregister("client", current.sessionID)
 
-	controlErrors := make(chan error, 1)
-	go func() {
-		_, err := service.serveControlMessages(serverConnection, &controlSession{
-			clientID: "managed-client", sessionID: "session-one", logger: logging.New("test"), writer: writer,
-			capabilities:   []protocol.Capability{protocol.CapabilityJSONControl},
-			authentication: authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed-client"},
-		}, false, nil)
-		controlErrors <- err
-	}()
-	clientErrors := make(chan error, 1)
-	go func() {
-		envelope, err := protocol.ReadControl(clientConnection)
-		if err != nil {
-			clientErrors <- err
-			return
-		}
-		var preparation protocol.ManagedConfigPrepare
-		if err := protocol.DecodePayload(envelope, &preparation); err != nil {
-			clientErrors <- err
-			return
-		}
-		clientErrors <- protocol.WriteControl(
-			clientConnection,
-			protocol.MessageManagedConfigPrepared,
-			protocol.ManagedConfigStatus{
-				Revision: preparation.Revision + 1,
-				Digest:   preparation.Digest,
-			},
-		)
-	}()
-
-	err := service.rolloutManagedConfiguration(
-		ctx,
-		"managed-client",
-		service.managed.get("managed-client"),
-		config.ManagedClientConfig{
-			Authentication: config.ClientAuthenticationConfig{ClientID: "managed-client"},
-			Configuration: config.ManagedConfiguration{
-				Revision: 2,
-			},
-		},
-	)
-	if err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("expected mismatched prepared status rejection, got %v", err)
-	}
-	if err := <-clientErrors; err != nil {
+	preparation, _, err := managedConfigurationPayload(config.ManagedClientConfig{
+		Configuration: config.ManagedConfiguration{Revision: 2},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	clientConnection.Close()
-	<-controlErrors
+	status := protocol.ManagedConfigStatus{Revision: preparation.Revision, Digest: preparation.Digest}
+	if coordinator.publish("client", current.sessionID, protocol.MessageManagedConfigPrepared, status) {
+		t.Error("accepted a reply while idle")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- (onlineManagedExchange{session: current}).prepare(ctx, preparation, status)
+	}()
+	if envelope, err := protocol.ReadControl(client); err != nil || envelope.Type != protocol.MessageManagedConfigPrepare {
+		t.Fatalf("expected Prepare, got %v, %v", envelope.Type, err)
+	}
+	if coordinator.publish("client", current.sessionID, protocol.MessageManagedConfigApplied, status) {
+		t.Error("queued Applied before Activate")
+	}
+	mismatched := status
+	mismatched.Revision++
+	if !coordinator.publish("client", current.sessionID, protocol.MessageManagedConfigPrepared, mismatched) {
+		t.Fatal("Prepared was not delivered to its waiting owner")
+	}
+	if err := <-result; err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched Prepared returned %v", err)
+	}
+	if coordinator.publish("client", current.sessionID, protocol.MessageManagedConfigPrepared, status) {
+		t.Error("accepted a second reply after consuming the first")
+	}
+}
+
+func TestManagedRolloutCancellationInterruptsBlockedWrite(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	service := &Service{managed: newManagedCoordinator()}
+	auth := setupManagedGeneration(t, service, 2)
+	current := newManagedSession("session", server, control.NewWriter(server), auth)
+	service.managed.register(auth.ClientID, current)
+	defer service.managed.unregister(auth.ClientID, current.sessionID)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		result <- service.rolloutManagedConfiguration(
+			ctx, auth.ClientID, current, config.ManagedClientConfig{Configuration: config.ManagedConfiguration{Revision: 2}},
+		)
+	}()
+	// Reading just one byte leaves the rest of Prepare blocked in net.Pipe.
+	if err := client.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err == nil || current.pending.Load() != nil {
+			t.Fatal("canceled rollout succeeded or retained an outstanding reply")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("rollout was still blocked in Write after cancellation")
+	}
 }
 
 func TestManagedRolloutSkipsReplacedSession(t *testing.T) {

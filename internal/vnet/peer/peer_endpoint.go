@@ -30,8 +30,7 @@ const (
 	peerProbeRetryInterval    = 200 * time.Millisecond
 	peerProbeAttempts         = 3
 	peerIdleTimeout           = 90 * time.Second
-	peerMaximumCandidates     = 16
-	peerMaximumHostCandidates = peerMaximumCandidates - 1
+	MaximumHostCandidates     = protocol.VNetMaximumPeerCandidates - 1
 	peerMaximumTrackedFlows   = 65536
 	peerFlowRenewInterval     = 20 * time.Second
 	peerTCPFlowIdle           = flowcontrol.TCPFlowIdle
@@ -174,11 +173,16 @@ func newPeerEndpoint(parent context.Context, socket *PeerSocket, clientID, sessi
 // Fingerprint returns the ephemeral certificate fingerprint.
 func (endpoint *PeerEndpoint) Fingerprint() string { return endpoint.fingerprint }
 
+// Healthy reports whether a fresh assignment can reuse this session endpoint.
+func (endpoint *PeerEndpoint) Healthy() bool {
+	return endpoint.context.Err() == nil && endpoint.socket.Healthy()
+}
+
 // HostCandidates returns bounded IPv4 host candidates using the bound port.
 func (endpoint *PeerEndpoint) HostCandidates() []string {
 	port := endpoint.connection.LocalAddr().(*net.UDPAddr).Port
 	interfaces, _ := net.Interfaces()
-	candidates := make([]string, 0, min(len(interfaces), peerMaximumHostCandidates))
+	candidates := make([]string, 0, min(len(interfaces), MaximumHostCandidates))
 	seen := make(map[string]struct{})
 	for _, interfaceValue := range interfaces {
 		if interfaceValue.Flags&net.FlagUp == 0 || interfaceValue.Flags&net.FlagLoopback != 0 {
@@ -187,8 +191,7 @@ func (endpoint *PeerEndpoint) HostCandidates() []string {
 		addresses, _ := interfaceValue.Addrs()
 		for _, address := range addresses {
 			prefix, parseError := netip.ParsePrefix(address.String())
-			if parseError != nil || !prefix.Addr().Is4() || prefix.Addr().IsLoopback() ||
-				prefix.Addr().IsMulticast() || prefix.Addr().IsUnspecified() {
+			if parseError != nil || !prefix.Addr().Is4() || !prefix.Addr().IsGlobalUnicast() || prefix.Addr() == endpoint.virtualIP {
 				continue
 			}
 			candidate := net.JoinHostPort(prefix.Addr().String(), strconv.Itoa(port))
@@ -197,7 +200,7 @@ func (endpoint *PeerEndpoint) HostCandidates() []string {
 			}
 			seen[candidate] = struct{}{}
 			candidates = append(candidates, candidate)
-			if len(candidates) == peerMaximumHostCandidates {
+			if len(candidates) == MaximumHostCandidates {
 				return candidates
 			}
 		}
@@ -248,7 +251,7 @@ func (endpoint *PeerEndpoint) ApplyOffer(offer protocol.VNetPeerOffer) error {
 	if err != nil || len(secret) < 16 || ipError != nil || !peerIP.Is4() ||
 		offer.PeerGeneration == 0 || offer.PeerClientID == "" || offer.PeerClientID == endpoint.clientID ||
 		(offer.Role != protocol.VNetPeerRoleClient && offer.Role != protocol.VNetPeerRoleServer) ||
-		offer.ExpiresAtUnixMS <= time.Now().UnixMilli() || len(offer.Candidates) > peerMaximumCandidates {
+		offer.ExpiresAtUnixMS <= time.Now().UnixMilli() || len(offer.Candidates) > protocol.VNetMaximumPeerCandidates {
 		return errors.New("invalid VNet peer offer")
 	}
 	for _, candidate := range offer.Candidates {
@@ -419,7 +422,8 @@ func (endpoint *PeerEndpoint) detachOfferLocked(state *peerOfferState) {
 }
 
 func (endpoint *PeerEndpoint) readSignals() {
-	buffer := make([]byte, peerSignalMaximumSize)
+	// Keep one extra byte so a truncated oversized datagram cannot look valid.
+	buffer := make([]byte, MaximumSignalSize+1)
 	for {
 		length, address, err := endpoint.transport.ReadNonQUICPacket(endpoint.context, buffer)
 		if err != nil {
@@ -457,7 +461,7 @@ func (endpoint *PeerEndpoint) readSignals() {
 func (endpoint *PeerEndpoint) startDial(state *peerOfferState, address net.Addr) {
 	endpoint.mutex.Lock()
 	if endpoint.offers[state.offer.PeerGeneration] != state || state.connection != nil ||
-		state.failedCandidates[address.String()] || len(state.failedCandidates) >= peerMaximumCandidates ||
+		state.failedCandidates[address.String()] || len(state.failedCandidates) >= protocol.VNetMaximumPeerCandidates ||
 		time.Now().UnixMilli() >= state.offer.ExpiresAtUnixMS {
 		endpoint.mutex.Unlock()
 		return
@@ -470,7 +474,7 @@ func (endpoint *PeerEndpoint) startDial(state *peerOfferState, address net.Addr)
 		}
 	}
 	if !found {
-		if len(state.validatedCandidates) >= peerMaximumCandidates {
+		if len(state.validatedCandidates) >= protocol.VNetMaximumPeerCandidates {
 			endpoint.mutex.Unlock()
 			return
 		}
@@ -529,6 +533,11 @@ func (endpoint *PeerEndpoint) acceptConnections() {
 }
 
 func (endpoint *PeerEndpoint) publishConnection(state *peerOfferState, connection *quicgo.Conn) {
+	datagrams := connection.ConnectionState().SupportsDatagrams
+	if !datagrams.Local || !datagrams.Remote {
+		_ = connection.CloseWithError(peerApplicationErrorClose, "peer datagrams unavailable")
+		return
+	}
 	endpoint.mutex.Lock()
 	if endpoint.offers[state.offer.PeerGeneration] != state || state.connection != nil ||
 		time.Now().UnixMilli() >= state.offer.ExpiresAtUnixMS {
@@ -550,6 +559,7 @@ func (endpoint *PeerEndpoint) publishConnection(state *peerOfferState, connectio
 }
 
 func (endpoint *PeerEndpoint) readDatagrams(state *peerOfferState, connection *quicgo.Conn) {
+	peerIP, _ := netip.ParseAddr(state.offer.PeerVirtualIP)
 	for {
 		frame, err := connection.ReceiveDatagram(endpoint.context)
 		if err != nil {
@@ -566,7 +576,6 @@ func (endpoint *PeerEndpoint) readDatagrams(state *peerOfferState, connection *q
 		}
 		packet := frame[peerDatagramHeaderSize:]
 		flow, parseError := packetdata.ParseIPv4(packet)
-		peerIP, _ := netip.ParseAddr(state.offer.PeerVirtualIP)
 		if parseError != nil || flow.SourceIP != peerIP || flow.DestinationIP != endpoint.virtualIP ||
 			!endpoint.authorizeInbound(state, flow, time.Now()) {
 			continue

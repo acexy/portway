@@ -7,9 +7,11 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/protocol"
 )
 
@@ -74,6 +76,35 @@ func TestForwardPreparedTargetCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestForwardExpiryReleasesCapacityBeforeNotification(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		broker := NewBroker(t.Context())
+		defer broker.Close()
+		server, client := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		lease := &testReservation{}
+		offer, err := broker.OfferStream(Target{
+			ClientID: "client", SessionID: "session", Direction: protocol.LinkDirectionForward,
+			Writer: control.NewWriter(server), Reservation: lease,
+		}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(pendingTimeout)
+		synctest.Wait()
+		if broker.SnapshotStats().ForwardPending != 0 || lease.closed.Load() != 1 {
+			t.Fatal("unread timeout notification held Forward capacity")
+		}
+		client.SetReadDeadline(time.Now().Add(time.Second))
+		frame, err := protocol.ReadControl(client)
+		var cancellation protocol.CancelForwardLink
+		if err != nil || frame.Type != protocol.MessageCancelForwardLink || protocol.DecodePayload(frame, &cancellation) != nil || cancellation.LinkID != offer.LinkID {
+			t.Fatalf("invalid expiry notification: %v, %v", frame.Type, err)
+		}
+	})
 }
 
 func TestForwardCancellationChecksOwnership(t *testing.T) {

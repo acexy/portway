@@ -314,7 +314,7 @@ func runPlatformHelper(arguments []string) (bool, error) {
 		return true, errors.New("invalid macOS VNet helper request")
 	}
 	var spec NetworkSpec
-	if err := json.ParseBytesError(data, &spec); err != nil || validateNetworkSpec(spec) != nil ||
+	if err := json.ParseBytesError(data, &spec); err != nil || spec.Validate() != nil ||
 		spec.OwnerUID <= 0 || len(nonce) != 64 {
 		return true, errors.New("invalid macOS VNet helper request")
 	}

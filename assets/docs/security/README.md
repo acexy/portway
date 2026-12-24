@@ -22,6 +22,11 @@ Managed client records. Every configured Token must be globally unique within
 that server and contain more than 32 UTF-8 characters. Automatically generated
 256-bit values are strongly recommended. Treat each Token as a long-term credential.
 
+Governed and Managed client IDs stay reserved while those clients are offline.
+Shared clients must choose other IDs. A successful reload that reserves a
+previously shared ID disconnects the conflicting session and leaves other
+Shared clients connected.
+
 Authentication failures are rate-limited per normalized source IP with bounded
 server memory. This is an application safety boundary, not a replacement for
 upstream or kernel-level denial-of-service controls.
@@ -61,9 +66,11 @@ transport certificates remain independent even when they reference the same file
 
 ## Source IP filtering
 
-The server can load an IPv4/IPv6 deny list containing individual addresses and
-CIDR prefixes. Updates are validated as a complete snapshot before becoming
-active. Invalid updates retain the last valid snapshot.
+Set `security.ip_deny_file` to a file of IPv4/IPv6 addresses or CIDR prefixes.
+Relative paths start in the directory containing the server configuration file.
+If an existing deployment relies on the process working directory, check the
+path before upgrading or use an absolute path. An invalid update leaves the
+last valid list active.
 
 The policy covers client-server transport connections and public proxy
 listeners. Newly denied active sources are closed where the runtime owns a
@@ -74,7 +81,9 @@ trusted header. When the setting is empty, HTTPS socket filtering occurs before
 the TLS handshake. When configured, both listeners use the trusted header
 instead of the socket peer, and HTTPS checks it after TLS decryption. Enable
 this only when a trusted upstream removes client values, writes the verified
-chain, and clients cannot bypass it. Invalid chains are rejected.
+chain, and clients cannot bypass it. The chain may contain up to 32 addresses
+across all header lines, counting duplicates. An invalid or longer chain closes
+the connection.
 
 Application-layer source filtering is not a DDoS control and does not replace a
 firewall, cloud security group, load-balancer ACL, or kernel packet filter.

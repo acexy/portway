@@ -62,64 +62,87 @@ func TestHandleConnectionRejectsInvalidClientIdentification(t *testing.T) {
 	}
 }
 
-func TestHandleConnectionRejectsAuthenticatedClientIDMismatchBeforeRegistration(t *testing.T) {
-	t.Parallel()
-
-	clientConnection, serverConnection := net.Pipe()
-	defer clientConnection.Close()
-
-	service := &Service{}
-	results := make(chan error, 1)
-	go func() {
-		results <- service.handleConnection(context.Background(), transport.Inbound{
-			Stream: testStream{Conn: serverConnection},
-			Role:   protocol.RoleControl,
-			Authentication: authentication.Context{
-				Mode:     authentication.ModeManaged,
-				ClientID: "managed-client",
-			},
-			RemoteAddress: "pipe",
-		})
-	}()
-
-	if _, err := protocol.ReadControl(clientConnection); err != nil {
-		t.Fatalf("read server identification: %v", err)
-	}
-	if err := protocol.WriteControl(
-		clientConnection,
-		protocol.MessageClientIdentification,
-		validTestClientIdentification(),
-	); err != nil {
-		t.Fatalf("write client identification: %v", err)
-	}
-	if err := protocol.WriteControl(
-		clientConnection,
-		protocol.MessageClientHello,
-		protocol.ClientHello{
-			ClientID:     "different-client",
-			Capabilities: []protocol.Capability{protocol.CapabilityJSONControl},
-		},
-	); err != nil {
-		t.Fatalf("write client hello: %v", err)
-	}
-	envelope, err := protocol.ReadControl(clientConnection)
+func TestHandleConnectionRejectsUnauthorizedClientIDBeforeRegistration(t *testing.T) {
+	snapshot, err := authentication.NewSnapshot([]authentication.Record{
+		{Context: authentication.Context{Mode: authentication.ModeShared}, Token: "test-shared"},
+		{Context: authentication.Context{Mode: authentication.ModeManaged, ClientID: "managed"}, Token: "test-managed"},
+		{Context: authentication.Context{Mode: authentication.ModeGoverned, ClientID: "governed"}, Token: "test-governed"},
+	})
 	if err != nil {
-		t.Fatalf("read session error: %v", err)
+		t.Fatal(err)
 	}
-	var sessionError protocol.SessionError
-	if envelope.Type != protocol.MessageSessionError {
-		t.Fatalf("unexpected response type: %s", envelope.Type)
-	}
-	if err := protocol.DecodePayload(envelope, &sessionError); err != nil {
-		t.Fatalf("decode session error: %v", err)
-	}
-	if sessionError.Code != protocol.SessionErrorAuthenticationFailed ||
-		sessionError.Message != transport.ErrAuthentication.Error() ||
-		sessionError.Retryable {
-		t.Fatalf("unexpected session error: %+v", sessionError)
-	}
-	if err := <-results; !errors.Is(err, transport.ErrAuthentication) {
-		t.Fatalf("unexpected handler result: %v", err)
+	store := authentication.NewStore(snapshot)
+	for _, test := range []struct {
+		credential, clientID string
+	}{
+		{"test-managed", "different"},
+		{"test-governed", "different"},
+		{"test-shared", "managed"},
+		{"test-shared", "governed"},
+	} {
+		t.Run(test.credential+"-"+test.clientID, func(t *testing.T) {
+			clientConnection, serverConnection := net.Pipe()
+			defer clientConnection.Close()
+			_ = clientConnection.SetDeadline(time.Now().Add(3 * time.Second))
+			service := NewService(logging.New("test"), config.DefaultServer())
+			service.authenticationStore = store
+			selector := authentication.Selector(test.credential)
+			record, ok := store.Resolve(selector[:])
+			if !ok {
+				t.Fatal("fixture authentication record missing")
+			}
+			results := make(chan error, 1)
+			go func() {
+				results <- service.handleConnection(t.Context(), transport.Inbound{
+					Stream: testStream{Conn: serverConnection}, Role: protocol.RoleControl,
+					Authentication: record.Context, RemoteAddress: "pipe",
+				})
+			}()
+
+			if _, err := protocol.ReadControl(clientConnection); err != nil {
+				t.Fatalf("read server identification: %v", err)
+			}
+			if err := protocol.WriteControl(
+				clientConnection,
+				protocol.MessageClientIdentification,
+				validTestClientIdentification(),
+			); err != nil {
+				t.Fatalf("write client identification: %v", err)
+			}
+			if err := protocol.WriteControl(
+				clientConnection,
+				protocol.MessageClientHello,
+				protocol.ClientHello{
+					ClientID:     test.clientID,
+					Capabilities: []protocol.Capability{protocol.CapabilityJSONControl},
+				},
+			); err != nil {
+				t.Fatalf("write client hello: %v", err)
+			}
+			envelope, err := protocol.ReadControl(clientConnection)
+			if err != nil {
+				t.Fatalf("read session error: %v", err)
+			}
+			var sessionError protocol.SessionError
+			if envelope.Type != protocol.MessageSessionError {
+				t.Fatalf("unexpected response type: %s", envelope.Type)
+			}
+			if err := protocol.DecodePayload(envelope, &sessionError); err != nil {
+				t.Fatalf("decode session error: %v", err)
+			}
+			if sessionError.Code != protocol.SessionErrorAuthenticationFailed ||
+				sessionError.Message != transport.ErrAuthentication.Error() ||
+				sessionError.Retryable {
+				t.Fatalf("unexpected session error: %+v", sessionError)
+			}
+			clientConnection.Close()
+			if err := <-results; !errors.Is(err, transport.ErrAuthentication) {
+				t.Fatalf("unexpected handler result: %v", err)
+			}
+			if stats := service.clientRegistry.SnapshotStats(); stats != (session.Stats{}) {
+				t.Fatalf("rejected identity acquired a session: %+v", stats)
+			}
+		})
 	}
 }
 
@@ -222,10 +245,10 @@ func TestFailedResumeHelloReleasesPriorListenerOnExpiry(t *testing.T) {
 	service.clientRegistry.Activate("client", "old", now)
 	service.proxyRegistry.AttachAuthenticated("client", "old", control.NewWriter(old), identity, 0)
 	address := reserveTCPAddress(t)
-	result := service.proxyRegistry.Sync("client", "old", "first", proxyregistry.SyncRequest{
+	result := service.proxyRegistry.Sync("client", "old", proxyregistry.SyncRequest{
 		Revision: 1,
 		Proxies:  []protocol.ProxyDeclaration{{Name: "listener", Type: protocol.ProxyTypeTCP, RemotePort: uint16(address.Port)}},
-	})
+	}, nil)
 	if result.Status != proxyregistry.SyncStatusApplied {
 		t.Fatalf("setup failed: %+v", result)
 	}

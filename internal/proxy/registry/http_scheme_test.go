@@ -24,6 +24,18 @@ func TestServeHTTPSRejectsMismatchedSNIAndHost(t *testing.T) {
 	}
 }
 
+func TestServeHTTPRejectsH2CUpgradeBeforeRouting(t *testing.T) {
+	manager := &Registry{logger: logging.New("test")}
+	request := httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil)
+	request.Header.Set("Connection", "keep-alive, Upgrade, HTTP2-Settings")
+	request.Header.Set("Upgrade", "websocket, H2C")
+	response := httptest.NewRecorder()
+	manager.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+}
+
 func TestServeHTTPSAcceptsNormalizedSNIAndHost(t *testing.T) {
 	manager := &Registry{
 		logger: logging.New("test"),

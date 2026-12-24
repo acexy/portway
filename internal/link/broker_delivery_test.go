@@ -74,7 +74,7 @@ func TestBindFailureNotifiesOwnerAfterPromotion(t *testing.T) {
 			if !errors.Is(err, io.ErrClosedPipe) || !connection.closed.Load() {
 				t.Fatalf("bind error = %v, closed = %v", err, connection.closed.Load())
 			}
-			broker.CancelLink(offer.LinkID)
+			broker.cancelAny(offer.LinkID, context.Canceled)
 			broker.Close()
 			if cancelled != 1 {
 				t.Fatalf("owner notified %d times", cancelled)
@@ -107,6 +107,34 @@ func (writer *blockedControlWriter) Write([]byte) (int, error) {
 	writer.once.Do(func() { close(writer.started) })
 	<-writer.release
 	return 0, io.ErrClosedPipe
+}
+
+func TestOpenStreamCancellationDoesNotWaitForControlWrite(t *testing.T) {
+	broker := NewBroker(t.Context())
+	defer broker.Close()
+	writer := &blockedControlWriter{started: make(chan struct{}), release: make(chan struct{})}
+	defer close(writer.release)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := broker.OpenStream(ctx, Target{TrafficType: TrafficTypeHTTP, Writer: control.NewWriter(writer)})
+		result <- err
+	}()
+	select {
+	case <-writer.started:
+	case <-time.After(time.Second):
+		t.Fatal("open was never written")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) || broker.SnapshotStats() != (Stats{}) {
+			t.Fatalf("cancellation left a link: %v %+v", err, broker.SnapshotStats())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled HTTP dial waited for control write")
+	}
 }
 
 func TestAsyncStreamSendRetainsCapacityUntilWriterExits(t *testing.T) {

@@ -1,9 +1,11 @@
 package peer
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"net/netip"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet/internal/testpacket"
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
+	"github.com/acexy/portway/internal/vnet/system"
 )
 
 func TestPeerUDPAddress(t *testing.T) {
@@ -46,6 +49,18 @@ func TestPeerSignalAuthentication(t *testing.T) {
 	encoded[len(encoded)-1] ^= 1
 	if err := VerifyPeerSignal(encoded, secret); err == nil {
 		t.Fatal("tampered signal was accepted")
+	}
+	for _, payload := range []string{
+		`{"kind":1,"client_id":"a"}{}`,
+		`{"kind":1,"client_id":"a","client_id":"b"}`,
+	} {
+		frame := make([]byte, peerSignalHeaderSize+len(payload)+peerSignalMACSize)
+		copy(frame, encoded[:peerSignalHeaderSize])
+		binary.BigEndian.PutUint16(frame[6:8], uint16(len(payload)))
+		copy(frame[peerSignalHeaderSize:], payload)
+		if _, err := ParsePeerSignal(frame); err == nil {
+			t.Errorf("accepted ambiguous signal %s", payload)
+		}
 	}
 }
 
@@ -85,7 +100,7 @@ func TestPeerEndpointQUICDatagramRoundTrip(t *testing.T) {
 	received := make(chan []byte, 1)
 	receivedReply := make(chan []byte, 1)
 	endpointA, err := NewPeerEndpoint(
-		ctx, "127.0.0.1:0", "client-a", "session-a", "172.20.0.2", 1280,
+		ctx, "127.0.0.1:0", "client-a", "session-a", "172.20.0.2", system.MTU,
 		func(status protocol.VNetPeerStatus) error { readyA <- status; return nil },
 		func(packet []byte) error { receivedReply <- packet; return nil },
 	)
@@ -94,7 +109,7 @@ func TestPeerEndpointQUICDatagramRoundTrip(t *testing.T) {
 	}
 	defer endpointA.Close()
 	endpointB, err := NewPeerEndpoint(
-		ctx, "127.0.0.1:0", "client-b", "session-b", "172.20.0.3", 1280,
+		ctx, "127.0.0.1:0", "client-b", "session-b", "172.20.0.3", system.MTU,
 		func(status protocol.VNetPeerStatus) error { readyB <- status; return nil },
 		func(packet []byte) error { received <- packet; return nil },
 	)
@@ -145,6 +160,9 @@ func TestPeerEndpointQUICDatagramRoundTrip(t *testing.T) {
 		t.Fatalf("activate endpoint B: %v", err)
 	}
 	packet := testpacket.IPv4(packetdata.ProtocolUDP, [4]byte{172, 20, 0, 2}, 8000, [4]byte{172, 20, 0, 3}, 9000)
+	packet = append(packet, bytes.Repeat([]byte{0x42}, system.MTU-len(packet))...)
+	binary.BigEndian.PutUint16(packet[2:4], system.MTU)
+	binary.BigEndian.PutUint16(packet[24:26], system.MTU-20)
 	flow, _ := packetdata.ParseIPv4(packet)
 	sent, err := endpointA.Send(flow, packet, time.Now())
 	if err != nil || !sent {
@@ -153,7 +171,7 @@ func TestPeerEndpointQUICDatagramRoundTrip(t *testing.T) {
 	select {
 	case actual := <-received:
 		actualFlow, parseError := packetdata.ParseIPv4(actual)
-		if parseError != nil || actualFlow.SourceIP != netip.MustParseAddr("172.20.0.2") {
+		if parseError != nil || actualFlow.SourceIP != netip.MustParseAddr("172.20.0.2") || !bytes.Equal(actual, packet) {
 			t.Fatalf("direct packet = %+v, %v", actualFlow, parseError)
 		}
 	case <-time.After(3 * time.Second):

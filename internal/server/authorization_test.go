@@ -73,14 +73,22 @@ func TestValidateGovernedProxiesAppliesTypePortAndDomainPermissions(t *testing.T
 		t.Fatalf("expected remote port rejection, got %+v", result)
 	}
 
-	disallowed = allowed
-	disallowed.Proxies = append([]protocol.ProxyDeclaration(nil), allowed.Proxies...)
-	disallowed.Proxies[1].PublicSchemes = []protocol.HTTPPublicScheme{
-		protocol.HTTPPublicSchemeHTTP,
+	disallowed.Proxies[0] = allowed.Proxies[0]
+	for _, schemes := range [][]protocol.HTTPPublicScheme{
+		nil, {}, {protocol.HTTPPublicSchemeHTTP}, {protocol.HTTPPublicSchemeHTTPS, protocol.HTTPPublicSchemeHTTP},
+	} {
+		disallowed.Proxies[1].PublicSchemes = schemes
+		result = service.validateGovernedProxies("customer-a", disallowed)
+		if result == nil || result.Error == nil || result.Error.Code != proxyregistry.ErrorPublicSchemeNotAllowed {
+			t.Fatalf("HTTPS-only permission accepted HTTP with schemes %v: %+v", schemes, result)
+		}
 	}
-	result = service.validateGovernedProxies("customer-a", disallowed)
-	if result == nil || result.Error == nil ||
-		result.Error.Code != proxyregistry.ErrorPublicSchemeNotAllowed {
-		t.Fatalf("expected public scheme rejection, got %+v", result)
+	disallowed.Proxies[1] = allowed.Proxies[1]
+	for _, domain := range []string{"customer-a.example.com", "two.labels.customer-a.example.com"} {
+		disallowed.Proxies[1].Domain = domain
+		result = service.validateGovernedProxies("customer-a", disallowed)
+		if result == nil || result.Error == nil || result.Error.Code != proxyregistry.ErrorDomainNotAllowed {
+			t.Fatalf("wildcard must cover exactly one label, got %+v for %s", result, domain)
+		}
 	}
 }

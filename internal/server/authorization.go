@@ -7,6 +7,7 @@ import (
 
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
+	forwardregistry "github.com/acexy/portway/internal/forward/registry"
 	"github.com/acexy/portway/internal/protocol"
 	proxyregistry "github.com/acexy/portway/internal/proxy/registry"
 )
@@ -107,7 +108,7 @@ func (s *Service) validateGovernedProxies(
 		typeCounts[declaration.Type]++
 		switch declaration.Type {
 		case protocol.ProxyTypeTCP:
-			if !portAllowed(declaration.RemotePort, permissions.TCP.PortRanges) {
+			if !permissions.TCP.AllowsPort(declaration.RemotePort) {
 				return governedRejection(
 					request.Revision,
 					proxyregistry.ErrorRemotePortNotAllowed,
@@ -116,7 +117,7 @@ func (s *Service) validateGovernedProxies(
 				)
 			}
 		case protocol.ProxyTypeUDP:
-			if !portAllowed(declaration.RemotePort, permissions.UDP.PortRanges) {
+			if !permissions.UDP.AllowsPort(declaration.RemotePort) {
 				return governedRejection(
 					request.Revision,
 					proxyregistry.ErrorRemotePortNotAllowed,
@@ -133,8 +134,10 @@ func (s *Service) validateGovernedProxies(
 					"HTTP domain is not allowed",
 				)
 			}
-			for _, scheme := range declaration.PublicSchemes {
-				if !publicSchemeAllowed(scheme, permissions.HTTP.PublicSchemes) {
+			// Authorize the same effective listeners as the router, including
+			// the implicit HTTP listener when public_schemes is empty.
+			for _, scheme := range []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS} {
+				if declaration.AllowsPublicScheme(scheme) && !publicSchemeAllowed(scheme, permissions.HTTP.PublicSchemes) {
 					return governedRejection(
 						request.Revision,
 						proxyregistry.ErrorPublicSchemeNotAllowed,
@@ -163,7 +166,7 @@ func (s *Service) validateGovernedProxies(
 func (s *Service) validateGovernedForwardLimits(clientID string, declarations []protocol.ForwardDeclaration) *protocol.ConfigurationError {
 	client, exists := s.configuration.governedClient(clientID)
 	if !exists {
-		return configurationForwardError(&protocol.ForwardError{
+		return configurationForwardError(&forwardregistry.SyncError{
 			Code: protocol.ForwardErrorInvalidRequest, Message: "governed client configuration is unavailable",
 		})
 	}
@@ -180,7 +183,7 @@ func (s *Service) validateGovernedForwardLimits(clientID string, declarations []
 	if (limits.MaxTotal > 0 && len(declarations) > limits.MaxTotal) ||
 		(limits.MaxTCP > 0 && tcpCount > limits.MaxTCP) ||
 		(limits.MaxUDP > 0 && udpCount > limits.MaxUDP) {
-		return configurationForwardError(&protocol.ForwardError{
+		return configurationForwardError(&forwardregistry.SyncError{
 			Code: protocol.ForwardErrorLimitExceeded, Message: "client Forward limit exceeded",
 		})
 	}
@@ -197,26 +200,13 @@ func publicSchemeAllowed(
 	return coll.SliceContains(allowed, requested)
 }
 
-func portAllowed(port uint16, ranges []config.PortRange) bool {
-	return coll.SliceContainsBy(ranges, func(portRange config.PortRange) bool {
-		return port >= portRange.Start && port <= portRange.End
-	})
-}
-
 func domainAllowed(domain string, patterns []string) bool {
+	label, parent, hasParent := strings.Cut(domain, ".")
 	for _, pattern := range patterns {
 		if pattern == domain {
 			return true
 		}
-		if !strings.HasPrefix(pattern, "*.") {
-			continue
-		}
-		suffix := strings.TrimPrefix(pattern, "*.")
-		if !strings.HasSuffix(domain, "."+suffix) {
-			continue
-		}
-		prefix := strings.TrimSuffix(domain, "."+suffix)
-		if prefix != "" && !strings.Contains(prefix, ".") {
+		if suffix, wildcard := strings.CutPrefix(pattern, "*."); wildcard && hasParent && label != "" && parent == suffix {
 			return true
 		}
 	}
@@ -237,7 +227,6 @@ func governedRejection(
 			Code:      code,
 			Message:   message,
 			ProxyName: proxyName,
-			Retryable: false,
 		},
 	}
 }

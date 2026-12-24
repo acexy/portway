@@ -50,11 +50,11 @@ func (writer *Writer) Ready() {
 
 // Write sends one control message.
 func (writer *Writer) Write(messageType protocol.MessageType, payload any) error {
-	return writer.WriteRequest(messageType, "", payload)
+	return writer.WriteWithRequestID(messageType, "", payload)
 }
 
-// WriteRequest sends one request-correlated control message.
-func (writer *Writer) WriteRequest(messageType protocol.MessageType, requestID string, payload any) error {
+// WriteWithRequestID sends a request or response with its correlation ID.
+func (writer *Writer) WriteWithRequestID(messageType protocol.MessageType, requestID string, payload any) error {
 	if _, ok := writer.writer.(interface {
 		io.Closer
 		SetWriteDeadline(time.Time) error
@@ -195,9 +195,4 @@ func (writer *Writer) Close() error {
 		return closer.Close()
 	}
 	return errors.New("control stream cannot be closed")
-}
-
-// WriteResponse sends one response-correlated control message.
-func (writer *Writer) WriteResponse(messageType protocol.MessageType, requestID string, payload any) error {
-	return writer.WriteRequest(messageType, requestID, payload)
 }

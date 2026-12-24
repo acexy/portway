@@ -54,8 +54,8 @@ type clientSession struct {
 	generation   transport.Generation
 	context      context.Context
 	cancel       context.CancelFunc
-	mutex        sync.Mutex
-	closed       bool
+	closeOnce    sync.Once
+	closeError   error
 }
 
 func (session *clientSession) ControlStream() transport.Stream {
@@ -63,24 +63,28 @@ func (session *clientSession) ControlStream() transport.Stream {
 }
 
 func (session *clientSession) OpenDataStream(ctx context.Context) (transport.Stream, error) {
-	session.mutex.Lock()
-	closed := session.closed
-	session.mutex.Unlock()
-	if closed {
+	if session.context.Err() != nil {
 		return nil, net.ErrClosed
 	}
 	dialContext, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stopSessionCancel := context.AfterFunc(session.context, cancel)
-	defer func() {
-		stopSessionCancel()
-		cancel()
-	}()
-	return DialToken(
+	defer stopSessionCancel()
+	stream, err := DialToken(
 		dialContext,
 		session.client.address,
 		session.client.token,
 		protocol.RoleData,
 	)
+	// The cancellation callback can race a successful handshake. Check the
+	// generation itself before transferring ownership of an independent socket.
+	if session.context.Err() != nil {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		return nil, net.ErrClosed
+	}
+	return stream, err
 }
 
 func (session *clientSession) ConnectionID() transport.ConnectionID {
@@ -92,13 +96,9 @@ func (session *clientSession) Generation() transport.Generation {
 }
 
 func (session *clientSession) Close() error {
-	session.mutex.Lock()
-	if session.closed {
-		session.mutex.Unlock()
-		return nil
-	}
-	session.closed = true
-	session.mutex.Unlock()
-	session.cancel()
-	return session.control.Close()
+	session.closeOnce.Do(func() {
+		session.cancel()
+		session.closeError = session.control.Close()
+	})
+	return session.closeError
 }

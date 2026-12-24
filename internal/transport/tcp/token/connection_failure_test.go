@@ -32,10 +32,13 @@ func (connection *recordReadConnection) Read(payload []byte) (int, error) {
 
 func TestSecureConnectionReadFailureIsTerminal(t *testing.T) {
 	header := make([]byte, recordHeaderSize)
-	binary.BigEndian.PutUint32(header[:4], 16)
+	binary.BigEndian.PutUint32(header[:4], 17)
 	invalidSequence := bytes.Clone(header)
 	binary.BigEndian.PutUint64(invalidSequence[4:], 1)
-	invalidLength := make([]byte, recordHeaderSize)
+	empty := make([]byte, recordHeaderSize)
+	binary.BigEndian.PutUint32(empty[:4], 16)
+	oversized := make([]byte, recordHeaderSize)
+	binary.BigEndian.PutUint32(oversized[:4], maxRecordPlaintext+17)
 	for _, test := range []struct {
 		name    string
 		payload []byte
@@ -45,8 +48,9 @@ func TestSecureConnectionReadFailureIsTerminal(t *testing.T) {
 		{"missing_ciphertext", header, io.ErrUnexpectedEOF},
 		{"partial_ciphertext", append(bytes.Clone(header), 0), io.ErrUnexpectedEOF},
 		{"invalid_sequence", invalidSequence, ErrProtocol},
-		{"invalid_length", invalidLength, ErrProtocol},
-		{"invalid_authentication", append(bytes.Clone(header), make([]byte, 16)...), ErrRecordAuthentication},
+		{"empty_record", empty, ErrProtocol},
+		{"oversized", oversized, ErrProtocol},
+		{"invalid_authentication", append(bytes.Clone(header), make([]byte, 17)...), ErrRecordAuthentication},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			raw := &recordReadConnection{reader: bytes.NewReader(test.payload)}
@@ -56,8 +60,12 @@ func TestSecureConnectionReadFailureIsTerminal(t *testing.T) {
 				t.Fatal(err)
 			}
 			buffer := make([]byte, 1)
-			if count, err := connection.Read(buffer); count != 0 || !errors.Is(err, test.want) {
+			count, err := connection.Read(buffer)
+			if count != 0 || !errors.Is(err, test.want) {
 				t.Fatalf("Read() = %d, %v, want %v", count, err, test.want)
+			}
+			if errors.Is(err, ErrAuthentication) {
+				t.Fatal("record failure classified as a permanent credential error")
 			}
 			reads := raw.reads
 			if count, err := connection.Read(buffer); count != 0 || !errors.Is(err, test.want) {
@@ -78,7 +86,7 @@ func (recordReadTimeout) Read([]byte) (int, error) {
 
 func TestSecureConnectionPartialReadTimeoutIsTerminal(t *testing.T) {
 	header := make([]byte, recordHeaderSize)
-	binary.BigEndian.PutUint32(header[:4], 16)
+	binary.BigEndian.PutUint32(header[:4], 17)
 	for _, prefix := range [][]byte{header[:3], header, append(bytes.Clone(header), 0)} {
 		raw := &recordReadConnection{
 			reader: io.MultiReader(bytes.NewReader(prefix), recordReadTimeout{}),

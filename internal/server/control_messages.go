@@ -9,6 +9,7 @@ import (
 	"github.com/acexy/golang-toolkit/util/coll"
 
 	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
@@ -32,7 +33,7 @@ func (s *Service) serveControlMessages(
 ) (gracefullyClosed bool, err error) {
 	clientID, sessionID, writer := session.clientID, session.sessionID, session.writer
 	finishConfiguration := func(requestID string, result protocol.SyncConfigurationResult) error {
-		if err := writer.WriteResponse(
+		if err := writer.WriteWithRequestID(
 			protocol.MessageSyncConfigurationResult,
 			requestID,
 			result,
@@ -81,7 +82,7 @@ func (s *Service) serveControlMessages(
 			}
 		case protocol.MessageSyncConfiguration:
 			result, err := s.synchronizeConfiguration(session, envelope)
-			if session.applied != nil && errors.Is(err, errProxyRegistrationRejected) {
+			if session.applied != nil && errors.Is(err, errConfigurationRejected) {
 				continue // The rejection was delivered; keep serving the applied configuration.
 			}
 			if err != nil {
@@ -166,6 +167,9 @@ func (s *Service) handleCloseSession(session *controlSession, envelope protocol.
 	if closeSession.SessionID != sessionID {
 		return false, errors.New("close session ID does not match the current session")
 	}
+	if closeSession.Reason != protocol.CloseReasonClientShutdown {
+		return false, errors.New("invalid close session reason")
+	}
 	session.logger.TraceWithField(
 		"close session received",
 		"reason",
@@ -191,7 +195,6 @@ func (s *Service) handleCloseSession(session *controlSession, envelope protocol.
 	}
 	session.logger.Trace("close acknowledgment sent")
 	return true, nil
-
 }
 
 func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.Envelope) error {
@@ -204,7 +207,6 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 	}
 	switch envelope.Type {
 	case protocol.MessageVNetStatus:
-
 		var status protocol.VNetStatus
 		if err := protocol.DecodePayload(envelope, &status); err != nil {
 			return err
@@ -218,7 +220,6 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 			"pool_generation":   status.PoolGeneration,
 		})
 	case protocol.MessageVNetPeerStatus:
-
 		var status protocol.VNetPeerStatus
 		if err := protocol.DecodePayload(envelope, &status); err != nil {
 			return err
@@ -227,7 +228,6 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 			return fmt.Errorf("update VNet peer status: %w", err)
 		}
 	case protocol.MessageVNetPeerFlowOpen, protocol.MessageVNetPeerFlowClose:
-
 		var flow protocol.VNetPeerFlow
 		if err := protocol.DecodePayload(envelope, &flow); err != nil {
 			return err
@@ -263,8 +263,9 @@ func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.E
 		if s.forwardRegistry == nil {
 			return errors.New("Forward Registry is unavailable")
 		}
-		if err := protocol.ValidateRequestID(request.RequestID); err != nil {
-			return err
+		if protocol.ValidateControlID(request.RequestID) != nil || protocol.ValidateControlID(request.BindingID) != nil ||
+			config.ValidateResourceName(request.Name) != nil {
+			return errors.New("invalid Forward request identity")
 		}
 		if !request.Type.Negotiated(session.capabilities) {
 			return errors.New("Forward request without negotiated capability")
@@ -280,8 +281,8 @@ func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
 			return err
 		}
-		if cancellation.LinkID == "" {
-			return errors.New("empty Forward cancellation link ID")
+		if protocol.ValidateControlID(cancellation.LinkID) != nil {
+			return errors.New("invalid Forward cancellation link ID")
 		}
 		s.linkBroker.CancelForwardLink(clientID, sessionID, cancellation.LinkID)
 	case protocol.MessageForwardLinkFailed, protocol.MessageLinkFailed:
@@ -289,7 +290,7 @@ func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &failure); err != nil {
 			return err
 		}
-		if failure.LinkID == "" || !failure.Code.Valid() {
+		if protocol.ValidateControlID(failure.LinkID) != nil || !failure.Code.Valid() {
 			return errors.New("invalid link failure report")
 		}
 		direction := protocol.LinkDirectionProxy

@@ -116,7 +116,8 @@ configuration:
         ip: 127.0.0.1
         # * Required. Range 1-65535.
         port: 15432
-      # * Required. Canonical IP reachable from portwayd; no hostname.
+      # * Required. Use a canonical unicast IP reachable from portwayd.
+      # Hostnames, IPv4-mapped IPv6 addresses and IPv6 zones are invalid.
       target:
         ip: 10.40.1.20
         # * Required. Range 1-65535.

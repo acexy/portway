@@ -42,18 +42,18 @@ func TestManagedHTTPPoolFollowsLocalTarget(t *testing.T) {
 			"stable": {IP: "127.0.0.1", Port: 7070},
 		},
 	}
-	apply := func(id string) {
+	apply := func() {
 		t.Helper()
-		if result := manager.Sync("client", "session", id, request); result.Status != SyncStatusApplied {
+		if result := manager.Sync("client", "session", request, nil); result.Status != SyncStatusApplied {
 			t.Fatalf("sync rejected: %+v", result.Error)
 		}
 	}
-	apply("first")
+	apply()
 	web := manager.httpDomains["app.example.com"]
 	stable := manager.httpDomains["stable.example.com"]
 	request.Revision++
 	request.ManagedHTTPTargets["web"] = config.EndpointConfig{IP: "127.0.0.1", Port: 9090}
-	apply("second")
+	apply()
 	if manager.httpDomains["app.example.com"].runtime == web.runtime {
 		t.Fatal("changed local target retained the old pool")
 	}
@@ -61,7 +61,7 @@ func TestManagedHTTPPoolFollowsLocalTarget(t *testing.T) {
 		t.Fatal("unrelated domain lost its pool")
 	}
 	request.ManagedHTTPTargets["web"] = config.EndpointConfig{IP: "127.0.0.2", Port: 9090}
-	if result := manager.Sync("client", "session", "second", request); result.Status != SyncStatusRejected {
+	if result := manager.Sync("client", "session", request, nil); result.Status != SyncStatusRejected {
 		t.Fatal("changed target replayed an earlier result")
 	}
 }
@@ -113,13 +113,13 @@ func TestEndpointPreparationFailureReleasesPreparedTCPListener(t *testing.T) {
 	}
 	defer occupied.Close()
 	tcpAddress := reserveTCPAddress(t)
-	result := manager.Sync("client", "session", "request", SyncRequest{
+	result := manager.Sync("client", "session", SyncRequest{
 		Revision: 1,
 		Proxies: []protocol.ProxyDeclaration{
 			tcpProxyDeclaration("tcp", uint16(tcpAddress.Port)),
 			udpProxyDeclaration("udp", uint16(occupied.LocalAddr().(*net.UDPAddr).Port)),
 		},
-	})
+	}, nil)
 	if result.Status != SyncStatusRejected || result.Error == nil || result.Error.ProxyName != "udp" {
 		t.Fatalf("expected UDP preparation rejection, got %+v", result)
 	}
@@ -136,7 +136,7 @@ func TestCoordinatedSyncPreparesBeforePublicationAndRollsBack(t *testing.T) {
 	port := uint16(reserveTCPAddress(t).Port)
 	request := SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("tcp", port)}}
 	called := false
-	result := manager.SyncCoordinated("client", "session", "request", request, func(publish func() bool) bool {
+	result := manager.Sync("client", "session", request, func(publish func() bool) bool {
 		called = true
 		listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: int(port)})
 		if err == nil {
@@ -153,7 +153,7 @@ func TestCoordinatedSyncPreparesBeforePublicationAndRollsBack(t *testing.T) {
 		t.Fatalf("rollback retained listener: %v", err)
 	}
 	listener.Close()
-	result = manager.SyncCoordinated("client", "session", "request", request, func(publish func() bool) bool { return publish() })
+	result = manager.Sync("client", "session", request, func(publish func() bool) bool { return publish() })
 	if result.Status != SyncStatusApplied {
 		t.Fatalf("rollback poisoned the next transaction: %+v", result.Error)
 	}
@@ -171,10 +171,10 @@ func TestNewEndpointRechecksMirrorMembershipAtCommit(t *testing.T) {
 			port := reservePort(t)
 			declaration := protocol.ProxyDeclaration{Name: "test", Type: kind, RemotePort: port}
 			plan := syncCommitPreparation{
-				clientID: "client", sessionID: "session", requestID: "request",
+				clientID: "client", sessionID: "session",
 				request: SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{declaration}},
 			}
-			if result := manager.snapshotSync(&plan, false); result != nil {
+			if result := manager.snapshotSync(&plan); result != nil {
 				t.Fatalf("snapshot: %+v", result.Error)
 			}
 			defer plan.resources.rollback()
@@ -194,7 +194,7 @@ func TestNewEndpointRechecksMirrorMembershipAtCommit(t *testing.T) {
 			if err := manager.ConfigureMirrorGroups(config.ProxyMirrorConfig{}); err != nil {
 				t.Fatal(err)
 			}
-			if retry := manager.Sync("client", "session", "retry", plan.request); retry.Status != SyncStatusApplied {
+			if retry := manager.Sync("client", "session", plan.request, nil); retry.Status != SyncStatusApplied {
 				t.Fatalf("rollback retained the port or revision: %+v", retry.Error)
 			}
 		})

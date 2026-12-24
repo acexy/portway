@@ -3,10 +3,26 @@ package config
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/acexy/portway/internal/protocol"
 )
+
+// Proxy and Forward share the same sorted, disjoint inclusive ranges.
+func portRangeContaining(ranges []PortRange, port uint16) (PortRange, bool) {
+	index := sort.Search(len(ranges), func(i int) bool { return ranges[i].End >= port })
+	if index == len(ranges) || ranges[index].Start > port {
+		return PortRange{}, false
+	}
+	return ranges[index], true
+}
+
+// AllowsPort checks a validated permission for a public Proxy or mirror port.
+func (permission ProxyPermission) AllowsPort(port uint16) bool {
+	_, allowed := portRangeContaining(permission.PortRanges, port)
+	return allowed
+}
 
 func validateGovernedPermissions(permissions GovernedPermissions) error {
 	proxies := permissions.Proxies
@@ -55,13 +71,8 @@ func validateGovernedPermissions(permissions GovernedPermissions) error {
 		}
 		domains[domain] = struct{}{}
 	}
-	if len(proxies.HTTP.PublicSchemes) > 0 {
-		if err := validateHTTPPublicSchemes(
-			proxies.HTTP.PublicSchemes,
-			"permissions.proxies.http.public_schemes",
-		); err != nil {
-			return err
-		}
+	if err := protocol.ValidateHTTPPublicSchemes(proxies.HTTP.PublicSchemes); err != nil {
+		return fmt.Errorf("permissions.proxies.http.public_schemes: %w", err)
 	}
 	return validateGovernedLimits(permissions)
 }

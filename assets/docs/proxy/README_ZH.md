@@ -40,7 +40,7 @@ portwayd 公共 Listener -> 已授权 Proxy -> Data Link -> portway
 5. 客户端连接配置的本地 IP 和端口并中继流量。
 
 TCP 保留字节流和半关闭语义；UDP 保留数据报边界，并通过有界 Association 隔离
-访问者；HTTP 保留请求、流式响应和 Upgrade 行为。公网 HTTPS 在 `portwayd` 终止
+访问者。HTTP 支持流式传输和 WebSocket 升级。公网 HTTPS 在 `portwayd` 终止
 TLS，客户端侧源站接收 HTTP。
 
 ## 普通 Proxy 配置
@@ -123,6 +123,10 @@ proxies:
 
 DNS 必须将域名指向 `portwayd`。使用 HTTPS 时，SNI 与 HTTP `Host` 必须匹配。
 本地服务使用 HTTP；Portway 当前不提供 HTTPS 回源、TLS 透传、ACME 或 HTTP/3。
+
+公网 HTTP 支持直接使用 HTTP/2（Prior Knowledge）。HTTP/1.1 的 `Upgrade: h2c`
+请求会收到 400。压缩方式由访问者和源站协商。代理拒绝携带正文的 HTTP/1 请求时
+会在发送响应后关闭该连接，避免上传停滞导致错误响应无法及时送达。
 
 ## 镜像 Proxy
 

@@ -53,6 +53,9 @@ func TestValidateVirtualNetworkConfigRejectsUnsafeValues(t *testing.T) {
 		message string
 	}{
 		{"public CIDR", func(value *VirtualNetworkConfig) { value.CIDR = "8.8.8.0/24" }, "private IPv4 CIDR"},
+		{"partly public CIDR", func(value *VirtualNetworkConfig) {
+			value.CIDR, value.ServerIP = "10.0.0.0/7", "10.0.0.1"
+		}, "private IPv4 CIDR"},
 		{"network server IP", func(value *VirtualNetworkConfig) { value.ServerIP = "172.20.0.0" }, "usable host"},
 		{"channel limit", func(value *VirtualNetworkConfig) { value.PacketChannels = 9 }, "packet_channels"},
 		{"duplicate node IP", func(value *VirtualNetworkConfig) {

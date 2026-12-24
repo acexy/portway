@@ -14,34 +14,38 @@ import (
 const maxPublicHTTPConnections = 4096
 const publicTLSHandshakeTimeout = 10 * time.Second
 
-// publicHTTPAdmission owns both public listeners' connection slots, including
-// idle, pre-header and hijacked connections. Closing the socket releases its slot.
-type publicHTTPAdmission struct {
+// httpAdmission counts sockets until Close, including pre-header, idle and
+// hijacked connections. Only the public HTTP and HTTPS listeners share a budget.
+type httpAdmission struct {
 	mutex       sync.Mutex
-	connections map[*publicHTTPConnection]struct{}
+	connections map[*admittedHTTPConnection]struct{}
 	limit       int
 	closed      bool
 	handshakes  sync.WaitGroup
 }
 
-type publicHTTPListener struct {
+func newHTTPAdmission(limit int) *httpAdmission {
+	return &httpAdmission{limit: limit, connections: make(map[*admittedHTTPConnection]struct{})}
+}
+
+type admittedHTTPListener struct {
 	net.Listener
-	admission *publicHTTPAdmission
+	admission *httpAdmission
 	tlsConfig *tls.Config
 }
 
-type publicHTTPConnection struct {
+type admittedHTTPConnection struct {
 	net.Conn
 	once      sync.Once
-	admission *publicHTTPAdmission
+	admission *httpAdmission
 	timer     *time.Timer
 }
 
-func (admission *publicHTTPAdmission) wrap(listener net.Listener, configuration *tls.Config) net.Listener {
-	return &publicHTTPListener{Listener: listener, admission: admission, tlsConfig: configuration}
+func (admission *httpAdmission) wrap(listener net.Listener, configuration *tls.Config) net.Listener {
+	return &admittedHTTPListener{Listener: listener, admission: admission, tlsConfig: configuration}
 }
 
-func (listener *publicHTTPListener) Accept() (net.Conn, error) {
+func (listener *admittedHTTPListener) Accept() (net.Conn, error) {
 	for {
 		connection, err := listener.Listener.Accept()
 		if err != nil {
@@ -59,7 +63,7 @@ func (listener *publicHTTPListener) Accept() (net.Conn, error) {
 			_ = connection.Close()
 			continue
 		}
-		tracked := &publicHTTPConnection{Conn: connection, admission: admission}
+		tracked := &admittedHTTPConnection{Conn: connection, admission: admission}
 		admission.connections[tracked] = struct{}{}
 		var accepted net.Conn = tracked
 		if listener.tlsConfig != nil {
@@ -84,7 +88,7 @@ func (listener *publicHTTPListener) Accept() (net.Conn, error) {
 	}
 }
 
-func (connection *publicHTTPConnection) Close() error {
+func (connection *admittedHTTPConnection) Close() error {
 	var err error
 	connection.once.Do(func() {
 		err = connection.Conn.Close()
@@ -99,7 +103,7 @@ func (connection *publicHTTPConnection) Close() error {
 }
 
 // CloseWrite preserves half-close for hijacked public HTTP connections.
-func (connection *publicHTTPConnection) CloseWrite() error {
+func (connection *admittedHTTPConnection) CloseWrite() error {
 	closeWriter, ok := connection.Conn.(interface{ CloseWrite() error })
 	if !ok {
 		return errors.New("public HTTP connection does not support write half-close")
@@ -108,7 +112,7 @@ func (connection *publicHTTPConnection) CloseWrite() error {
 }
 
 // CloseRead preserves read half-close for hijacked public HTTP connections.
-func (connection *publicHTTPConnection) CloseRead() error {
+func (connection *admittedHTTPConnection) CloseRead() error {
 	closeReader, ok := connection.Conn.(interface{ CloseRead() error })
 	if !ok {
 		return errors.New("public HTTP connection does not support read half-close")
@@ -116,7 +120,7 @@ func (connection *publicHTTPConnection) CloseRead() error {
 	return closeReader.CloseRead()
 }
 
-func (admission *publicHTTPAdmission) close() {
+func (admission *httpAdmission) close() {
 	admission.mutex.Lock()
 	admission.closed = true
 	connections := coll.MapKeys(admission.connections)
@@ -127,7 +131,7 @@ func (admission *publicHTTPAdmission) close() {
 	admission.handshakes.Wait()
 }
 
-// Keep public connections attached to the server lifecycle, including TLS handshakes.
-func publicHTTPBaseContext(ctx context.Context) func(net.Listener) context.Context {
+// Attach requests to the lifetime of the owning server.
+func httpBaseContext(ctx context.Context) func(net.Listener) context.Context {
 	return func(net.Listener) context.Context { return ctx }
 }

@@ -13,8 +13,7 @@ Portway 可以在不重启 `portwayd` 的情况下更新认证、授权和服务
 - `authentication.managed_clients_path`；
 - 上述目录第一层的普通 `*.yaml` 文件。
 
-认证目录不递归扫描，拒绝符号链接。相对目录以服务端配置文件所在目录为基准，
-不依赖任意的进程工作目录。
+认证目录只扫描第一层，拒绝符号链接。相对目录遵循[配置文件路径规则](../getting-started/README_ZH.md#命令与配置文件)。
 
 ## 完整候选与原子发布
 
@@ -34,7 +33,9 @@ Portway 可以在不重启 `portwayd` 的情况下更新认证、授权和服务
 Binding 和代理行为均保持不变。
 
 如果服务端因为 `shared_token` 为空，或未配置独立认证目录且省略该字段，而在启动时
-自动生成了 Shared Token，后续扫描会复用同一个有效 Token，不会静默生成新凭据。
+自动生成了 Shared Token，后续扫描会复用同一个有效 Token。从禁用 Shared 或使用显式
+Token 切换到自动生成需要重启，包括移除最后一个独立认证目录且省略 `shared_token`
+的情况。要通过热加载启用 Shared，请指定显式 Token。
 
 ## 哪些修改需要重启
 
@@ -42,7 +43,7 @@ Binding 和代理行为均保持不变。
 |---|---|
 | 在线更新 | `log_level`、显式 Shared Token、认证目录路径和内容、客户端权限与配额、Managed 声明、[镜像组](../proxy-mirroring/README_ZH.md)、[Forward](../forward/README_ZH.md) 规则、开关和 UDP 参数 |
 | 有条件更新 | [VNet](../vnetwork/README_ZH.md) 可在线更新，但切换有效 `virtual_network.network_mode` 需要重启。已启用 HTTPS 时，可整体替换 `proxies.https.certificates` 的条目、路径和证书内容。校验失败会保留旧证书集合。 |
-| 重启 | `transport.*`（含 QUIC 证书）、`proxies.bind_ip`、`proxies.http.*`、`proxies.https.listen_address`、`proxies.udp.*`、`security.*`、`operations.*`。将显式 Shared Token 改为空值以重新生成也需要重启。 |
+| 重启 | `transport.*`（含 QUIC 证书）、`proxies.bind_ip`、`proxies.http.*`、`proxies.https.listen_address`、`proxies.udp.*`、`security.*`、`operations.*`。 |
 
 出现 `restart_required` 时，整批修改均未生效。拒绝列表文件的内容可[独立更新](../security/README_ZH.md)。
 修改 `portway` 本地 YAML 后需要重启客户端，重连不会重读文件。
@@ -50,6 +51,7 @@ Binding 和代理行为均保持不变。
 ## 哪些连接会中断
 
 - 更换 Shared Token 会吊销全部 Shared 会话。独立 Token 或 Governed 权限变化只吊销对应客户端，包括恢复状态、绑定、待用票据和活动链路。
+- 新增 Governed 或 Managed 记录会保留其 ClientID。占用该 ID 的 Shared 会话会断开并失去恢复资格。Shared Token 不变时，其他 Shared 会话继续运行。
 - 关闭 `forwards.enabled` 会断开 Forward 流量并停止监听，保留声明、权限、控制会话和 Proxy。关闭期间连接的客户端也保持在线，并记录 `forward_disabled`。重新开启时在原会话中恢复仍获授权的监听。
 - 仅修改 Managed 声明时，各客户端独立切换。离线客户端下次连接时获取最新配置。
 

@@ -176,6 +176,9 @@ portwayd vnetwork uninstall
 分别输出 `Installed` 和 `Repaired`，`uninstall` 输出稳定的删除结果。Windows UAC 操作会
 把结果回传到原终端，输出重定向时行为保持不变。
 
+Linux 安装、修复和运行时统一使用 MTU 1150。若旧接口未被占用、归属和现有配置
+可验证且权限足够，启动时会自动迁移旧 MTU。
+
 Linux 客户端只能在认证后获得网络参数，因此没有 install、repair 命令，只提供
 `portway vnetwork uninstall`。卸载按名称删除唯一的 `portway0` 网络，但会拒绝删除正被
 Portway 进程锁定的网络。Windows amd64 的客户端和服务端都提供 `vnetwork status` 和
@@ -192,6 +195,8 @@ Windows 运行期地址变更会原地迁移现有 Adapter；启动前会替换�
   Helper；没有有效 sudo 授权缓存时可能要求交互输入密码，脱离终端的进程无法在启动后
   再发起密码询问。
 - Windows amd64 上为启用 VNet 的进程申请 UAC；其他 Windows 架构不受支持。
+- 整个 CIDR 必须位于私有 IPv4 地址段内，至少有两个可用主机地址。网络地址和
+  广播地址不可分配给节点。
 - CIDR 不应与局域网、云路由、容器网络或其他 VPN 重叠。Portway 会拒绝检测到的冲突，
   而不会替换外部路由。
 - `tun` 模式下，应用应绑定虚拟地址或适当的通配地址。只有确实需要将同端口流量送到

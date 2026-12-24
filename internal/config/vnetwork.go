@@ -6,6 +6,7 @@ import (
 	"net/netip"
 
 	"github.com/acexy/portway/internal/protocol"
+	"github.com/acexy/portway/internal/vnet/packet"
 )
 
 const (
@@ -19,18 +20,11 @@ func validateVirtualNetworkConfig(configuration VirtualNetworkConfig) error {
 		configuration.NetworkMode != VNetNetworkModeLoopback {
 		return errors.New("virtual_network.network_mode must be tun or loopback")
 	}
-	prefix, err := netip.ParsePrefix(configuration.CIDR)
-	if err != nil || !prefix.Addr().Is4() || prefix != prefix.Masked() ||
-		prefix.String() != configuration.CIDR {
-		return errors.New("virtual_network.cidr must be a canonical private IPv4 CIDR")
+	network, err := packet.ParseNetwork(configuration.CIDR)
+	if err != nil {
+		return fmt.Errorf("virtual_network.cidr %w", err)
 	}
-	if !prefix.Addr().IsPrivate() {
-		return errors.New("virtual_network.cidr must be a private IPv4 CIDR")
-	}
-	if prefix.Bits() > 30 {
-		return errors.New("virtual_network.cidr must contain at least two usable addresses")
-	}
-	serverIP, err := parseVNetHost(prefix, configuration.ServerIP)
+	serverIP, err := network.ParseHost(configuration.ServerIP)
 	if err != nil {
 		return fmt.Errorf("virtual_network.server_ip: %w", err)
 	}
@@ -60,7 +54,7 @@ func validateVirtualNetworkConfig(configuration VirtualNetworkConfig) error {
 			return fmt.Errorf("%s.client_id is duplicated", field)
 		}
 		clientIDs[node.ClientID] = struct{}{}
-		address, parseError := parseVNetHost(prefix, node.IP)
+		address, parseError := network.ParseHost(node.IP)
 		if parseError != nil {
 			return fmt.Errorf("%s.ip: %w", field, parseError)
 		}
@@ -119,26 +113,4 @@ func validateVNetPorts(field string, ports VNetPortPermissions) error {
 
 func vnetPortsConfigured(ports VNetPortPermissions) bool {
 	return len(ports.TCP.PortRanges) != 0 || len(ports.UDP.PortRanges) != 0
-}
-
-func parseVNetHost(prefix netip.Prefix, source string) (netip.Addr, error) {
-	address, err := netip.ParseAddr(source)
-	if err != nil || !address.Is4() || address.String() != source {
-		return netip.Addr{}, errors.New("must be a canonical IPv4 address")
-	}
-	if !prefix.Contains(address) {
-		return netip.Addr{}, errors.New("must belong to virtual_network.cidr")
-	}
-	if address == prefix.Addr() || address == ipv4Broadcast(prefix) {
-		return netip.Addr{}, errors.New("must be a usable host address")
-	}
-	return address, nil
-}
-
-func ipv4Broadcast(prefix netip.Prefix) netip.Addr {
-	bytes := prefix.Addr().As4()
-	hostBits := 32 - prefix.Bits()
-	value := uint32(bytes[0])<<24 | uint32(bytes[1])<<16 | uint32(bytes[2])<<8 | uint32(bytes[3])
-	value |= uint32(1<<hostBits) - 1
-	return netip.AddrFrom4([4]byte{byte(value >> 24), byte(value >> 16), byte(value >> 8), byte(value)})
 }

@@ -40,6 +40,8 @@ func TestConfigurationRejectionRetryPolicy(t *testing.T) {
 		retryable     bool
 		protocolError bool
 	}{
+		{"no code", "", true, true},
+		{"invalid code", "unknown\ncode", true, true},
 		{"inactive", "session_inactive", true, false},
 		{"port conflict", "port_conflict", false, false},
 		{"incorrect permanent flag", "session_inactive", false, true},

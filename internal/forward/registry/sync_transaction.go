@@ -29,7 +29,7 @@ func (registry *Registry) BeginSync(
 	authenticationContext authentication.Context,
 	maxActiveLinks int,
 	declarations []protocol.ForwardDeclaration,
-) (*SyncTransaction, *protocol.ForwardError) {
+) (*SyncTransaction, *SyncError) {
 	if validationError := registry.Validate(authenticationContext, declarations); validationError != nil {
 		return nil, validationError
 	}
@@ -37,7 +37,7 @@ func (registry *Registry) BeginSync(
 	registry.mutex.Lock()
 	if registry.closed {
 		registry.mutex.Unlock()
-		return nil, forwardError(protocol.ForwardErrorSessionInactive, "", "Forward Registry is closed")
+		return nil, newSyncError(protocol.ForwardErrorSessionInactive, "", "Forward Registry is closed")
 	}
 
 	key := sessionKey{clientID: clientID, sessionID: sessionID}
@@ -59,7 +59,7 @@ func (registry *Registry) BeginSync(
 		if err != nil {
 			registry.mutex.Unlock()
 			transaction.registry = nil
-			return nil, forwardError(
+			return nil, newSyncError(
 				protocol.ForwardErrorInvalidRequest,
 				declaration.Name,
 				"generate Forward Binding",

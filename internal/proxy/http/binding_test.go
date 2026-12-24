@@ -52,36 +52,20 @@ func (body *blockingRequestBody) Close() error {
 }
 
 func TestReverseProxyReturnsGatewayTimeoutForUpstreamTimeout(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	broker := link.NewBroker(ctx)
-	binding := NewBinding(
-		ctx,
-		config.DefaultServer().Proxies.HTTP.HTTPConfig,
-		"client",
-		"binding-one",
-		"app.example.com",
-		broker,
-		NewConnectionLimiter(1),
-		nil,
-	)
+	binding, cleanup := newTestBinding(t, config.DefaultServer().Proxies.HTTP.HTTPConfig)
+	defer cleanup()
 	binding.proxy.Transport = timeoutRoundTripper(
 		func(*stdhttp.Request) (*stdhttp.Response, error) {
 			return nil, upstreamTimeoutError{}
 		},
 	)
-	t.Cleanup(func() {
-		binding.Close()
-		cancel()
-		broker.Close()
-	})
-
 	request := httptest.NewRequest(
 		stdhttp.MethodGet,
 		"http://app.example.com/resource",
 		nil,
 	)
 	response := httptest.NewRecorder()
-	result := binding.ServeHTTPResult(response, request)
+	result := binding.ServeHTTPResult(binding.requests, response, request)
 	if response.Code != stdhttp.StatusGatewayTimeout {
 		t.Fatalf("response status = %d, want %d", response.Code, stdhttp.StatusGatewayTimeout)
 	}
@@ -123,7 +107,7 @@ func TestReverseProxyReturnsServiceUnavailableForBackendCapacity(t *testing.T) {
 			return nil, capacityError
 		})
 		response := httptest.NewRecorder()
-		result := binding.ServeHTTPResult(response,
+		result := binding.ServeHTTPResult(binding.requests, response,
 			httptest.NewRequest(stdhttp.MethodGet, "http://app.example.com/", nil))
 		if response.Code != stdhttp.StatusServiceUnavailable || result.ErrorCode != "capacity_exceeded" {
 			t.Fatalf("unexpected capacity response: %+v", result)
@@ -144,7 +128,7 @@ func TestReverseProxyRejectsOversizedRequestBody(t *testing.T) {
 	request.ContentLength = -1
 	response := httptest.NewRecorder()
 
-	result := binding.ServeHTTPResult(response, request)
+	result := binding.ServeHTTPResult(binding.requests, response, request)
 
 	if response.Code != stdhttp.StatusRequestEntityTooLarge {
 		t.Fatalf("response status = %d, want %d", response.Code, stdhttp.StatusRequestEntityTooLarge)
@@ -169,35 +153,42 @@ func TestNormalizeRequestHost(t *testing.T) {
 	}
 }
 
-func TestRequestBodyTimeoutInterruptsPublicSocketRead(t *testing.T) {
-	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
-	configuration.RequestBodyTimeout = 50 * time.Millisecond
-	binding, cleanup := newTestBinding(t, configuration)
-	defer cleanup()
-	binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
-		_, err := io.Copy(io.Discard, request.Body)
-		return nil, err
-	})
-	server := httptest.NewServer(binding)
-	defer server.Close()
-	connection, err := net.DialTimeout("tcp", server.Listener.Addr().String(), time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer connection.Close()
-	if err := connection.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.WriteString(connection, "POST / HTTP/1.1\r\nHost: app.example.com\r\nContent-Length: 10\r\n\r\na"); err != nil {
-		t.Fatal(err)
-	}
-	response, err := stdhttp.ReadResponse(bufio.NewReader(connection), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != stdhttp.StatusRequestTimeout {
-		t.Fatalf("stalled upload returned %d", response.StatusCode)
+func TestStalledUploadReturnsHTTPError(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		timeout time.Duration
+		maxSize int64
+		status  int
+	}{
+		{"timeout", 50 * time.Millisecond, 0, stdhttp.StatusRequestTimeout},
+		{"known_oversize", 0, 4, stdhttp.StatusRequestEntityTooLarge},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
+			configuration.RequestBodyTimeout = test.timeout
+			configuration.MaxRequestBodyBytes = test.maxSize
+			binding, cleanup := newTestBinding(t, configuration)
+			defer cleanup()
+			binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+				if test.maxSize > 0 {
+					t.Error("oversized request reached upstream")
+				}
+				_, err := io.Copy(io.Discard, request.Body)
+				return nil, err
+			})
+			server := httptest.NewServer(binding)
+			defer server.Close()
+			connection := startStalledUpload(t, server)
+			defer connection.Close()
+			response, err := stdhttp.ReadResponse(bufio.NewReader(connection), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != test.status {
+				t.Fatalf("stalled upload returned %d, want %d", response.StatusCode, test.status)
+			}
+		})
 	}
 }
 
@@ -214,7 +205,7 @@ func TestReverseProxyTimesOutRequestBody(t *testing.T) {
 	request := httptest.NewRequest(stdhttp.MethodPost, "http://app.example.com/", body)
 	response := httptest.NewRecorder()
 
-	result := binding.ServeHTTPResult(response, request)
+	result := binding.ServeHTTPResult(binding.requests, response, request)
 
 	if response.Code != stdhttp.StatusRequestTimeout {
 		t.Fatalf("response status = %d, want %d", response.Code, stdhttp.StatusRequestTimeout)
@@ -241,22 +232,12 @@ func newTestBinding(t *testing.T, configuration config.HTTPConfig) (*Binding, fu
 }
 
 func TestReverseProxyForwardsValidatedClientIPChain(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	broker := link.NewBroker(ctx)
-	binding := NewBinding(
-		ctx,
-		config.DefaultServer().Proxies.HTTP.HTTPConfig,
-		"client",
-		"binding-one",
-		"app.example.com",
-		broker,
-		NewConnectionLimiter(1),
-		nil,
-	)
-	var forwardedFor string
+	binding, cleanup := newTestBinding(t, config.DefaultServer().Proxies.HTTP.HTTPConfig)
+	defer cleanup()
+	var forwarded stdhttp.Header
 	binding.proxy.Transport = timeoutRoundTripper(
 		func(request *stdhttp.Request) (*stdhttp.Response, error) {
-			forwardedFor = request.Header.Get("X-Forwarded-For")
+			forwarded = request.Header.Clone()
 			return &stdhttp.Response{
 				StatusCode: stdhttp.StatusNoContent,
 				Header:     make(stdhttp.Header),
@@ -264,17 +245,11 @@ func TestReverseProxyForwardsValidatedClientIPChain(t *testing.T) {
 			}, nil
 		},
 	)
-	t.Cleanup(func() {
-		binding.Close()
-		cancel()
-		broker.Close()
-	})
-
 	rulesPath := filepath.Join(t.TempDir(), "deny.txt")
 	if err := os.WriteFile(rulesPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	filter, err := ipfilter.New(ctx, logging.New("http-forward-test"), rulesPath)
+	filter, err := ipfilter.New(t.Context(), logging.New("http-forward-test"), rulesPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +265,11 @@ func TestReverseProxyForwardsValidatedClientIPChain(t *testing.T) {
 		nil,
 	)
 	request.Header.Set("X-Real-IP", "198.51.100.10, 203.0.113.20")
+	request.Header.Set("Forwarded", "for=192.0.2.99")
 	request.Header.Set("X-Forwarded-For", "192.0.2.99")
+	request.Header.Set("X-Forwarded-Proto", "https")
+	request.Header.Set("X-Forwarded-Host", "other.example.com")
+	request.Header.Set("X-Forwarded-Prefix", "/public")
 	request = request.WithContext(
 		ipfilter.HTTPConnectionContext(request.Context(), serverConnection),
 	)
@@ -300,8 +279,10 @@ func TestReverseProxyForwardsValidatedClientIPChain(t *testing.T) {
 	if response.Code != stdhttp.StatusNoContent {
 		t.Fatalf("response status = %d, want %d", response.Code, stdhttp.StatusNoContent)
 	}
-	if forwardedFor != "198.51.100.10, 203.0.113.20" {
-		t.Fatalf("X-Forwarded-For = %q", forwardedFor)
+	if forwarded.Get("Forwarded") != "" || forwarded.Get("X-Forwarded-For") != "198.51.100.10, 203.0.113.20" ||
+		forwarded.Get("X-Forwarded-Host") != "app.example.com" || forwarded.Get("X-Forwarded-Proto") != "http" ||
+		forwarded.Get("X-Forwarded-Prefix") != "/public" {
+		t.Fatalf("unexpected forwarding headers: %v", forwarded)
 	}
 }
 

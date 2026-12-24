@@ -7,6 +7,9 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/acexy/portway/internal/limits"
 )
 
 func TestReadControlRejectsInvalidHeaderBeforeReadingBody(t *testing.T) {
@@ -14,6 +17,7 @@ func TestReadControlRejectsInvalidHeaderBeforeReadingBody(t *testing.T) {
 		name   string
 		mutate func([]byte)
 	}{
+		{"magic", func(header []byte) { header[0]++ }},
 		{"version", func(header []byte) { header[4]++ }},
 		{"encoding", func(header []byte) { header[5]++ }},
 		{"flags", func(header []byte) { header[7] = 1 }},
@@ -40,6 +44,14 @@ func TestControlJSONAndTruncatedFrameBoundaries(t *testing.T) {
 		`{"type":"ping","payload":{}} {}`,
 		`{"type":"ping","payload":{}} garbage`,
 		`{"payload":{}}`,
+		`{"type":"bad\nname","payload":{}}`,
+		`{"type":"` + strings.Repeat("x", 65) + `","payload":{}}`,
+		`{"type":"ping","type":"pong","payload":{}}`,
+		`{"TYPE":"ping","payload":{}}`,
+		`{"type":"ping"}`,
+		`{"type":"ping","payload":null}`,
+		`{"type":"ping","payload":[]}`,
+		"{\"type\":\"\xff\",\"payload\":{}}",
 		`{"type":"ping","request_id":"invalid id","payload":{}}`,
 	} {
 		var frame bytes.Buffer
@@ -52,7 +64,10 @@ func TestControlJSONAndTruncatedFrameBoundaries(t *testing.T) {
 			t.Fatalf("invalid envelope accepted: %v", err)
 		}
 	}
-	for _, payload := range []string{`{"sequence":1} {}`, `{"sequence":1} garbage`, ""} {
+	for _, payload := range []string{
+		`{"sequence":1} {}`, `{"sequence":1} garbage`, "", "null",
+		`{"Sequence":1}`, `{"sequence":1,"sequence":2}`, `{"sequence":1,"unexpected":true}`,
+	} {
 		var heartbeat Heartbeat
 		if err := DecodePayload(Envelope{Type: MessagePing, Payload: []byte(payload)}, &heartbeat); !errors.Is(err, ErrInvalidControlMessage) {
 			t.Fatalf("invalid payload accepted: %v", err)
@@ -69,6 +84,35 @@ func TestControlJSONAndTruncatedFrameBoundaries(t *testing.T) {
 	}
 }
 
+func TestDecodePayloadBoundsControlArrays(t *testing.T) {
+	for _, test := range []struct {
+		payload any
+		field   string
+		limit   int
+	}{
+		{&ClientHello{}, "capabilities", maxCapabilities},
+		{&ServerHello{}, "capabilities", maxCapabilities},
+		{&SyncConfigurationResult{}, "proxies", limits.HardMaxBindingsPerClient},
+		{&SyncConfigurationResult{}, "forwards", limits.HardMaxBindingsPerClient},
+		{&ManagedConfigPrepare{}, "proxies", limits.HardMaxBindingsPerClient},
+		{&ManagedConfigPrepare{}, "forwards", limits.HardMaxBindingsPerClient},
+		{&ManagedConfigActivate{}, "forwards", limits.HardMaxBindingsPerClient},
+		{&VNetPeerOffer{}, "candidates", VNetMaximumPeerCandidates},
+	} {
+		// Empty elements isolate the decoder's count limit from semantic validation.
+		decode := func(count int) error {
+			items := strings.Repeat("null,", count-1) + "null"
+			return DecodePayload(Envelope{Payload: []byte(`{"` + test.field + `":[` + items + `]}`)}, test.payload)
+		}
+		if err := decode(test.limit); err != nil {
+			t.Fatalf("%T.%s at limit: %v", test.payload, test.field, err)
+		}
+		if err := decode(test.limit + 1); !errors.Is(err, ErrInvalidControlMessage) {
+			t.Errorf("%T.%s over limit: %v", test.payload, test.field, err)
+		}
+	}
+}
+
 func TestControlFrameRoundTrip(t *testing.T) {
 	t.Parallel()
 
@@ -78,6 +122,9 @@ func TestControlFrameRoundTrip(t *testing.T) {
 		t.Fatalf("write control frame: %v", err)
 	}
 
+	if version := buffer.Bytes()[4]; version != 1 {
+		t.Fatalf("wire version = %d, want 1", version)
+	}
 	envelope, err := ReadControl(&buffer)
 	if err != nil {
 		t.Fatalf("read control frame: %v", err)
@@ -95,43 +142,13 @@ func TestControlFrameRoundTrip(t *testing.T) {
 	}
 }
 
-func TestDecodePayloadRejectsUnknownFields(t *testing.T) {
-	t.Parallel()
-
-	envelope := Envelope{
-		Type:    MessagePing,
-		Payload: []byte(`{"sequence":1,"unexpected":true}`),
-	}
-	var heartbeat Heartbeat
-	err := DecodePayload(envelope, &heartbeat)
-	if err == nil || !strings.Contains(err.Error(), "unknown field") {
-		t.Fatalf("expected unknown field error, got %v", err)
-	}
-	if !errors.Is(err, ErrInvalidControlMessage) {
-		t.Fatalf("error = %v, want ErrInvalidControlMessage", err)
-	}
-}
-
-func TestReadControlClassifiesInvalidFrame(t *testing.T) {
-	t.Parallel()
-
-	frame := make([]byte, controlHeaderSize)
-	copy(frame, "NOPE")
-	if _, err := ReadControl(bytes.NewReader(frame)); !errors.Is(
-		err,
-		ErrInvalidControlMessage,
-	) {
-		t.Fatalf("ReadControl() error = %v, want ErrInvalidControlMessage", err)
-	}
-}
-
-func TestRequestIDValidationBoundsReplayCacheKeys(t *testing.T) {
-	valid := strings.Repeat("a", maxRequestIDBytes)
-	if err := ValidateRequestID(valid); err != nil {
+func TestControlIDBoundsAndRequestEncoding(t *testing.T) {
+	valid := strings.Repeat("a", maxControlIDBytes)
+	if err := ValidateControlID(valid); err != nil {
 		t.Fatalf("valid request ID rejected: %v", err)
 	}
 	for _, invalid := range []string{"", valid + "a", "has space", "padded="} {
-		if err := ValidateRequestID(invalid); err == nil {
+		if err := ValidateControlID(invalid); err == nil {
 			t.Fatalf("invalid request ID %q was accepted", invalid)
 		}
 	}
@@ -139,39 +156,21 @@ func TestRequestIDValidationBoundsReplayCacheKeys(t *testing.T) {
 	if err := WriteControlWithRequestID(
 		&buffer,
 		MessagePing,
-		strings.Repeat("x", maxRequestIDBytes+1),
+		strings.Repeat("x", maxControlIDBytes+1),
 		Heartbeat{},
 	); err == nil {
 		t.Fatal("oversized request ID was written")
 	}
 }
 
-func TestCloseSessionFrameRoundTrip(t *testing.T) {
-	t.Parallel()
-
-	var buffer bytes.Buffer
-	expected := CloseSession{
-		SessionID: "current-session",
-		Reason:    CloseReasonClientShutdown,
+func TestForwardTimeoutWireUnits(t *testing.T) {
+	const payload = `{"name":"dns","type":"udp","binding_id":"test","generation":2,"udp":{"association_idle_timeout":3000000000,"link_write_timeout":250000000}}`
+	var activated ForwardBindingActivated
+	if err := DecodePayload(Envelope{Type: MessageForwardBindingActivated, Payload: []byte(payload)}, &activated); err != nil {
+		t.Fatal(err)
 	}
-	if err := WriteControl(&buffer, MessageCloseSession, expected); err != nil {
-		t.Fatalf("write close session frame: %v", err)
-	}
-
-	envelope, err := ReadControl(&buffer)
-	if err != nil {
-		t.Fatalf("read close session frame: %v", err)
-	}
-	if envelope.Type != MessageCloseSession {
-		t.Fatalf("unexpected message type: %s", envelope.Type)
-	}
-
-	var actual CloseSession
-	if err := DecodePayload(envelope, &actual); err != nil {
-		t.Fatalf("decode close session: %v", err)
-	}
-	if actual != expected {
-		t.Fatalf("unexpected close session: %#v", actual)
+	if activated.UDP == nil || activated.UDP.AssociationIdleTimeout != 3*time.Second || activated.UDP.LinkWriteTimeout != 250*time.Millisecond {
+		t.Fatal("Forward timeouts must use nanoseconds")
 	}
 }
 

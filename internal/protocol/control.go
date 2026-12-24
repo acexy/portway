@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	stdjson "encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +16,10 @@ const (
 	controlHeaderSize      = 12
 	controlEncodingJSON    = 1
 	maxControlPayloadBytes = 1024 * 1024
-	maxRequestIDBytes      = 128
+	maxControlIDBytes      = 128
+	maxControlNameBytes    = 64
+	maxCapabilities        = 32
+	maxCapabilityBytes     = 64
 )
 
 // ErrInvalidControlMessage indicates malformed framing or message content from
@@ -24,6 +28,24 @@ var ErrInvalidControlMessage = errors.New("invalid control message")
 
 // MessageType identifies a control protocol message.
 type MessageType string
+
+// Unknown message types and error codes can appear in diagnostics before dispatch.
+func validControlName(name string) bool {
+	if len(name) == 0 || len(name) > maxControlNameBytes {
+		return false
+	}
+	for _, character := range name {
+		if (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidErrorDetail bounds remote diagnostics before they reach logs or callers.
+func ValidErrorDetail(code, message string) bool {
+	return validControlName(code) && (message == "" || validateControlText("error message", message, 512) == nil)
+}
 
 // Capability identifies one negotiated control or proxy capability.
 type Capability string
@@ -39,6 +61,28 @@ const (
 	CapabilityVNetLoopback Capability = "vnet_loopback"
 	CapabilityVNetP2PQUIC  Capability = "vnet_p2p_quic"
 )
+
+// ValidateCapabilities bounds the set retained for the lifetime of a Session.
+// Unknown optional advertisements are filtered during negotiation.
+func ValidateCapabilities(capabilities []Capability) error {
+	if len(capabilities) > maxCapabilities {
+		return errors.New("too many capabilities")
+	}
+	seen := make(map[Capability]bool, len(capabilities))
+	for _, capability := range capabilities {
+		if len(capability) == 0 || len(capability) > maxCapabilityBytes || seen[capability] {
+			return errors.New("invalid or duplicate capability")
+		}
+		seen[capability] = true
+	}
+	if !seen[CapabilityJSONControl] {
+		return errors.New("missing json-control capability")
+	}
+	if !seen[CapabilityVNetIPv4] && (seen[CapabilityVNetLoopback] || seen[CapabilityVNetP2PQUIC]) {
+		return errors.New("missing VNet IPv4 capability")
+	}
+	return nil
+}
 
 // ManagementMode identifies who owns a client's proxy configuration.
 type ManagementMode string
@@ -232,14 +276,20 @@ type EncodedControl struct {
 
 // EncodeControl validates and encodes without holding the connection's write gate.
 func EncodeControl(messageType MessageType, requestID string, payload any) (EncodedControl, error) {
+	if !validControlName(string(messageType)) {
+		return EncodedControl{}, fmt.Errorf("%w: invalid message type", ErrInvalidControlMessage)
+	}
 	if requestID != "" {
-		if err := ValidateRequestID(requestID); err != nil {
+		if err := ValidateControlID(requestID); err != nil {
 			return EncodedControl{}, err
 		}
 	}
 	payloadBytes, err := json.ToBytesError(payload)
 	if err != nil {
 		return EncodedControl{}, fmt.Errorf("encode control payload: %w", err)
+	}
+	if !isJSONObject(payloadBytes) {
+		return EncodedControl{}, fmt.Errorf("%w: control payload must be an object", ErrInvalidControlMessage)
 	}
 	envelopeBytes, err := json.ToBytesError(Envelope{
 		Type:      messageType,
@@ -328,98 +378,72 @@ func ReadControl(reader io.Reader) (Envelope, error) {
 	}
 
 	var envelope Envelope
-	decoder := stdjson.NewDecoder(bytes.NewReader(payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&envelope); err != nil {
-		return Envelope{}, fmt.Errorf(
-			"%w: decode control envelope: %v",
-			ErrInvalidControlMessage,
-			err,
-		)
+	if err := decodeControlObject(payload, &envelope); err != nil {
+		return Envelope{}, err
 	}
-	var trailingValue any
-	if err := decoder.Decode(&trailingValue); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return Envelope{}, fmt.Errorf(
-				"%w: decode control envelope: trailing JSON value",
-				ErrInvalidControlMessage,
-			)
-		}
-		return Envelope{}, fmt.Errorf(
-			"%w: decode control envelope: %v",
-			ErrInvalidControlMessage,
-			err,
-		)
+	if !isJSONObject(envelope.Payload) {
+		return Envelope{}, fmt.Errorf("%w: control payload must be an object", ErrInvalidControlMessage)
 	}
-	if envelope.Type == "" {
-		return Envelope{}, fmt.Errorf(
-			"%w: control message type is required",
-			ErrInvalidControlMessage,
-		)
+	if !validControlName(string(envelope.Type)) {
+		return Envelope{}, fmt.Errorf("%w: invalid message type", ErrInvalidControlMessage)
 	}
 	if envelope.RequestID != "" {
-		if err := ValidateRequestID(envelope.RequestID); err != nil {
+		if err := ValidateControlID(envelope.RequestID); err != nil {
 			return Envelope{}, fmt.Errorf("%w: %v", ErrInvalidControlMessage, err)
 		}
 	}
 	return envelope, nil
 }
 
-// ValidateRequestID rejects correlation identifiers that could amplify the
-// bounded replay cache or make operator-visible identifiers ambiguous.
-func ValidateRequestID(requestID string) error {
-	if requestID == "" {
-		return errors.New("request ID is required")
+// ValidateControlID bounds opaque session, request, binding and link identifiers.
+func ValidateControlID(id string) error {
+	if id == "" {
+		return errors.New("control ID is required")
 	}
-	if len(requestID) > maxRequestIDBytes {
-		return fmt.Errorf("request ID exceeds %d bytes", maxRequestIDBytes)
+	if len(id) > maxControlIDBytes {
+		return fmt.Errorf("control ID exceeds %d bytes", maxControlIDBytes)
 	}
-	for index := range len(requestID) {
-		character := requestID[index]
+	for index := range len(id) {
+		character := id[index]
 		if (character >= 'a' && character <= 'z') ||
 			(character >= 'A' && character <= 'Z') ||
 			(character >= '0' && character <= '9') ||
 			character == '-' || character == '_' {
 			continue
 		}
-		return errors.New("request ID must use Base64URL characters without padding")
+		return errors.New("control ID must use Base64URL characters without padding")
 	}
 	return nil
 }
 
 // DecodePayload strictly decodes a control message payload.
 func DecodePayload(envelope Envelope, destination any) error {
-	if len(envelope.Payload) == 0 {
-		return fmt.Errorf(
-			"%w: control message payload is required",
-			ErrInvalidControlMessage,
-		)
+	if !isJSONObject(envelope.Payload) {
+		return fmt.Errorf("%w: control payload must be an object", ErrInvalidControlMessage)
 	}
-	decoder := stdjson.NewDecoder(bytes.NewReader(envelope.Payload))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(destination); err != nil {
-		return fmt.Errorf(
-			"%w: decode %s payload: %v",
-			ErrInvalidControlMessage,
-			envelope.Type,
-			err,
-		)
+	return decodeControlObject(envelope.Payload, destination)
+}
+
+func isJSONObject(data []byte) bool {
+	data = bytes.TrimSpace(data)
+	return len(data) != 0 && data[0] == '{'
+}
+
+// Strict decoding rejects duplicate and case-folded names. Keep the existing
+// nanosecond representation for time.Duration in Forward UDP settings.
+func decodeControlObject(data []byte, destination any) error {
+	err := jsonv2.Unmarshal(data, destination, jsonv2.RejectUnknownMembers(true), stdjson.FormatDurationAsNano(true))
+	if err == nil {
+		return nil
 	}
-	var trailingValue any
-	if err := decoder.Decode(&trailingValue); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return fmt.Errorf(
-				"%w: decode %s payload: trailing JSON value",
-				ErrInvalidControlMessage,
-				envelope.Type,
-			)
+	if request, ok := destination.(*SyncConfiguration); ok {
+		if limit := request.declarationLimitError(data, err); limit != nil {
+			return limit
 		}
-		return fmt.Errorf(
-			"%w: decode %s payload: %v",
-			ErrInvalidControlMessage,
-			envelope.Type,
-			err,
-		)
 	}
-	return nil
+	// Decoder errors can contain untrusted field names or payload fragments.
+	if errors.Is(err, jsonv2.ErrUnknownName) {
+		return fmt.Errorf("%w: unknown field", ErrInvalidControlMessage)
+	}
+	return fmt.Errorf("%w: invalid JSON or field value", ErrInvalidControlMessage)
 }

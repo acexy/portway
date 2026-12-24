@@ -60,8 +60,9 @@ client, where the original local source address is available.
 
 ## Configuration
 
-Forward is disabled by default. The server must enable it and define a global
-allowlist. This example permits only PostgreSQL on `10.20.1.0/24`:
+Omit `forwards` on the server to leave Forward unconfigured. If the section is
+present, it needs at least one rule even when `enabled: false`. The following
+allowlist enables Forward for PostgreSQL on `10.20.1.0/24`.
 
 ```yaml
 transport:
@@ -106,10 +107,10 @@ The application connects to `127.0.0.1:15432`; `portwayd` connects to
 `10.20.1.15:5432`. UDP uses the same shape with `type: udp` and a matching UDP
 server rule.
 
-Targets must be canonical IP addresses rather than hostnames. This keeps policy
-evaluation independent from mutable DNS resolution. A target must match one
-complete rule; Portway does not combine a CIDR from one rule with a port range
-from another.
+Use a canonical unicast IP literal for `target.ip`. The server rejects hostnames,
+wildcards, multicast, `255.255.255.255`, IPv4-mapped IPv6 addresses, and IPv6 zones.
+A wildcard is valid for `listen.ip`. The destination IP, protocol, and port must
+match a single allowlist rule.
 
 ## Authorization models
 

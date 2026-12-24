@@ -3,7 +3,6 @@ package registry
 
 import (
 	"context"
-	"crypto/sha256"
 	"slices"
 	"sync"
 	"time"
@@ -64,9 +63,6 @@ type clientState struct {
 	rolloutPending     bool
 	writer             *control.Writer
 	revision           uint64
-	fingerprint        [sha256.Size]byte
-	lastRequestID      string
-	lastResult         SyncResult
 	authentication     authentication.Context
 	maxActiveLinks     int
 	httpActiveRequests int
@@ -331,9 +327,6 @@ func (manager *Registry) TransferSession(
 	state.rolloutPending = false
 	state.writer = writer
 	state.revision = 0
-	state.fingerprint = [sha256.Size]byte{}
-	state.lastRequestID = ""
-	state.lastResult = SyncResult{}
 	state.authentication = authenticationContext
 	state.maxActiveLinks = maxActiveLinks
 	return retire

@@ -44,9 +44,9 @@ portwayd public listener -> authorized Proxy -> Data Link -> portway
 5. The client connects to the configured local IP and port and relays traffic.
 
 TCP keeps byte-stream and half-close semantics. UDP keeps datagram boundaries
-and isolates visitors with bounded associations. HTTP preserves request,
-streaming response, and Upgrade behavior; public HTTPS terminates TLS on
-`portwayd`, while the client-side origin receives HTTP.
+and isolates visitors with bounded associations. HTTP supports streaming and
+WebSocket upgrades. Public HTTPS terminates TLS on `portwayd`, and the
+client-side origin receives HTTP.
 
 ## Standard Proxy configuration
 
@@ -132,6 +132,11 @@ proxies:
 DNS must point the domain to `portwayd`. For HTTPS, SNI and HTTP `Host` must
 match. The local service speaks HTTP; Portway currently does not provide HTTPS
 origin forwarding, TLS passthrough, ACME, or HTTP/3.
+
+Public HTTP supports HTTP/2 prior knowledge. An HTTP/1.1 `Upgrade: h2c` request
+receives 400. The proxy leaves compression negotiation to the visitor and origin.
+When the proxy rejects an HTTP/1 request with a body, it closes that connection
+after replying so a stalled upload cannot delay the error response.
 
 ## Mirror Proxy
 

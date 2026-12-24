@@ -158,30 +158,19 @@ func (exchange onlineManagedExchange) prepare(
 	preparation protocol.ManagedConfigPrepare,
 	status protocol.ManagedConfigStatus,
 ) error {
-	drainManagedStatus(exchange.session.prepared)
-	drainManagedStatus(exchange.session.applied)
-	if err := exchange.session.writer.Write(
-		protocol.MessageManagedConfigPrepare,
-		preparation,
-	); err != nil {
-		return err
-	}
-	return exchange.session.waitStatus(ctx, exchange.session.prepared, status)
+	return exchange.session.requestStatus(
+		ctx, protocol.MessageManagedConfigPrepare, preparation, protocol.MessageManagedConfigPrepared, status,
+	)
 }
 
 func (exchange onlineManagedExchange) activate(
 	ctx context.Context,
 	activation protocol.ManagedConfigActivate,
 ) error {
-	if err := exchange.session.writer.Write(
-		protocol.MessageManagedConfigActivate,
-		activation,
-	); err != nil {
-		return err
-	}
-	return exchange.session.waitStatus(ctx, exchange.session.applied, protocol.ManagedConfigStatus{
-		Revision: activation.Revision, Digest: activation.Digest,
-	})
+	return exchange.session.requestStatus(
+		ctx, protocol.MessageManagedConfigActivate, activation, protocol.MessageManagedConfigApplied,
+		protocol.ManagedConfigStatus{Revision: activation.Revision, Digest: activation.Digest},
+	)
 }
 
 func (s *Service) applyManagedGeneration(
@@ -203,7 +192,7 @@ func (s *Service) applyManagedGeneration(
 	}
 	var forwardTransaction *forwardregistry.SyncTransaction
 	if s.forwardRegistry != nil {
-		var forwardError *protocol.ForwardError
+		var forwardError *forwardregistry.SyncError
 		forwardTransaction, forwardError = s.forwardRegistry.BeginSync(
 			clientID,
 			sessionID,
@@ -266,14 +255,8 @@ func (s *Service) applyManagedGeneration(
 			request.ManagedHTTPTargets[proxy.Name] = config.EndpointConfig{IP: proxy.LocalIP, Port: proxy.LocalPort}
 		}
 	}
-	// A newer revision may intentionally restore a previously committed payload.
-	requestID := fmt.Sprintf("managed-%d-%s", status.Revision, status.Digest)
-	result := s.proxyRegistry.SyncCoordinated(clientID, sessionID, requestID, request, coordinate)
-	committed := result.Status == proxyregistry.SyncStatusApplied
-	if !committed {
-		if forwardTransaction != nil {
-			forwardTransaction.Rollback()
-		}
+	result := s.proxyRegistry.Sync(clientID, sessionID, request, coordinate)
+	if result.Status != proxyregistry.SyncStatusApplied {
 		if commitError != nil {
 			return commitError
 		}

@@ -145,7 +145,7 @@ func (connection *secureConnection) readRecord() (err error) {
 		return fmt.Errorf("%w: expected record sequence %d, got %d", ErrProtocol, connection.readSequence, sequence)
 	}
 	maxCiphertextLength := uint32(maxRecordPlaintext + connection.readAEAD.Overhead())
-	if ciphertextLength < uint32(connection.readAEAD.Overhead()) ||
+	if ciphertextLength <= uint32(connection.readAEAD.Overhead()) ||
 		ciphertextLength > maxCiphertextLength {
 		return fmt.Errorf("%w: invalid record length %d", ErrProtocol, ciphertextLength)
 	}

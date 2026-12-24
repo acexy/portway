@@ -128,7 +128,7 @@ func TestWindowsVNetNetworkConflictReportsFailureAndStopsClient(t *testing.T) {
 func lifecycleVNetAssignment() protocol.VNetAssignment {
 	return protocol.VNetAssignment{
 		NetworkMode: "tun", CIDR: "172.20.0.0/16", ClientIP: "172.20.0.2", ServerIP: "172.20.0.1",
-		MTU: 1280, PacketChannels: 1, TransportGeneration: 1,
+		MTU: system.MTU, PacketChannels: 1, TransportGeneration: 1,
 		PoolGeneration: 1, ConfigGeneration: 1, State: protocol.VNetStateEnabled,
 	}
 }
@@ -146,6 +146,7 @@ func TestVNetDeviceSurvivesControlSessionRebind(t *testing.T) {
 	manager.mutex.Lock()
 	manager.assignment = assignment
 	manager.device = device
+	oldSession := manager.sessionContext
 	manager.mutex.Unlock()
 
 	manager.detachSession()
@@ -174,6 +175,19 @@ func TestVNetDeviceSurvivesControlSessionRebind(t *testing.T) {
 	}
 	if !bytes.Contains(secondStatus.Bytes(), []byte(`"state":"ready"`)) {
 		t.Fatalf("rebound session status = %q", secondStatus.String())
+	}
+
+	// A restarted server can assign the old pool number to the new session.
+	// The old reader may finish only after the new channels have been published.
+	manager.mutex.Lock()
+	manager.channels = []clientVNetChannel{{}}
+	manager.mutex.Unlock()
+	closed, peer := net.Pipe()
+	_ = peer.Close()
+	manager.readChannel(oldSession, device, assignment, &observedVNetStream{Conn: closed})
+	_ = closed.Close()
+	if len(manager.channels) != 1 || bytes.Contains(secondStatus.Bytes(), []byte(`"state":"failed"`)) {
+		t.Fatal("a retired session reported failure or closed the replacement pool")
 	}
 
 	service.closeVNetManager()
@@ -327,7 +341,7 @@ func TestVNetDeviceReaderUsesReplacementPool(t *testing.T) {
 	manager.mutex.Lock()
 	manager.channels = []clientVNetChannel{{
 		stream: stream,
-		writer: vnet.NewPacketWriter(ctx, stream, 1280, time.Second),
+		writer: vnet.NewPacketWriter(ctx, stream, replacement.MTU, time.Second),
 	}}
 	manager.mutex.Unlock()
 	packet := make([]byte, 28)
@@ -339,16 +353,16 @@ func TestVNetDeviceReaderUsesReplacementPool(t *testing.T) {
 	binary.BigEndian.PutUint16(packet[22:24], 53)
 	binary.BigEndian.PutUint16(packet[24:26], 8)
 	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
-	for _, size := range []int{64, 1200, 8} {
+	for _, size := range []int{64, int(replacement.MTU) - len(packet), 8} {
 		next := append(bytes.Clone(packet), bytes.Repeat([]byte{byte(size)}, size)...)
 		binary.BigEndian.PutUint16(next[2:4], uint16(len(next)))
 		binary.BigEndian.PutUint16(next[24:26], uint16(size+8))
 		device.packets <- next
-		if received, err := vnet.ReadPacket(peer, 1280); err != nil || !bytes.Equal(received, next) {
+		if received, err := vnet.ReadPacket(peer, replacement.MTU); err != nil || !bytes.Equal(received, next) {
 			t.Fatalf("replacement pool received %d of %d bytes: %v", len(received), len(next), err)
 		}
 	}
-	manager.failPool(initial.PoolGeneration, vnetFailureChannelReadFailed)
+	manager.failPool(ctx, initial.PoolGeneration, vnetFailureChannelReadFailed)
 	manager.mutex.Lock()
 	remaining := len(manager.channels)
 	manager.mutex.Unlock()
@@ -372,7 +386,7 @@ func TestVNetPoolCleanupDetachesBeforeClosingAndPreservesDevice(t *testing.T) {
 			return manager.applyAssignment(assignment)
 		}},
 		{name: "pool failure", run: func(manager *clientVNetManager) error {
-			manager.failPool(manager.assignment.PoolGeneration, vnetFailureChannelWriteTimeout)
+			manager.failPool(manager.context, manager.assignment.PoolGeneration, vnetFailureChannelWriteTimeout)
 			return nil
 		}},
 		{name: "pool close", run: func(manager *clientVNetManager) error {
@@ -572,9 +586,11 @@ func TestVNetTicketExpiryOnlyRetiresCandidate(t *testing.T) {
 					if err := manager.offer(offer); err != nil {
 						t.Fatal(err)
 					}
+				} else if err := manager.offer(offer); !errors.Is(err, transport.ErrProtocol) {
+					t.Fatalf("second use of transferred ticket = %v", err)
 				}
 				manager.waitGroup.Wait()
-				if opened == expired || manager.activated || time.Since(deadline) != 100*time.Millisecond {
+				if opened == expired || manager.activated || manager.offers != nil || time.Since(deadline) != 100*time.Millisecond {
 					t.Fatalf("opened=%t, delay=%v, activated=%t", opened, time.Since(deadline), manager.activated)
 				}
 				envelope, err := protocol.ReadControl(&output)

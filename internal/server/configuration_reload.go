@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -114,28 +115,29 @@ func (s *Service) applyConfigurationCandidateContext(
 		s.configuration.updateSourceDigest(candidate.SourceDigest)
 		return nil
 	}
-	snapshot, err := config.BuildAuthenticationSnapshot(candidate)
-	if err != nil {
-		return err
+	var snapshot *authentication.Snapshot
+	var revokedContexts []authentication.Context
+	var tokensChanged, allCredentialsRevoked bool
+	if changes.authenticationChanged() {
+		snapshot, err = config.BuildAuthenticationSnapshot(candidate)
+		if err != nil {
+			return err
+		}
+		currentContexts := s.authenticationStore.Load().Contexts()
+		revokedContexts = revokedAuthenticationContexts(currentContexts, snapshot, current, candidate)
+		tokensChanged = authenticationTokensChanged(current, candidate)
+		allCredentialsRevoked = len(revokedContexts) != 0 && len(revokedContexts) == len(currentContexts)
 	}
-	tokensChanged := authenticationTokensChanged(current, candidate)
-
-	currentAuthenticationSnapshot := s.authenticationStore.Load()
-	revokedContexts := revokedAuthenticationContexts(
-		currentAuthenticationSnapshot,
-		snapshot,
-		current,
-		candidate,
-	)
-	managedChanges := changedManagedClients(current, candidate)
-	governedAdded, governedChanged, governedRemoved := mapChangeCounts(
-		current.GovernedClients,
-		candidate.GovernedClients,
-	)
-	managedAdded, managedChanged, managedRemoved := mapChangeCounts(
-		current.ManagedClients,
-		candidate.ManagedClients,
-	)
+	var governedAdded, governedChanged, governedRemoved int
+	if changes.governedClients {
+		governedAdded, governedChanged, governedRemoved = mapChangeCounts(current.GovernedClients, candidate.GovernedClients)
+	}
+	var managedChanges []string
+	var managedAdded, managedChanged, managedRemoved int
+	if changes.managedClients {
+		managedAdded, managedChanged, managedRemoved = mapChangeCounts(current.ManagedClients, candidate.ManagedClients)
+		managedChanges = changedManagedClients(current, candidate)
+	}
 	currentPolicy := s.configuration.forwardIndex()
 	candidatePolicy := currentPolicy
 	if changes.forwardPolicyChanged() {
@@ -183,15 +185,17 @@ func (s *Service) applyConfigurationCandidateContext(
 		)
 	}
 	s.configuration.publish(candidate, candidatePolicy)
-	s.authenticationStore.ReplaceRevoking(snapshot, revokedContexts)
+	if snapshot != nil {
+		s.authenticationStore.ReplaceRevoking(snapshot, revokedContexts)
+	}
 	if reservationTransaction != nil {
 		reservationTransaction.Commit()
 	}
 
 	var revokedSessions []session.ExpiredClient
 	cleanupCallbacks := make([]func(), 0)
-	if changes.authenticationChanged() {
-		revokedSessions = s.clientRegistry.RevokeAuthentication(revokedContexts)
+	if snapshot != nil {
+		revokedSessions = s.clientRegistry.RevokeStale(s.authenticationStore.Load())
 		if s.proxyRegistry != nil {
 			for _, revoked := range revokedSessions {
 				cleanupCallbacks = append(
@@ -218,7 +222,7 @@ func (s *Service) applyConfigurationCandidateContext(
 	}
 
 	// Retire resources and notify clients only after releasing the barrier.
-	if s.transportServer != nil {
+	if s.transportServer != nil && len(revokedContexts) > 0 {
 		s.transportServer.RevokeAuthentication(revokedContexts)
 	}
 	for _, cleanup := range cleanupCallbacks {
@@ -258,18 +262,18 @@ func (s *Service) applyConfigurationCandidateContext(
 				candidate.Authentication.SharedToken,
 				current.Authentication.SharedToken,
 			),
-			"governed_added":           governedAdded,
-			"governed_changed":         governedChanged,
-			"governed_removed":         governedRemoved,
-			"managed_added":            managedAdded,
-			"managed_changed":          managedChanged,
-			"managed_removed":          managedRemoved,
-			"managed_rollouts":         rolloutCount,
-			"tokens_changed":           tokensChanged,
-			"virtual_network_changed":  changes.virtualNetwork,
-			"all_clients_disconnected": len(revokedContexts) == len(currentAuthenticationSnapshot.Contexts()) && len(revokedContexts) != 0,
-			"revoked_authentications":  len(revokedContexts),
-			"revoked_sessions":         len(revokedSessions),
+			"governed_added":          governedAdded,
+			"governed_changed":        governedChanged,
+			"governed_removed":        governedRemoved,
+			"managed_added":           managedAdded,
+			"managed_changed":         managedChanged,
+			"managed_removed":         managedRemoved,
+			"managed_rollouts":        rolloutCount,
+			"tokens_changed":          tokensChanged,
+			"virtual_network_changed": changes.virtualNetwork,
+			"all_credentials_revoked": allCredentialsRevoked,
+			"revoked_authentications": len(revokedContexts),
+			"revoked_sessions":        len(revokedSessions),
 		},
 	)
 	return nil
@@ -279,34 +283,14 @@ func authenticationTokensChanged(
 	current config.ServerConfig,
 	candidate config.ServerConfig,
 ) bool {
-	return !reflect.DeepEqual(
-		authenticationTokenRecords(current),
-		authenticationTokenRecords(candidate),
-	)
-}
-
-func serverTokenRequiresGeneration(configuration config.ServerConfig) bool {
-	if configuration.Authentication.SharedToken != nil {
-		return *configuration.Authentication.SharedToken == ""
-	}
-	return configuration.Authentication.GovernedClientsPath == "" &&
-		configuration.Authentication.ManagedClientsPath == ""
-}
-
-func authenticationTokenRecords(configuration config.ServerConfig) map[string]string {
-	records := make(map[string]string,
-		1+len(configuration.GovernedClients)+len(configuration.ManagedClients),
-	)
-	if configuration.Authentication.SharedToken != nil {
-		records[string(authentication.ModeShared)] = *configuration.Authentication.SharedToken
-	}
-	for _, client := range configuration.GovernedClients {
-		records[string(authentication.ModeGoverned)+":"+client.Authentication.ClientID] = client.Authentication.Token
-	}
-	for _, client := range configuration.ManagedClients {
-		records[string(authentication.ModeManaged)+":"+client.Authentication.ClientID] = client.Authentication.Token
-	}
-	return records
+	// Compare identities in place without building a second map of credentials.
+	return !reflect.DeepEqual(current.Authentication.SharedToken, candidate.Authentication.SharedToken) ||
+		!maps.EqualFunc(current.GovernedClients, candidate.GovernedClients, func(a, b config.GovernedClientConfig) bool {
+			return a.Authentication == b.Authentication
+		}) ||
+		!maps.EqualFunc(current.ManagedClients, candidate.ManagedClients, func(a, b config.ManagedClientConfig) bool {
+			return a.Authentication == b.Authentication
+		})
 }
 
 func (s *Service) rolloutManagedConfigurations(
@@ -435,35 +419,21 @@ func changedYAMLValue(prefix string, current reflect.Value, candidate reflect.Va
 }
 
 func revokedAuthenticationContexts(
-	currentSnapshot *authentication.Snapshot,
+	contexts []authentication.Context,
 	candidateSnapshot *authentication.Snapshot,
 	current config.ServerConfig,
 	candidate config.ServerConfig,
 ) []authentication.Context {
-	contexts := currentSnapshot.Contexts()
-	revoked := coll.SliceFilter(contexts, func(context authentication.Context) bool {
+	return coll.SliceFilter(contexts, func(context authentication.Context) bool {
 		if !candidateSnapshot.ContainsRecord(context) {
 			return true
 		}
-		switch context.Mode {
-		case authentication.ModeGoverned:
-			if !reflect.DeepEqual(
-				current.GovernedClients[context.ClientID],
-				candidate.GovernedClients[context.ClientID],
-			) {
-				return true
-			}
-		case authentication.ModeManaged:
-			// Managed configuration changes use the online rollout state
-			// machine. Token, identity, or mode changes are handled above by
-			// ContainsRecord and still revoke the old authentication record.
-		}
-		return false
+		// Managed configuration changes use the online rollout state machine.
+		return context.Mode == authentication.ModeGoverned && !reflect.DeepEqual(
+			current.GovernedClients[context.ClientID],
+			candidate.GovernedClients[context.ClientID],
+		)
 	})
-	if revoked == nil {
-		return []authentication.Context{}
-	}
-	return revoked
 }
 
 func changedManagedClients(

@@ -24,7 +24,7 @@ func newPublicHTTPServer(ctx context.Context, configuration config.HTTPConfig, h
 		IdleTimeout:       configuration.PublicIdleTimeout,
 		MaxHeaderBytes:    configuration.MaxHeaderBytes,
 		ConnContext:       ipfilter.HTTPConnectionContext,
-		BaseContext:       publicHTTPBaseContext(ctx),
+		BaseContext:       httpBaseContext(ctx),
 	}
 }
 
@@ -37,15 +37,18 @@ func (s *Service) serveHTTP(server *http.Server, listener net.Listener, listener
 	}
 }
 
-func shutdownHTTP(server *http.Server, timeout time.Duration) {
+func (s *Service) shutdownHTTP(server *http.Server, timeout time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	_ = server.Shutdown(ctx)
+	if err := server.Shutdown(ctx); err != nil {
+		// Shutdown leaves active sockets open when the graceful deadline expires.
+		s.logger.Warn("forcing HTTP server shutdown", errors.Join(err, server.Close()))
+	}
 }
 
 func (s *Service) listenPublicHTTP(
 	ctx context.Context, configuration config.ServerConfig, sourceFilter *ipfilter.Filter,
-	admission *publicHTTPAdmission, scheme protocol.HTTPPublicScheme,
+	admission *httpAdmission, scheme protocol.HTTPPublicScheme,
 ) (*http.Server, net.Listener, error) {
 	secure := scheme == protocol.HTTPPublicSchemeHTTPS
 	address := configuration.Proxies.HTTP.ListenAddress

@@ -20,6 +20,10 @@ The operations endpoints do not implement application authentication. Bind the
 listener to loopback or a protected management network. Do not expose it
 directly to the public Internet.
 
+The operations listener accepts up to 64 simultaneous connections, separately
+from the public HTTP and HTTPS listeners. It closes excess connections and
+applies a five-second timeout to request reads, response writes and idle keep-alive connections.
+
 ## Health check
 
 `GET /healthz` verifies that the process and its operations HTTP server can
