@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet"
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
+	"github.com/acexy/portway/internal/vnet/peer"
 )
 
 type pausedPeerNotice struct {
@@ -76,6 +78,64 @@ func TestVNetReloadPublishesPolicyBeforePeerNotices(t *testing.T) {
 	}, time.Now())
 	if !errors.Is(err, vnet.ErrFlowRejected) {
 		t.Fatalf("blocked peer notice delayed policy revocation: %v", err)
+	}
+}
+
+func TestPeerRegistrationSurvivesOversizedDatagram(t *testing.T) {
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	sender, err := net.DialUDP("udp4", nil, socket.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	secret := make([]byte, 32)
+	registration, err := peer.EncodePeerSignal(peer.PeerSignal{
+		Kind: peer.PeerSignalRegister, ClientID: "client", SessionID: "session", Fingerprint: "registered",
+	}, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &serverVNetRuntime{peerConnection: socket, sessions: map[string]serverVNetSession{
+		"client": {sessionID: "session", peerRegistrationSecret: secret},
+	}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.readPeerRegistrations(socket)
+	}()
+	for _, payload := range [][]byte{make([]byte, peer.MaximumSignalSize+2), registration} {
+		if _, err := sender.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case <-done:
+			t.Fatal("oversized registration stopped the coordinator")
+		case <-deadline.C:
+			t.Fatal("valid registration was not processed")
+		case <-poll.C:
+			server.mutex.RLock()
+			registered := server.sessions["client"].peerFingerprint == "registered"
+			server.mutex.RUnlock()
+			if registered {
+				server.stopPeerCoordinator()
+				select {
+				case <-done:
+					return
+				case <-deadline.C:
+					t.Fatal("closed coordinator kept reading")
+				}
+			}
+		}
 	}
 }
 
@@ -201,6 +261,7 @@ func TestPeerFlowMessageFlags(t *testing.T) {
 		valid   bool
 	}{
 		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x02, true},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x03, false},
 		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x06, false},
 		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x14, false},
 		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolUDP, 0, true},

@@ -81,6 +81,10 @@ func (runtime *serverVNetRuntime) readPeerRegistrations(connection *net.UDPConn)
 	buffer := make([]byte, peer.MaximumSignalSize+1)
 	for {
 		length, address, err := connection.ReadFromUDP(buffer)
+		// A truncated UDP registration can return both bytes and a socket error.
+		if length > peer.MaximumSignalSize {
+			continue
+		}
 		if err != nil {
 			return
 		}

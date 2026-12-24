@@ -38,7 +38,8 @@ func (client *Client) Connect(ctx context.Context) (transport.ClientSession, err
 	}
 	sessionContext, cancel := context.WithCancel(context.Background())
 	return &clientSession{
-		client:       client,
+		address:      connection.RemoteAddr().String(),
+		token:        client.token,
 		control:      connection,
 		connectionID: transport.ConnectionID(fmt.Sprintf("tcp-client-%d", generation)),
 		generation:   generation,
@@ -48,7 +49,8 @@ func (client *Client) Connect(ctx context.Context) (transport.ClientSession, err
 }
 
 type clientSession struct {
-	client       *Client
+	address      string
+	token        string
 	control      transport.Stream
 	connectionID transport.ConnectionID
 	generation   transport.Generation
@@ -72,8 +74,8 @@ func (session *clientSession) OpenDataStream(ctx context.Context) (transport.Str
 	defer stopSessionCancel()
 	stream, err := DialToken(
 		dialContext,
-		session.client.address,
-		session.client.token,
+		session.address,
+		session.token,
 		protocol.RoleData,
 	)
 	// The cancellation callback can race a successful handshake. Check the

@@ -136,16 +136,13 @@ func validateServer(configuration ServerConfig) error {
 }
 
 func validateClientTransport(configuration ClientTransportConfig) error {
+	if _, _, err := transport.SplitServerAddress(configuration.ServerAddress); err != nil {
+		return fmt.Errorf("transport.server_address: %w", err)
+	}
 	switch configuration.Type {
 	case transport.TypeTCP:
-		if configuration.ServerAddress == "" {
-			return errors.New("transport.server_address is required")
-		}
 		return nil
 	case transport.TypeQUIC:
-		if configuration.ServerAddress == "" {
-			return errors.New("transport.server_address is required")
-		}
 		if configuration.QUIC.ServerName == "" {
 			return errors.New("transport.quic.server_name is required")
 		}

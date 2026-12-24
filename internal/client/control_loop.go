@@ -94,7 +94,7 @@ func (s *Service) runControlLoop(
 	if vnetNegotiated && managed {
 		session.vnet = s.attachVNetManager(
 			ctx, s.logger.WithComponent("vnet"), session.hello.ClientID,
-			sessionID, writer, session.transport, s.configuration.Transport.ServerAddress,
+			sessionID, writer, session.transport, connection.RemoteAddr().String(),
 		)
 		defer session.vnet.detachSession()
 	}

@@ -85,14 +85,22 @@ func TestRouterAuthorizesRequestAndReply(t *testing.T) {
 	if destination.Kind != DestinationClient || destination.ClientID != "client-b" {
 		t.Fatalf("unexpected request destination: %+v", destination)
 	}
-	reply := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 3}, 8080, [4]byte{172, 20, 0, 2}, 50000)
-	reply[33] = 0x10
-	destination, err = router.RouteClientPacket("client-b", reply, now.Add(time.Millisecond))
-	if err != nil {
-		t.Fatalf("route reply: %v", err)
+	if _, err := router.RouteClientPacket("client-a", request, now); err != nil {
+		t.Fatalf("retransmitted SYN: %v", err)
 	}
-	if destination.ClientID != "client-a" {
-		t.Fatalf("unexpected reply destination: %+v", destination)
+	reply := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 3}, 8080, [4]byte{172, 20, 0, 2}, 50000)
+	// Exercise both the established read path and the scheduled cleanup path.
+	for _, delay := range []time.Duration{time.Millisecond, time.Second} {
+		if _, err := router.RouteClientPacket("client-b", reply, now.Add(delay)); !errors.Is(err, ErrFlowRejected) {
+			t.Fatalf("reverse SYN inherited existing authorization: %v", err)
+		}
+	}
+	for _, flags := range []byte{0x12, 0x10} {
+		reply[33] = flags
+		destination, err = router.RouteClientPacket("client-b", reply, now.Add(2*time.Second))
+		if err != nil || destination.ClientID != "client-a" {
+			t.Fatalf("reply flags %#x: %+v, %v", flags, destination, err)
+		}
 	}
 }
 
@@ -113,12 +121,17 @@ func TestRouterRejectsSpoofingAndUnsolicitedReply(t *testing.T) {
 func TestRouterAuthorizesDirectFlowForRelayFallback(t *testing.T) {
 	router := testRouter(t)
 	now := time.Unix(1, 0)
-	destination, err := router.AuthorizePeerFlow("client-a", packetdata.Flow{
-		Protocol: packetdata.ProtocolTCP,
-		SourceIP: netip.MustParseAddr("172.20.0.2"), SourcePort: 50000,
+	flow := packetdata.Flow{
+		Protocol:      packetdata.ProtocolTCP,
+		SourceIP:      netip.MustParseAddr("172.20.0.2"),
 		DestinationIP: netip.MustParseAddr("172.20.0.3"), DestinationPort: 8080,
 		TCPFlags: 0x02,
-	}, now)
+	}
+	if _, err := router.AuthorizePeerFlow("client-a", flow, now); !errors.Is(err, packetdata.ErrInvalidPacket) {
+		t.Fatalf("registered a zero-port direct flow: %v", err)
+	}
+	flow.SourcePort = 50000
+	destination, err := router.AuthorizePeerFlow("client-a", flow, now)
 	if err != nil || destination.Kind != DestinationClient || destination.ClientID != "client-b" {
 		t.Fatalf("authorize direct flow: destination=%+v err=%v", destination, err)
 	}

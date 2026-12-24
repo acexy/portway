@@ -1,7 +1,6 @@
 package quic
 
 import (
-	"context"
 	"io"
 	"testing"
 
@@ -9,48 +8,20 @@ import (
 )
 
 func BenchmarkQUICDataStreamLifecycle(b *testing.B) {
-	certificateFile, keyFile := writeTestCertificate(b)
-	ctx, cancel := context.WithCancel(b.Context())
-	server, err := NewServer(ctx, ServerConfig{
-		Address:     "127.0.0.1:0",
-		CertFile:    certificateFile,
-		KeyFile:     keyFile,
-		Credentials: testCredentials(b, testToken),
-	}, 8)
+	ctx := b.Context()
+	server, configuration := newTestServer(b, ctx, nil)
+	session, err := newTestClient(b, configuration).Connect(ctx)
 	if err != nil {
 		b.Fatal(err)
 	}
-	client, err := NewClient(ClientConfig{
-		Address:    server.listener.Addr().String(),
-		ServerName: "localhost",
-		CAFile:     certificateFile,
-		Token:      testToken,
-	})
-	if err != nil {
-		server.Close()
-		b.Fatal(err)
-	}
-	session, err := client.Connect(ctx)
-	if err != nil {
-		server.Close()
-		b.Fatal(err)
-	}
+	b.Cleanup(func() { session.Close() })
 	controlInbound, err := server.Accept(ctx)
 	if err != nil {
-		session.Close()
-		server.Close()
 		b.Fatal(err)
 	}
 	if controlInbound.Role != protocol.RoleControl {
-		session.Close()
-		server.Close()
 		b.Fatalf("unexpected control role %d", controlInbound.Role)
 	}
-	b.Cleanup(func() {
-		session.Close()
-		server.Close()
-		cancel()
-	})
 
 	payload := []byte{1}
 	b.ReportAllocs()

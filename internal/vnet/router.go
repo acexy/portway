@@ -204,7 +204,8 @@ func (router *Router) RouteClientPacket(
 // The resulting state allows the same flow to fall back through the center router.
 func (router *Router) AuthorizePeerFlow(clientID string, flow packetdata.Flow, now time.Time) (Destination, error) {
 	if !flow.SourceIP.Is4() || !flow.DestinationIP.Is4() ||
-		(flow.Protocol != packetdata.ProtocolTCP && flow.Protocol != packetdata.ProtocolUDP) {
+		flow.SourcePort == 0 || flow.DestinationPort == 0 ||
+		(!flow.IsTCPStart() && !(flow.Protocol == packetdata.ProtocolUDP && flow.TCPFlags == 0)) {
 		return Destination{}, packetdata.ErrInvalidPacket
 	}
 	return router.route(clientID, false, flow, now)
@@ -264,7 +265,7 @@ func (router *Router) route(clientID string, server bool, flow packetdata.Flow, 
 			router.mutex.RUnlock()
 			return Destination{}, ErrFlowCapacity
 		}
-		if state != nil && state.channelCount == router.policy.packetChannels &&
+		if state != nil && state.permitsDirection(flow) && state.channelCount == router.policy.packetChannels &&
 			now.Before(router.nextCleanup) && router.policy.owns(clientID, server, flow.SourceIP) {
 			state.activity.Lock()
 			current := now.Before(state.expiresAt)
@@ -304,6 +305,10 @@ func (router *Router) route(clientID string, server bool, flow packetdata.Flow, 
 		!router.policy.serviceAllowed(state.serviceIP, state.protocol, state.servicePort)) {
 		router.removeFlowLocked(key)
 		active = false
+	}
+	if active && !state.permitsDirection(flow) {
+		router.policyRejected++
+		return Destination{}, ErrFlowRejected
 	}
 	if !active {
 		if flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart() {
@@ -367,6 +372,11 @@ func (router *Router) atCapacity(flow packetdata.Flow) bool {
 		router.nodeFlows[flow.SourceIP] >= routerMaximumNodeFlows ||
 		router.nodeFlows[flow.DestinationIP] >= routerMaximumNodeFlows ||
 		router.admission.Count(flow.SourceIP, flow.DestinationIP) >= flowcontrol.MaximumPairFlows
+}
+
+// The canonical key matches replies, but a fresh SYN belongs to the original initiator.
+func (state *flowState) permitsDirection(flow packetdata.Flow) bool {
+	return !flow.IsTCPStart() || state.serviceIP == flow.DestinationIP
 }
 
 func (state *flowState) extend(deadline time.Time) {

@@ -113,16 +113,20 @@ func (s *Service) serveRegisteredSession(ctx context.Context, inbound transport.
 	connection := inbound.Stream
 	clientID, sessionID, writer := session.clientID, session.sessionID, session.writer
 	recoverableSession := resumed
+	var deliverRejection bool
 	defer func() {
 		if recoverableSession {
 			s.clientRegistry.Disconnect(clientID, sessionID, time.Now())
 			s.proxyRegistry.Suspend(clientID, sessionID)
 		} else {
-			s.clientRegistry.Remove(clientID, sessionID)
 			s.proxyRegistry.Remove(clientID, sessionID)
+			s.clientRegistry.Remove(clientID, sessionID)
 		}
 		if s.forwardRegistry != nil {
 			s.forwardRegistry.Remove(clientID, sessionID)
+		}
+		if deliverRejection {
+			_ = finishControlSession(connection)
 		}
 	}()
 	hello := protocol.ServerHello{
@@ -181,9 +185,9 @@ func (s *Service) serveRegisteredSession(ctx context.Context, inbound transport.
 		}
 	}
 	if errors.Is(err, errConfigurationRejected) {
-		defer finishControlSession(connection)
-		s.proxyRegistry.Remove(clientID, sessionID)
-		s.clientRegistry.Remove(clientID, sessionID)
+		// A rejected declaration ends this connection, not the original recovery window.
+		deliverRejection = true
+		return nil
 	}
 	if err != nil &&
 		!errors.Is(err, io.EOF) &&

@@ -235,9 +235,6 @@ func (s *Service) initializeConfiguration(ctx context.Context, connection net.Co
 		return err
 	}
 	if len(s.configuration.Forwards) == 0 {
-		if len(result.Forwards) != 0 {
-			return fmt.Errorf("%w: unexpected Forward bindings", transport.ErrProtocol)
-		}
 		return nil
 	}
 	session.forwards = newForwardManager(
@@ -284,7 +281,7 @@ func validateLocalDeclarations(
 			return transport.Permanent(errManagedLocalDeclarations)
 		}
 	default:
-		return fmt.Errorf("%w: server returned unsupported management mode %q", transport.ErrProtocol, mode)
+		return fmt.Errorf("%w: server returned unsupported management mode", transport.ErrProtocol)
 	}
 	return nil
 }

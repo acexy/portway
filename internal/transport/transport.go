@@ -6,10 +6,31 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"strconv"
+	"strings"
 
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/protocol"
 )
+
+// SplitServerAddress checks the dial target without resolving a hostname.
+func SplitServerAddress(address string) (string, uint16, error) {
+	host, service, err := net.SplitHostPort(address)
+	if err != nil || host == "" || strings.ContainsAny(host, " \t\r\n/\\\x00") {
+		return "", 0, errors.New("expected a host and port")
+	}
+	if strings.HasPrefix(address, "[") {
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is6() {
+			return "", 0, errors.New("expected an IPv6 address inside brackets")
+		}
+	}
+	port, err := strconv.ParseUint(service, 10, 16)
+	if err != nil || port == 0 {
+		return "", 0, errors.New("port must be a number between 1 and 65535")
+	}
+	return host, uint16(port), nil
+}
 
 var (
 	// ErrAuthentication indicates that the peer failed the configured Token proof.

@@ -13,6 +13,11 @@ const (
 	ipv4MinimumHeaderLength = 20
 	ProtocolTCP             = 6
 	ProtocolUDP             = 17
+	tcpFINFlag              = 0x01
+	tcpSYNFlag              = 0x02
+	// TCPResetFlag identifies a reset in packet headers and peer flow notices.
+	TCPResetFlag = 0x04
+	tcpACKFlag   = 0x10
 )
 
 // ErrInvalidPacket identifies malformed or unsupported VNet input.
@@ -30,11 +35,8 @@ type Flow struct {
 
 // IsTCPStart reports whether the packet starts a new TCP flow.
 func (flow Flow) IsTCPStart() bool {
-	return flow.Protocol == ProtocolTCP && flow.TCPFlags&0x02 != 0 && flow.TCPFlags&(0x10|TCPResetFlag) == 0
+	return flow.Protocol == ProtocolTCP && flow.TCPFlags&(tcpFINFlag|tcpSYNFlag|TCPResetFlag|tcpACKFlag) == tcpSYNFlag
 }
-
-// TCPResetFlag identifies a reset in packet headers and peer flow notices.
-const TCPResetFlag = 0x04
 
 // IsTCPReset reports whether the packet terminates a TCP flow immediately.
 func (flow Flow) IsTCPReset() bool {
@@ -85,6 +87,9 @@ func ParseIPv4(packet []byte) (Flow, error) {
 			return Flow{}, fmt.Errorf("%w: invalid TCP header length", ErrInvalidPacket)
 		}
 		flow.TCPFlags = packet[headerLength+13]
+		if flow.TCPFlags&tcpSYNFlag != 0 && flow.TCPFlags&(tcpFINFlag|TCPResetFlag) != 0 {
+			return Flow{}, fmt.Errorf("%w: conflicting TCP flags", ErrInvalidPacket)
+		}
 	} else {
 		udpLength := int(binary.BigEndian.Uint16(packet[headerLength+4 : headerLength+6]))
 		if udpLength < 8 || headerLength+udpLength != totalLength {

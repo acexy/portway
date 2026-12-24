@@ -93,7 +93,7 @@ func (s *Service) synchronizeConfiguration(
 		Revision: request.Revision,
 		Status:   protocol.ConfigurationSyncStatusApplied,
 		Proxies:  proxyResult.Proxies,
-		Forwards: append([]protocol.ForwardResult(nil), forwardTransaction.Results()...),
+		Forwards: forwardTransaction.Results(),
 	}
 	session.applied = &appliedConfiguration{fingerprint: fingerprint, result: result}
 	s.logConfigurationSyncApplied(session, request, result, false)
@@ -221,6 +221,8 @@ func (s *Service) rejectConfigurationSync(
 		protocol.SyncConfigurationResult{
 			Revision: revision,
 			Status:   protocol.ConfigurationSyncStatusRejected,
+			Proxies:  []protocol.ProxyResult{},
+			Forwards: []protocol.ForwardResult{},
 			Error:    rejection,
 		},
 	); err != nil {

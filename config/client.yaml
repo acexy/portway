@@ -13,9 +13,9 @@ log_level: info
 
 # Optional. Underlying client-server transport settings.
 transport:
-  # Optional. Server network endpoint used by both TCP and QUIC. It may contain
-  # a DNS name or IP address and is independent from QUIC certificate identity.
-  # Defaults to 127.0.0.1:7000. The effective value must not be empty.
+  # Optional. TCP or QUIC endpoint, independent of the QUIC certificate name.
+  # Use a DNS name or IP with a numeric port (1..65535). Enclose IPv6 addresses
+  # in brackets, e.g. [::1]:7000. Defaults to 127.0.0.1:7000.
   server_address: 127.0.0.1:7000
 
   # Optional. Underlying transport type. Defaults to tcp.

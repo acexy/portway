@@ -40,7 +40,11 @@ type requestState struct {
 
 type statusResponseWriter struct {
 	stdhttp.ResponseWriter
-	statusCode int
+	statusCode         int
+	requestContext     context.Context
+	cancelRequest      context.CancelCauseFunc
+	upgradeIdleTimeout time.Duration
+	stopUpgradeClose   func() bool
 }
 
 func (writer *statusResponseWriter) WriteHeader(statusCode int) {
@@ -64,10 +68,19 @@ func (writer *statusResponseWriter) Unwrap() stdhttp.ResponseWriter {
 // ReverseProxy writes a successful Upgrade directly to the hijacked connection.
 func (writer *statusResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	connection, buffer, err := stdhttp.NewResponseController(writer.ResponseWriter).Hijack()
-	if err == nil && writer.statusCode == 0 {
+	if err != nil {
+		return nil, nil, err
+	}
+	if writer.statusCode == 0 {
 		writer.statusCode = stdhttp.StatusSwitchingProtocols
 	}
-	return connection, buffer, err
+	// After hijacking, both copy loops can block on the same side. ReverseProxy
+	// closes the backend on cancellation; we own the public socket.
+	if writer.upgradeIdleTimeout > 0 {
+		connection = newIdleTimeoutConnection(connection, writer.upgradeIdleTimeout, writer.cancelRequest)
+	}
+	writer.stopUpgradeClose = context.AfterFunc(writer.requestContext, func() { _ = connection.Close() })
+	return connection, buffer, nil
 }
 
 // Binding owns one HTTP reverse proxy, its connection pool, and local limits.
@@ -82,9 +95,9 @@ type Binding struct {
 	unregisterPool      func()
 	resolve             TargetResolver
 	transport           *stdhttp.Transport
-	upgradeTransport    *stdhttp.Transport
 	proxy               *httputil.ReverseProxy
 	requestBodyTimeout  time.Duration
+	upgradeIdleTimeout  time.Duration
 	maxRequestBodyBytes int64
 	mutex               sync.Mutex
 	activeRequests      int
@@ -115,6 +128,7 @@ func NewBinding(
 		connectionLimiter:   connectionLimiter,
 		resolve:             resolve,
 		requestBodyTimeout:  configuration.RequestBodyTimeout,
+		upgradeIdleTimeout:  configuration.UpgradeIdleTimeout,
 		maxRequestBodyBytes: configuration.MaxRequestBodyBytes,
 	}
 	protocols := new(stdhttp.Protocols)
@@ -127,27 +141,14 @@ func NewBinding(
 		MaxResponseHeaderBytes: int64(configuration.MaxHeaderBytes),
 		IdleConnTimeout:        configuration.IdleConnectionTimeout,
 		ResponseHeaderTimeout:  configuration.ResponseHeaderTimeout,
-		ExpectContinueTimeout:  0,
 		DialContext:            binding.dialContext,
 	}
-	binding.upgradeTransport = binding.transport.Clone()
 	binding.unregisterPool = connectionLimiter.register(binding.transport)
-	binding.upgradeTransport.DisableKeepAlives = true
-	binding.upgradeTransport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		connection, err := binding.dialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		return newIdleTimeoutConnection(connection, configuration.UpgradeIdleTimeout), nil
-	}
 	binding.proxy = &httputil.ReverseProxy{
 		// Raw upstream errors can include header values. Registry logs failure categories.
 		ErrorLog:   log.New(io.Discard, "", 0),
 		BufferPool: connectionLimiter.responseBuffers,
-		Transport: routingTransport{
-			regular: connectionLimiter.track(binding.transport, clientID),
-			upgrade: binding.upgradeTransport,
-		},
+		Transport:  connectionLimiter.track(binding.transport, clientID),
 		Rewrite: func(request *httputil.ProxyRequest) {
 			// Incoming trailers are populated only when Body reaches EOF. Clone's
 			// initial snapshot would lose their values before the upstream sends them.
@@ -225,20 +226,15 @@ func (binding *Binding) Suspend() func() {
 	binding.mutex.Unlock()
 	return func() {
 		cancel()
-		binding.closeIdleConnections()
+		binding.transport.CloseIdleConnections()
 	}
-}
-
-func (binding *Binding) closeIdleConnections() {
-	binding.transport.CloseIdleConnections()
-	binding.upgradeTransport.CloseIdleConnections()
 }
 
 // Close terminates the binding and all links owned by it.
 func (binding *Binding) Close() {
 	binding.cancel()
 	binding.unregisterPool()
-	binding.closeIdleConnections()
+	binding.transport.CloseIdleConnections()
 	binding.broker.CancelBinding(binding.bindingID)
 }
 
@@ -300,6 +296,9 @@ func (binding *Binding) ServeHTTPResult(
 	}
 	requestContext, cancelRequest := context.WithCancelCause(request.Context())
 	defer cancelRequest(context.Canceled)
+	statusWriter.requestContext = requestContext
+	statusWriter.cancelRequest = cancelRequest
+	statusWriter.upgradeIdleTimeout = binding.upgradeIdleTimeout
 	hasBody := hasRequestBody(request)
 	// Canceling the outbound request cannot interrupt blocked public I/O.
 	// Join before net/http reuses the ResponseWriter or connection.
@@ -315,6 +314,9 @@ func (binding *Binding) ServeHTTPResult(
 		}
 	})
 	defer func() {
+		if statusWriter.stopUpgradeClose != nil {
+			statusWriter.stopUpgradeClose()
+		}
 		if !stop() {
 			<-interrupted
 		}
@@ -374,18 +376,6 @@ func httpProxyErrorCode(statusCode int) string {
 }
 
 var errRequestBodyTimeout = errors.New("request body timeout")
-
-type routingTransport struct {
-	regular stdhttp.RoundTripper
-	upgrade stdhttp.RoundTripper
-}
-
-func (transport routingTransport) RoundTrip(request *stdhttp.Request) (*stdhttp.Response, error) {
-	if IsUpgradeRequest(request) {
-		return transport.upgrade.RoundTrip(request)
-	}
-	return transport.regular.RoundTrip(request)
-}
 
 type timedRequestBody struct {
 	io.ReadCloser

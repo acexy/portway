@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -37,7 +36,6 @@ const (
 	userspaceTCPDialTimeout         = 5 * time.Second
 	userspaceUDPMaximumAssociations = 4096
 	userspaceUDPAssociationIdle     = flowcontrol.UDPFlowIdle
-	userspaceUDPMaximumPayload      = 65507
 )
 
 // UserspaceTCP terminates remote-initiated TCP and UDP flows and forwards them to loopback.
@@ -52,9 +50,9 @@ type UserspaceTCP struct {
 	mutex        sync.Mutex
 	flows        flowcontrol.Table[packetdata.Key, time.Time]
 	hostFlows    flowcontrol.Table[packetdata.Key, time.Time]
-	flowCancels  map[packetdata.Key]*userspaceFlowOwner
-	connections  chan struct{}
-	associations chan struct{}
+	owners       map[packetdata.Key]*userspaceFlowOwner
+	connections  int
+	associations int
 	waitGroup    sync.WaitGroup
 	closeOnce    sync.Once
 	closing      bool
@@ -102,9 +100,7 @@ func NewUserspaceTCP(
 	runtime := &UserspaceTCP{
 		context: ctx, cancel: cancel, stack: networkStack, link: linkEndpoint,
 		localIP: localIP, mtu: mtu, output: output,
-		flowCancels:  make(map[packetdata.Key]*userspaceFlowOwner),
-		connections:  make(chan struct{}, userspaceTCPMaximumConnections),
-		associations: make(chan struct{}, userspaceUDPMaximumAssociations),
+		owners: make(map[packetdata.Key]*userspaceFlowOwner),
 	}
 	forwarder := tcp.NewForwarder(
 		networkStack, 0, userspaceTCPMaximumHandshakes, runtime.forward,
@@ -130,8 +126,11 @@ func (runtime *UserspaceTCP) ObserveHostFlow(flow packetdata.Flow) bool {
 	}
 	key := packetdata.MakeKey(flow)
 	runtime.mutex.Lock()
-	now := time.Now()
 	defer runtime.mutex.Unlock()
+	if runtime.closing {
+		return false
+	}
+	now := time.Now()
 	if expires, exists := runtime.flows.Get(key); exists {
 		if now.Before(expires) {
 			return false
@@ -172,12 +171,15 @@ func userspaceFlowIdle(protocol uint8) time.Duration {
 // Rejected input is consumed, so capacity pressure never changes delivery mode.
 func (runtime *UserspaceTCP) Handle(packet []byte) bool {
 	flow, err := packetdata.ParseIPv4(packet)
-	if err != nil || flow.DestinationIP != runtime.localIP ||
-		(flow.Protocol == packetdata.ProtocolUDP && len(packet) > int(runtime.mtu)) {
+	if err != nil || flow.DestinationIP != runtime.localIP || len(packet) > int(runtime.mtu) {
 		return true
 	}
 	key := packetdata.MakeKey(flow)
 	runtime.mutex.Lock()
+	if runtime.closing {
+		runtime.mutex.Unlock()
+		return true
+	}
 	now := time.Now()
 	if expires, exists := runtime.hostFlows.Get(key); exists {
 		if now.Before(expires) {
@@ -215,27 +217,24 @@ func (runtime *UserspaceTCP) Handle(packet []byte) bool {
 	return true
 }
 
+func incomingFlowKey(id stack.TransportEndpointID, protocol uint8) packetdata.Key {
+	return packetdata.MakeKey(packetdata.Flow{
+		Protocol: protocol,
+		SourceIP: id.Remote.Addr(), SourcePort: id.Remote.Port(),
+		DestinationIP: id.Local.Addr(), DestinationPort: id.Local.Port(),
+	})
+}
+
 func (runtime *UserspaceTCP) forwardUDP(request *udp.ForwarderRequest) bool {
-	if !runtime.beginForward() {
-		return false
-	}
-	handedOff := false
-	defer func() {
-		if !handedOff {
-			runtime.waitGroup.Done()
-		}
-	}()
-	select {
-	case runtime.associations <- struct{}{}:
-	case <-runtime.context.Done():
-		return false
-	default:
+	key := incomingFlowKey(request.ID(), packetdata.ProtocolUDP)
+	owner := runtime.ownFlow(key)
+	if owner == nil {
 		return false
 	}
 	queue := &waiter.Queue{}
 	endpoint, endpointError := request.CreateEndpoint(queue)
 	if endpointError != nil {
-		<-runtime.associations
+		runtime.releaseFlow(key, owner)
 		return false
 	}
 	remote := gonet.NewUDPConn(queue, endpoint)
@@ -245,85 +244,48 @@ func (runtime *UserspaceTCP) forwardUDP(request *udp.ForwarderRequest) bool {
 	})
 	if err != nil {
 		_ = remote.Close()
-		<-runtime.associations
+		runtime.releaseFlow(key, owner)
 		return true
 	}
-	handedOff = true
 	go func() {
-		defer runtime.waitGroup.Done()
-		defer func() { <-runtime.associations }()
-		forwardUDPAssociation(runtime.context, remote, local, runtime.mtu)
+		defer runtime.releaseFlow(key, owner)
+		forwardUDPAssociation(owner, remote, local, runtime.mtu)
 	}()
 	return true
 }
 
 // forwardUDPAssociation owns both connections until both copy loops exit.
-func forwardUDPAssociation(ctx context.Context, remote, local net.Conn, mtu uint16) {
-	associationContext, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-	var waitGroup sync.WaitGroup
-	copyDatagrams := func(destination, source net.Conn, maxPayload int) {
-		defer waitGroup.Done()
-		buffer := make([]byte, maxPayload)
-		for {
-			deadline := time.Unix(0, lastActivity.Load()).Add(userspaceUDPAssociationIdle)
-			if err := source.SetReadDeadline(deadline); err != nil {
-				cancel()
-				return
-			}
+func forwardUDPAssociation(owner *userspaceFlowOwner, remote, local net.Conn, mtu uint16) {
+	maxPayload := int(mtu) - header.IPv4MinimumSize - header.UDPMinimumSize
+	copyDatagrams := func(destination, source net.Conn) {
+		defer owner.cancel()
+		// An extra byte detects truncation even on sockets returning data and an error.
+		buffer := make([]byte, maxPayload+1)
+		for owner.context.Err() == nil {
 			count, err := source.Read(buffer)
+			if count > maxPayload {
+				continue
+			}
 			if err != nil {
-				var timeout net.Error
-				if errors.As(err, &timeout) && timeout.Timeout() &&
-					time.Now().Before(time.Unix(0, lastActivity.Load()).Add(userspaceUDPAssociationIdle)) &&
-					associationContext.Err() == nil {
-					continue
-				}
-				cancel()
 				return
 			}
-			lastActivity.Store(time.Now().UnixNano())
-			if _, err := destination.Write(buffer[:count]); err != nil {
-				cancel()
+			if written, err := destination.Write(buffer[:count]); err != nil || written != count {
 				return
 			}
 		}
 	}
-	waitGroup.Add(2)
-	go copyDatagrams(local, remote, int(mtu)-header.IPv4MinimumSize-header.UDPMinimumSize)
-	go copyDatagrams(remote, local, userspaceUDPMaximumPayload)
-	<-associationContext.Done()
+	var waitGroup sync.WaitGroup
+	waitGroup.Go(func() { copyDatagrams(local, remote) })
+	waitGroup.Go(func() { copyDatagrams(remote, local) })
+	<-owner.context.Done()
 	_ = remote.Close()
 	_ = local.Close()
 	waitGroup.Wait()
 }
 
 func (runtime *UserspaceTCP) forward(request *tcp.ForwarderRequest) {
-	if !runtime.beginForward() {
-		request.Complete(true)
-		return
-	}
-	defer runtime.waitGroup.Done()
-	select {
-	case runtime.connections <- struct{}{}:
-	case <-runtime.context.Done():
-		request.Complete(true)
-		return
-	default:
-		request.Complete(true)
-		return
-	}
-	defer func() { <-runtime.connections }()
-	id := request.ID()
-	port := id.Local.Port()
-	key := packetdata.MakeKey(packetdata.Flow{
-		Protocol: packetdata.ProtocolTCP,
-		SourceIP: id.Remote.Addr(), SourcePort: id.Remote.Port(),
-		DestinationIP: runtime.localIP, DestinationPort: port,
-	})
-	ctx, owner := runtime.ownFlow(key)
+	key := incomingFlowKey(request.ID(), packetdata.ProtocolTCP)
+	owner := runtime.ownFlow(key)
 	if owner == nil {
 		request.Complete(true)
 		return
@@ -331,9 +293,9 @@ func (runtime *UserspaceTCP) forward(request *tcp.ForwarderRequest) {
 	defer runtime.releaseFlow(key, owner)
 	dialer := net.Dialer{Timeout: userspaceTCPDialTimeout}
 	local, err := dialer.DialContext(
-		ctx,
+		owner.context,
 		"tcp4",
-		net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))),
+		net.JoinHostPort("127.0.0.1", strconv.Itoa(int(request.ID().Local.Port()))),
 	)
 	if err != nil {
 		request.Complete(true)
@@ -348,7 +310,7 @@ func (runtime *UserspaceTCP) forward(request *tcp.ForwarderRequest) {
 	}
 	request.Complete(false)
 	remote := gonet.NewTCPConn(queue, endpoint)
-	_, _ = proxytcp.Forward(ctx, remote, local)
+	_, _ = proxytcp.Forward(owner.context, remote, local)
 }
 
 func (runtime *UserspaceTCP) writePackets() {
@@ -366,36 +328,57 @@ func (runtime *UserspaceTCP) writePackets() {
 	}
 }
 
-type userspaceFlowOwner struct{ cancel context.CancelFunc }
+type userspaceFlowOwner struct {
+	context context.Context
+	cancel  context.CancelFunc
+}
 
-func (runtime *UserspaceTCP) ownFlow(key packetdata.Key) (context.Context, *userspaceFlowOwner) {
+// Reserve ownership, capacity and shutdown tracking together before any I/O.
+func (runtime *UserspaceTCP) ownFlow(key packetdata.Key) *userspaceFlowOwner {
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
 	expires, exists := runtime.flows.Get(key)
-	if !exists || !time.Now().Before(expires) || runtime.flowCancels[key] != nil || runtime.context.Err() != nil {
-		return nil, nil
+	if runtime.closing || runtime.context.Err() != nil || !exists || !time.Now().Before(expires) || runtime.owners[key] != nil {
+		return nil
+	}
+	if key.Protocol == packetdata.ProtocolUDP {
+		if runtime.associations >= userspaceUDPMaximumAssociations {
+			return nil
+		}
+		runtime.associations++
+	} else {
+		if runtime.connections >= userspaceTCPMaximumConnections {
+			return nil
+		}
+		runtime.connections++
 	}
 	ctx, cancel := context.WithCancel(runtime.context)
-	owner := &userspaceFlowOwner{cancel: cancel}
-	runtime.flowCancels[key] = owner
-	return ctx, owner
+	owner := &userspaceFlowOwner{context: ctx, cancel: cancel}
+	runtime.owners[key] = owner
+	runtime.waitGroup.Add(1)
+	return owner
 }
 
 func (runtime *UserspaceTCP) removeFlowLocked(key packetdata.Key) {
 	runtime.flows.Delete(key)
-	if owner := runtime.flowCancels[key]; owner != nil {
-		delete(runtime.flowCancels, key)
+	if owner := runtime.owners[key]; owner != nil {
+		delete(runtime.owners, key)
 		owner.cancel()
 	}
 }
 
 func (runtime *UserspaceTCP) releaseFlow(key packetdata.Key, owner *userspaceFlowOwner) {
 	runtime.mutex.Lock()
-	if runtime.flowCancels[key] == owner {
+	if runtime.owners[key] == owner {
 		runtime.removeFlowLocked(key)
 	}
+	if key.Protocol == packetdata.ProtocolUDP {
+		runtime.associations--
+	} else {
+		runtime.connections--
+	}
 	runtime.mutex.Unlock()
-	owner.cancel()
+	runtime.waitGroup.Done()
 }
 
 func (runtime *UserspaceTCP) observeOutput(packet []byte) {
@@ -438,10 +421,7 @@ func (runtime *UserspaceTCP) Close() error {
 	runtime.closeOnce.Do(func() {
 		runtime.mutex.Lock()
 		runtime.closing = true
-		for _, owner := range runtime.flowCancels {
-			owner.cancel()
-		}
-		clear(runtime.flowCancels)
+		clear(runtime.owners)
 		runtime.flows.Clear()
 		runtime.hostFlows.Clear()
 		runtime.mutex.Unlock()
@@ -452,15 +432,4 @@ func (runtime *UserspaceTCP) Close() error {
 		runtime.waitGroup.Wait()
 	})
 	return nil
-}
-
-// Serialize admission with shutdown before any callback allocates resources.
-func (runtime *UserspaceTCP) beginForward() bool {
-	runtime.mutex.Lock()
-	defer runtime.mutex.Unlock()
-	if runtime.closing || runtime.context.Err() != nil {
-		return false
-	}
-	runtime.waitGroup.Add(1)
-	return true
 }

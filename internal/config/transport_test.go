@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,41 +8,18 @@ import (
 	"github.com/acexy/portway/internal/transport"
 )
 
-func TestDefaultTransportUsesTCP(t *testing.T) {
-	clientConfiguration := DefaultClient()
-	if clientConfiguration.Transport.Type != transport.TypeTCP {
-		t.Fatalf("unexpected client transport type %q", clientConfiguration.Transport.Type)
-	}
-	if clientConfiguration.Transport.ServerAddress == "" {
-		t.Fatal("default client TCP server address is empty")
-	}
-
-	serverConfiguration := DefaultServer()
-	if serverConfiguration.Transport.Type != transport.TypeTCP {
-		t.Fatalf("unexpected server transport type %q", serverConfiguration.Transport.Type)
-	}
-	if serverConfiguration.Transport.ListenAddress == "" {
-		t.Fatal("default server TCP listen address is empty")
-	}
-}
-
-func TestTransportTypeDefaultsToTCPWhenOmitted(t *testing.T) {
+func TestClientTransportAddress(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "client.yaml")
-	content := []byte(`
-transport:
-  server_address: gateway.example.com:7000
-authentication:
-  token: cG9ydHdheS10ZXN0LWNsaWVudC10b2tlbi0wMDAwMDA
-`)
-	if err := os.WriteFile(path, content, 0o600); err != nil {
-		t.Fatal(err)
+	writeTestConfiguration(t, path, "transport:\n  server_address: gateway.example.com:7000\nauthentication:\n  token: "+strings.Repeat("t", 40))
+	client, err := LoadClient(path)
+	if err != nil || client.Transport.Type != transport.TypeTCP || DefaultServer().Transport.Type != transport.TypeTCP {
+		t.Fatalf("expected TCP defaults and a valid DNS endpoint: %v", err)
 	}
-	configuration, err := LoadClient(path)
-	if err != nil {
-		t.Fatalf("load client configuration: %v", err)
-	}
-	if configuration.Transport.Type != transport.TypeTCP {
-		t.Fatalf("unexpected default transport type %q", configuration.Transport.Type)
+	for _, address := range []string{"", ":7000", "host", "host:", "host:0", "host:65536", "host:http", "bad host:80", "[bad]:443", "::1:7000"} {
+		client.Transport.ServerAddress = address
+		if err := validateClientTransport(client.Transport); err == nil || !strings.Contains(err.Error(), "transport.server_address") {
+			t.Errorf("address %q: expected a configuration error, got %v", address, err)
+		}
 	}
 }
 

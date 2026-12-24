@@ -4,12 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
-	"io"
-	"net"
 	"net/netip"
-	"os"
-	"sync"
 	"testing"
 	"time"
 
@@ -44,7 +39,7 @@ func TestUserspaceReturnsHostUDPRepliesToTUN(t *testing.T) {
 
 func TestHostTCPResetReleasesBothDirections(t *testing.T) {
 	local, remote := [4]byte{172, 20, 0, 2}, [4]byte{172, 20, 0, 3}
-	runtime := &UserspaceTCP{localIP: netip.AddrFrom4(local)}
+	runtime := &UserspaceTCP{localIP: netip.AddrFrom4(local), mtu: 1150}
 	syn := testpacket.IPv4(packetdata.ProtocolTCP, local, 50000, remote, 80)
 	syn[33] = 2
 	reply := testpacket.IPv4(packetdata.ProtocolTCP, remote, 80, local, 50000)
@@ -101,117 +96,32 @@ func TestUserspaceCapacityRejectsWithoutTUNFallback(t *testing.T) {
 	}
 }
 
-// scriptedDatagramConn lets the test deliver an old read timeout after opposite traffic.
-type scriptedDatagramConn struct {
-	reads     chan error
-	writes    chan struct{}
-	deadlines chan time.Time
-	closed    chan struct{}
-	once      sync.Once
-}
-
-func newScriptedDatagramConn() *scriptedDatagramConn {
-	return &scriptedDatagramConn{make(chan error), make(chan struct{}, 4), make(chan time.Time, 4), make(chan struct{}), sync.Once{}}
-}
-
-func (connection *scriptedDatagramConn) Read(packet []byte) (int, error) {
-	select {
-	case err := <-connection.reads:
-		if err != nil {
-			return 0, err
-		}
-		packet[0] = 1
-		return 1, nil
-	case <-connection.closed:
-		return 0, net.ErrClosed
-	}
-}
-
-func (connection *scriptedDatagramConn) Write(packet []byte) (int, error) {
-	connection.writes <- struct{}{}
-	return len(packet), nil
-}
-
-func (connection *scriptedDatagramConn) Close() error {
-	connection.once.Do(func() { close(connection.closed) })
-	return nil
-}
-
-func (connection *scriptedDatagramConn) SetReadDeadline(deadline time.Time) error {
-	connection.deadlines <- deadline
-	return nil
-}
-
-func (connection *scriptedDatagramConn) SetDeadline(time.Time) error { return connection.Close() }
-func (*scriptedDatagramConn) SetWriteDeadline(time.Time) error       { return nil }
-func (*scriptedDatagramConn) LocalAddr() net.Addr                    { return &net.UDPAddr{} }
-func (*scriptedDatagramConn) RemoteAddr() net.Addr                   { return &net.UDPAddr{} }
-
-func TestUDPAssociationRechecksActivityAfterOldDeadline(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	remote, local := newScriptedDatagramConn(), newScriptedDatagramConn()
-	finished := make(chan struct{})
-	go func() {
-		forwardUDPAssociation(ctx, remote, local, 1150)
-		close(finished)
-	}()
-	<-remote.deadlines
-	<-local.deadlines
-	remote.reads <- nil
-	<-local.writes
-	local.reads <- os.ErrDeadlineExceeded
-	select {
-	case <-local.deadlines:
-		// The previously blocked reader must be rearmed after opposite activity.
-	case <-finished:
-		t.Fatal("active association was closed by an old deadline")
-	case <-time.After(time.Second):
-		t.Fatal("active association did not resume reading")
-	}
-	cancel()
-	select {
-	case <-finished:
-	case <-time.After(time.Second):
-		t.Fatal("association did not cancel")
-	}
-}
-
 func TestUserspaceExpiryCancelsOnlyCurrentOwner(t *testing.T) {
-	runtime, err := NewUserspaceTCP(context.Background(), netip.MustParseAddr("172.20.0.3"), 16, 1150, func([]byte) error { return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer runtime.Close()
-	packet := testpacket.IPv4(packetdata.ProtocolTCP, [4]byte{172, 20, 0, 2}, 50000, [4]byte{172, 20, 0, 3}, 8080)
-	flow, _ := packetdata.ParseIPv4(packet)
-	key := packetdata.MakeKey(flow)
-	runtime.mutex.Lock()
-	runtime.flows.Set(key, time.Now().Add(time.Minute))
-	runtime.mutex.Unlock()
-	ctx, owner := runtime.ownFlow(key)
-	if owner == nil {
-		t.Fatal("flow owner missing")
-	}
-	runtime.expireFlowsAt(time.Now().Add(2 * time.Minute))
-	select {
-	case <-ctx.Done():
-	default:
-		t.Fatal("expired flow did not cancel proxy")
-	}
-	runtime.mutex.Lock()
-	runtime.flows.Set(key, time.Now().Add(time.Minute))
-	runtime.mutex.Unlock()
-	replacementContext, replacement := runtime.ownFlow(key)
-	runtime.releaseFlow(key, owner)
-	select {
-	case <-replacementContext.Done():
-		t.Fatal("old completion cancelled replacement")
-	default:
-	}
-	runtime.releaseFlow(key, replacement)
-	if len(runtime.flowCancels) != 0 || runtime.flows.Len() != 0 {
-		t.Fatal("completed flow retained ownership")
+	for _, protocol := range []uint8{packetdata.ProtocolTCP, packetdata.ProtocolUDP} {
+		runtime := &UserspaceTCP{context: t.Context(), owners: make(map[packetdata.Key]*userspaceFlowOwner)}
+		key := packetdata.Key{Protocol: protocol}
+		claim := func() *userspaceFlowOwner {
+			runtime.flows.Set(key, time.Now().Add(time.Minute))
+			owner := runtime.ownFlow(key)
+			if owner == nil || runtime.ownFlow(key) != nil {
+				t.Fatal("flow ownership is not exclusive")
+			}
+			return owner
+		}
+		owner := claim()
+		runtime.expireFlowsAt(time.Now().Add(2 * time.Minute))
+		if owner.context.Err() == nil {
+			t.Fatal("expired flow did not cancel proxy")
+		}
+		replacement := claim()
+		runtime.releaseFlow(key, owner)
+		if replacement.context.Err() != nil || runtime.owners[key] != replacement {
+			t.Fatal("old completion cancelled replacement")
+		}
+		runtime.releaseFlow(key, replacement)
+		if len(runtime.owners) != 0 || runtime.Statistics() != (UserspaceStatistics{}) {
+			t.Fatal("completed flow retained ownership or capacity")
+		}
 	}
 }
 
@@ -247,80 +157,6 @@ func TestUserspaceOutputRefreshesFlowAndExpiredACKCannotRevive(t *testing.T) {
 	runtime.mutex.Unlock()
 	if exists {
 		t.Fatal("expired ACK recreated flow")
-	}
-}
-
-func TestUDPAssociationReadsWholeLoopbackDatagram(t *testing.T) {
-	remote, receiver := net.Pipe()
-	local, sender := net.Pipe()
-	defer receiver.Close()
-	defer sender.Close()
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		forwardUDPAssociation(ctx, remote, local, 1150)
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-	deadline := time.Now().Add(3 * time.Second)
-	if err := sender.SetWriteDeadline(deadline); err != nil {
-		t.Fatal(err)
-	}
-	if err := receiver.SetReadDeadline(deadline); err != nil {
-		t.Fatal(err)
-	}
-	payload := bytes.Repeat([]byte{0xa5}, userspaceUDPMaximumPayload)
-	// net.Pipe preserves this single write when the association reads it in full.
-	go func() { _, _ = sender.Write(payload) }()
-	reply := make([]byte, len(payload))
-	n, err := receiver.Read(reply)
-	if err != nil || !bytes.Equal(reply[:n], payload) {
-		t.Fatalf("forwarded %d of %d loopback bytes: %v", n, len(payload), err)
-	}
-}
-
-type pausedReadDeadlineConn struct {
-	net.Conn
-	entered chan struct{}
-	resume  chan struct{}
-}
-
-func (conn *pausedReadDeadlineConn) SetReadDeadline(deadline time.Time) error {
-	close(conn.entered)
-	<-conn.resume
-	return conn.Conn.SetReadDeadline(deadline)
-}
-
-func TestUDPAssociationCancelDuringReadDeadline(t *testing.T) {
-	remote, remotePeer := net.Pipe()
-	local, localPeer := net.Pipe()
-	defer remotePeer.Close()
-	defer localPeer.Close()
-	if err := remotePeer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	paused := &pausedReadDeadlineConn{local, make(chan struct{}), make(chan struct{})}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		forwardUDPAssociation(ctx, remote, paused, 1150)
-	}()
-	<-paused.entered
-	cancel()
-	_, err := remotePeer.Read(make([]byte, 1))
-	close(paused.resume)
-	if !errors.Is(err, io.EOF) {
-		t.Errorf("remote peer read after cancellation = %v", err)
-	}
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("read deadline renewal delayed association shutdown")
 	}
 }
 

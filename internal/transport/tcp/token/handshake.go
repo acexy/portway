@@ -119,12 +119,7 @@ func serverTokenHandshake(
 	if len(allowedRoles) > 0 && !coll.SliceContains(allowedRoles, role) {
 		return nil, protocol.RoleUnknown, authentication.Context{}, fmt.Errorf("%w: unsupported connection role %d", ErrProtocol, role)
 	}
-	record, exists := credentials.Resolve(clientHello[6 : 6+handshakeSelectorSize])
-	if !exists {
-		// Continue with a fixed dummy key so unknown selectors and wrong Tokens
-		// have the same externally observable proof exchange.
-		record.Token = string(make([]byte, 32))
-	}
+	record, exists := credentials.ResolveForHandshake(clientHello[6 : 6+handshakeSelectorSize])
 	token := record.Token
 
 	serverHello := makeHandshakeHeader(role)

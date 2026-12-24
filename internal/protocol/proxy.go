@@ -63,9 +63,9 @@ func ValidateHTTPPublicSchemes(schemes []HTTPPublicScheme) error {
 type ProxyStatus string
 
 const (
-	// ProxyStatusActive indicates that a new proxy listener is active.
+	// ProxyStatusActive indicates that a new proxy binding is active.
 	ProxyStatusActive ProxyStatus = "active"
-	// ProxyStatusUnchanged indicates that an existing proxy listener was retained.
+	// ProxyStatusUnchanged indicates that the existing proxy binding was retained.
 	ProxyStatusUnchanged ProxyStatus = "unchanged"
 )
 

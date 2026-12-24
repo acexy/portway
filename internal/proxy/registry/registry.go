@@ -188,7 +188,7 @@ func New(
 	httpConfiguration config.HTTPConfig,
 	sourceFilters ...*ipfilter.Filter,
 ) *Registry {
-	return newRegistry(
+	return NewConfigured(
 		ctx,
 		logger,
 		proxyBindIP,
@@ -203,30 +203,6 @@ func New(
 
 // NewConfigured creates a registry with explicit HTTP and UDP resource limits.
 func NewConfigured(
-	ctx context.Context,
-	logger *logging.Logger,
-	proxyBindIP string,
-	broker *link.Broker,
-	httpEnabled bool,
-	httpsEnabled bool,
-	httpConfiguration config.HTTPConfig,
-	udpConfiguration config.UDPConfig,
-	sourceFilters ...*ipfilter.Filter,
-) *Registry {
-	return newRegistry(
-		ctx,
-		logger,
-		proxyBindIP,
-		broker,
-		httpEnabled,
-		httpsEnabled,
-		httpConfiguration,
-		udpConfiguration,
-		sourceFilters...,
-	)
-}
-
-func newRegistry(
 	ctx context.Context,
 	logger *logging.Logger,
 	proxyBindIP string,

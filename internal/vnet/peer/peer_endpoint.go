@@ -97,6 +97,7 @@ type PeerEndpoint struct {
 	openFlow    func(uint64, string, packetdata.Flow) error
 
 	mutex            sync.Mutex
+	closed           bool
 	nextFlow         uint64
 	admission        flowcontrol.Admission
 	capacityRejected uint64
@@ -222,10 +223,11 @@ func (endpoint *PeerEndpoint) Register(serverAddress string, ticket string) erro
 	if err != nil || len(secret) < 16 {
 		return errors.New("invalid VNet P2P registration ticket")
 	}
-	target, err := net.ResolveUDPAddr("udp4", serverAddress)
-	if err != nil {
-		return fmt.Errorf("resolve VNet P2P coordinator: %w", err)
+	address, err := netip.ParseAddrPort(serverAddress)
+	if err != nil || !address.Addr().Unmap().Is4() || address.Port() == 0 {
+		return errors.New("VNet P2P coordinator requires an IPv4 control peer")
 	}
+	target := net.UDPAddrFromAddrPort(netip.AddrPortFrom(address.Addr().Unmap(), address.Port()))
 	message, err := EncodePeerSignal(PeerSignal{
 		Kind: PeerSignalRegister, ClientID: endpoint.clientID, SessionID: endpoint.sessionID,
 		Fingerprint: endpoint.fingerprint, HostCandidates: endpoint.HostCandidates(),
@@ -581,7 +583,8 @@ func (endpoint *PeerEndpoint) readDatagrams(state *peerOfferState, connection *q
 			continue
 		}
 		if endpoint.receive != nil {
-			if err := endpoint.receive(append([]byte(nil), packet...)); err != nil {
+			// ReceiveDatagram transferred an independent frame to this reader.
+			if err := endpoint.receive(packet); err != nil {
 				endpoint.failPath(state, "packet_delivery_failed")
 				return
 			}
@@ -677,17 +680,18 @@ func (endpoint *PeerEndpoint) closeSession() {
 	endpoint.closeOnce.Do(func() {
 		endpoint.cancel()
 		endpoint.mutex.Lock()
-		for _, state := range endpoint.offers {
-			state.active = false
-			if state.connection != nil {
-				_ = state.connection.CloseWithError(peerApplicationErrorClose, "peer session closed")
-			}
-		}
-		clear(endpoint.offers)
+		endpoint.closed = true
+		retired := endpoint.offers
+		endpoint.offers = nil
 		clear(endpoint.activeByIP)
 		endpoint.flows.Clear()
 		endpoint.admission = flowcontrol.Admission{}
 		endpoint.mutex.Unlock()
+		for _, state := range retired {
+			if state.connection != nil {
+				_ = state.connection.CloseWithError(peerApplicationErrorClose, "peer session closed")
+			}
+		}
 		if endpoint.listener != nil {
 			_ = endpoint.listener.Close()
 		}

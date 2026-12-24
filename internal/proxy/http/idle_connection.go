@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"errors"
 	"net"
 	"sync"
@@ -10,6 +11,7 @@ import (
 // idleTimeoutConnection closes an upgraded connection after a full-duplex idle period.
 type idleTimeoutConnection struct {
 	net.Conn
+	cancel   context.CancelCauseFunc
 	timeout  time.Duration
 	timer    *time.Timer
 	mutex    sync.Mutex
@@ -17,11 +19,8 @@ type idleTimeoutConnection struct {
 	deadline time.Time
 }
 
-func newIdleTimeoutConnection(connection net.Conn, timeout time.Duration) net.Conn {
-	if timeout <= 0 {
-		return connection
-	}
-	wrapper := &idleTimeoutConnection{Conn: connection, timeout: timeout, deadline: time.Now().Add(timeout)}
+func newIdleTimeoutConnection(connection net.Conn, timeout time.Duration, cancel context.CancelCauseFunc) *idleTimeoutConnection {
+	wrapper := &idleTimeoutConnection{Conn: connection, timeout: timeout, cancel: cancel, deadline: time.Now().Add(timeout)}
 	wrapper.mutex.Lock()
 	wrapper.timer = time.AfterFunc(timeout, wrapper.expire)
 	wrapper.mutex.Unlock()
@@ -67,6 +66,7 @@ func (connection *idleTimeoutConnection) expire() {
 	connection.closed = true
 	connection.timer.Stop()
 	connection.mutex.Unlock()
+	connection.cancel(context.DeadlineExceeded)
 	_ = connection.Conn.Close()
 }
 

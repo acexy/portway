@@ -36,9 +36,12 @@ func TestPendingManagedConfigurationPreservesCandidateOnDuplicateOrConflict(t *t
 		t.Fatal("preparation closed the candidate or published its revision")
 	}
 	session.pending = nil
-	session.managedStatus = protocol.ManagedConfigStatus{Revision: preparation.Revision + 1}
-	if _, err := session.prepareManagedConfiguration(t.Context(), preparation); !errors.Is(err, transport.ErrProtocol) {
-		t.Fatalf("stale preparation error = %v", err)
+	session.managedStatus = pending.status
+	for _, revision := range []uint64{pending.status.Revision, pending.status.Revision - 1} {
+		preparation.Revision = revision
+		if _, err := session.prepareManagedConfiguration(t.Context(), preparation); !errors.Is(err, transport.ErrProtocol) {
+			t.Fatalf("already applied revision %d: %v", revision, err)
+		}
 	}
 }
 
@@ -83,6 +86,10 @@ func TestPendingManagedConfigurationActivationTransfersOwnership(t *testing.T) {
 	}
 	candidate := pending.forwards
 	activation.Revision = preparation.Revision
+	if _, err := pending.activate(session, activation); !errors.Is(err, transport.ErrProtocol) {
+		t.Fatalf("activation without a Forward result array: %v", err)
+	}
+	activation.Forwards = []protocol.ForwardResult{}
 	next, err = pending.activate(session, activation)
 	if err != nil {
 		t.Fatal(err)
@@ -101,11 +108,8 @@ func TestPendingManagedConfigurationActivationTransfersOwnership(t *testing.T) {
 	if proxies := session.proxies; len(proxies) != 1 || proxies[0].Name != "replacement" {
 		t.Fatal("activation did not publish the prepared proxies")
 	}
-	if _, exists := links.findProxy("replacement", protocol.ProxyTypeTCP); !exists {
-		t.Fatal("activation did not update Link authorization")
-	}
-	if _, exists := links.findProxy("original", protocol.ProxyTypeTCP); exists {
-		t.Fatal("activation retained the previous proxy in Link authorization")
+	if len(links.proxies) != 1 || links.proxies["replacement"].Type != protocol.ProxyTypeTCP {
+		t.Fatal("activation did not replace Link authorization")
 	}
 }
 
@@ -169,8 +173,9 @@ func TestPendingManagedActivationFailureReturnsRemainingRuntime(t *testing.T) {
 		})
 	}
 }
+
 func TestManagedForwardWaitsForMatchingCommit(t *testing.T) {
-	for _, scenario := range []string{"initial", "online", "mismatch"} {
+	for _, scenario := range []string{"initial", "online", "mismatch", "conflicting activation"} {
 		t.Run(scenario, func(t *testing.T) {
 			probe, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -218,18 +223,22 @@ func TestManagedForwardWaitsForMatchingCommit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			activate := func(bindingID string) {
+				t.Helper()
+				if err := protocol.WriteControl(server, protocol.MessageManagedConfigActivate, protocol.ManagedConfigActivate{
+					Revision: prepare.Revision, Digest: prepare.Digest,
+					Forwards: []protocol.ForwardResult{{Name: "db", Type: protocol.ForwardTypeTCP, BindingID: bindingID, Active: true}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
 			apply := func() {
 				t.Helper()
 				if err := protocol.WriteControl(server, protocol.MessageManagedConfigPrepare, prepare); err != nil {
 					t.Fatal(err)
 				}
 				expect(protocol.MessageManagedConfigPrepared)
-				if err := protocol.WriteControl(server, protocol.MessageManagedConfigActivate, protocol.ManagedConfigActivate{
-					Revision: prepare.Revision, Digest: prepare.Digest,
-					Forwards: []protocol.ForwardResult{{Name: "db", Type: protocol.ForwardTypeTCP, BindingID: "new", Active: true}},
-				}); err != nil {
-					t.Fatal(err)
-				}
+				activate("new")
 				expect(protocol.MessageManagedConfigApplied)
 			}
 			apply()
@@ -237,6 +246,9 @@ func TestManagedForwardWaitsForMatchingCommit(t *testing.T) {
 				// The server observed a newer desired revision before publication.
 				prepare.Revision++
 				apply()
+			} else if scenario == "online" {
+				activate("new")
+				expect(protocol.MessageManagedConfigApplied)
 			}
 			visitor, err := net.DialTimeout("tcp", address.String(), time.Second)
 			if err != nil {
@@ -247,15 +259,17 @@ func TestManagedForwardWaitsForMatchingCommit(t *testing.T) {
 			if scenario == "mismatch" {
 				status.Revision++
 			}
-			if err := protocol.WriteControl(server, protocol.MessageManagedConfigCommitted, status); err != nil {
+			if scenario == "conflicting activation" {
+				activate("different")
+			} else if err := protocol.WriteControl(server, protocol.MessageManagedConfigCommitted, status); err != nil {
 				t.Fatal(err)
 			}
-			if scenario == "mismatch" {
+			if scenario == "mismatch" || scenario == "conflicting activation" {
 				if frame, err := protocol.ReadControl(server); err == nil {
-					t.Fatalf("wrong commit enabled traffic: %s", frame.Type)
+					t.Fatalf("unexpected response to invalid transition: %s", frame.Type)
 				}
 				if err := <-result; !errors.Is(err, transport.ErrProtocol) {
-					t.Fatalf("wrong commit error: %v", err)
+					t.Fatalf("invalid transition error: %v", err)
 				}
 				assertTCPAddressAvailable(t, address.String())
 				return

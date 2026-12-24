@@ -37,6 +37,23 @@ func TestSnapshotRejectsDuplicateCredentialsOrClientIDs(t *testing.T) {
 	}
 }
 
+func TestUnknownSelectorHasNoIdentityOrSharedKey(t *testing.T) {
+	snapshot, err := NewSnapshot(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector := Selector("unregistered")
+	store := NewStore(snapshot)
+	record, exists := store.ResolveForHandshake(selector[:])
+	if exists || record.Context != (Context{}) || store.IsCurrent(record.Context) {
+		t.Fatal("unknown selector acquired an authentication context")
+	}
+	other, _ := NewStore(snapshot).ResolveForHandshake(selector[:])
+	if record.Token == "" || record.Token == other.Token {
+		t.Fatal("missing or shared substitute key")
+	}
+}
+
 func TestStorePreservesAndRotatesPerRecordGeneration(t *testing.T) {
 	token := "governed-token-with-at-least-32-random-bytes"
 	initial, err := NewSnapshot([]Record{{

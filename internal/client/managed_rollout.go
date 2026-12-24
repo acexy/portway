@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"reflect"
 
 	"github.com/acexy/golang-toolkit/util/coll"
 
@@ -38,10 +39,8 @@ func (session *controlSession) prepareManagedConfiguration(
 		}
 		return pending, nil
 	}
-	currentStatus := session.managedStatus
-	if status.Revision < currentStatus.Revision ||
-		(status.Revision == currentStatus.Revision && status.Digest != currentStatus.Digest) {
-		return nil, fmt.Errorf("%w: stale or conflicting managed configuration revision", transport.ErrProtocol)
+	if status.Revision <= session.managedStatus.Revision {
+		return nil, fmt.Errorf("%w: managed configuration revision must increase", transport.ErrProtocol)
 	}
 	return &pendingManagedConfiguration{
 		proxies: configuration.Proxies,
@@ -57,7 +56,7 @@ func (pending *pendingManagedConfiguration) activate(
 	session *controlSession,
 	activation protocol.ManagedConfigActivate,
 ) (*forwardManager, error) {
-	if activation.Revision != pending.status.Revision || activation.Digest != pending.status.Digest {
+	if activation.Revision != pending.status.Revision || activation.Digest != pending.status.Digest || activation.Forwards == nil {
 		return session.forwards, fmt.Errorf("%w: managed configuration activation mismatch", transport.ErrProtocol)
 	}
 	next, err := replaceManagedForwardRuntime(session.forwards, pending.forwards, activation.Forwards)
@@ -65,6 +64,8 @@ func (pending *pendingManagedConfiguration) activate(
 		return next, err
 	}
 	session.publishManagedProxies(pending.proxies, pending.status)
+	// The preparation digest does not cover the server-issued Forward bindings.
+	session.managedBindings = activation.Forwards
 	// The caller now owns the active manager, including acknowledgment failures.
 	pending.forwards = nil
 	return next, nil
@@ -145,8 +146,9 @@ func (session *controlSession) handleManaged(ctx context.Context, envelope proto
 		}
 		if session.pending == nil {
 			status := protocol.ManagedConfigStatus{Revision: activation.Revision, Digest: activation.Digest}
-			if status.Revision == 0 || status != session.managedStatus {
-				return fmt.Errorf("%w: managed configuration activation has no preparation", transport.ErrProtocol)
+			if status.Revision == 0 || status != session.managedStatus ||
+				!reflect.DeepEqual(activation.Forwards, session.managedBindings) {
+				return fmt.Errorf("%w: unexpected managed configuration activation", transport.ErrProtocol)
 			}
 			return session.writer.Write(protocol.MessageManagedConfigApplied, session.managedStatus)
 		}

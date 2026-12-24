@@ -210,16 +210,26 @@ func (registry *Registry) RegisterAuthenticated(
 	return true, false, previousConnection, nil
 }
 
+func (record *clientRecord) canActivate(sessionID string, now time.Time) bool {
+	return record != nil && record.sessionID == sessionID && record.state == stateInitializing &&
+		(record.suspendedAt.IsZero() || now.Sub(record.suspendedAt) < RecoveryWindow)
+}
+
+// CanActivate checks ownership before a Managed commit without resetting recovery.
+// Activate must recheck the same conditions after the potentially blocking write.
+func (registry *Registry) CanActivate(clientID, sessionID string, now time.Time) bool {
+	registry.mutex.Lock()
+	defer registry.mutex.Unlock()
+	return registry.clients[clientID].canActivate(sessionID, now)
+}
+
 // Activate publishes a fully initialized Session as active.
 func (registry *Registry) Activate(clientID string, sessionID string, now time.Time) bool {
 	registry.mutex.Lock()
 	defer registry.mutex.Unlock()
 
-	record, exists := registry.clients[clientID]
-	if !exists || record.sessionID != sessionID || record.state != stateInitializing {
-		return false
-	}
-	if !record.suspendedAt.IsZero() && now.Sub(record.suspendedAt) >= RecoveryWindow {
+	record := registry.clients[clientID]
+	if !record.canActivate(sessionID, now) {
 		return false
 	}
 	record.state = stateActive

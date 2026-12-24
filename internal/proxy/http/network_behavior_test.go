@@ -26,11 +26,9 @@ func newNetworkBehaviorProxy(t *testing.T, backend *httptest.Server) (*Binding, 
 	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
 	binding, cleanup := newTestBinding(t, configuration)
 	t.Cleanup(cleanup)
-	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+	binding.transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", backend.Listener.Addr().String())
 	}
-	binding.transport.DialContext = dial
-	binding.upgradeTransport.DialContext = dial
 	results := make(chan RequestResult, 1)
 	public := httptest.NewServer(stdhttp.HandlerFunc(func(writer stdhttp.ResponseWriter, request *stdhttp.Request) {
 		upgrade := IsUpgradeRequest(request)
@@ -180,7 +178,7 @@ func (writer *blockedResponseWriter) SetWriteDeadline(deadline time.Time) error 
 func TestSuspensionInterruptsBlockedResponseAndAllowsRecovery(t *testing.T) {
 	binding, cleanup := newTestBinding(t, config.DefaultServer().Proxies.HTTP.HTTPConfig)
 	defer cleanup()
-	binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+	binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {
 		if err := request.Context().Err(); err != nil {
 			return nil, err
 		}

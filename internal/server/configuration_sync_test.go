@@ -202,7 +202,10 @@ func TestConfigurationRejectionPreservesResponse(t *testing.T) {
 	if err := protocol.DecodePayload(envelope, &result); err != nil {
 		t.Fatal(err)
 	}
-	expected := protocol.SyncConfigurationResult{Revision: 7, Status: protocol.ConfigurationSyncStatusRejected, Error: invalidConfigurationRequest("rejected")}
+	expected := protocol.SyncConfigurationResult{
+		Revision: 7, Status: protocol.ConfigurationSyncStatusRejected, Error: invalidConfigurationRequest("rejected"),
+		Proxies: []protocol.ProxyResult{}, Forwards: []protocol.ForwardResult{},
+	}
 	if envelope.Type != protocol.MessageSyncConfigurationResult || envelope.RequestID != "request_one" || !reflect.DeepEqual(result, expected) {
 		t.Fatalf("unexpected rejection response: %+v, %+v", envelope, result)
 	}

@@ -126,7 +126,7 @@ func (s *Service) initializeManagedSession(ctx context.Context, connection net.C
 			s.authenticationBarrier.RUnlock()
 			return errors.New("VNet membership requires a fresh handshake")
 		}
-		if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
+		if !s.clientRegistry.CanActivate(clientID, sessionID, time.Now()) {
 			s.authenticationBarrier.RUnlock()
 			return errors.New("managed client session is no longer current")
 		}
@@ -147,6 +147,10 @@ func (s *Service) initializeManagedSession(ctx context.Context, connection net.C
 		if err := connection.SetDeadline(time.Time{}); err != nil {
 			s.unregisterManagedSession(clientID, sessionID)
 			return fmt.Errorf("clear managed configuration deadline: %w", err)
+		}
+		if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
+			s.unregisterManagedSession(clientID, sessionID)
+			return errors.New("managed client session expired during commit")
 		}
 		s.proxyRegistry.Activate(clientID, sessionID)
 		return nil
@@ -214,12 +218,8 @@ func (s *Service) applyManagedGeneration(
 	if deactivate {
 		s.proxyRegistry.Deactivate(clientID, sessionID)
 	}
-	forwardResults := []protocol.ForwardResult{}
-	if forwardTransaction != nil {
-		forwardResults = append(forwardResults, forwardTransaction.Results()...)
-	}
 	if err := exchange.activate(ctx, protocol.ManagedConfigActivate{
-		Revision: status.Revision, Digest: status.Digest, Forwards: forwardResults,
+		Revision: status.Revision, Digest: status.Digest, Forwards: forwardTransaction.Results(),
 	}); err != nil {
 		// The client may have already switched, even when its reply was lost.
 		return err

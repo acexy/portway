@@ -193,36 +193,6 @@ func TestMirrorGroupRejectsUnlistedClient(t *testing.T) {
 	}
 }
 
-func TestMirrorGroupHotReloadReusesEndpointAndChangesPrimary(t *testing.T) {
-	manager := newTestTCPProxyManager(t)
-	port := uint16(reserveTCPAddress(t).Port)
-	configuration := func(primary string) config.ProxyMirrorConfig {
-		return config.ProxyMirrorConfig{Governed: []config.ProxyMirrorGroupConfig{{
-			Name: "mirror", Type: protocol.ProxyTypeTCP,
-			Public:          mirrorPublic(port),
-			PrimaryClientID: primary, ClientIDs: []string{"client-a", "client-b"},
-		}}}
-	}
-	if err := manager.ConfigureMirrorGroups(configuration("client-a")); err != nil {
-		t.Fatal(err)
-	}
-	manager.mutex.Lock()
-	endpoint := manager.tcpMirrorGroups[port].tcpEndpoint
-	manager.mutex.Unlock()
-	if err := manager.ConfigureMirrorGroups(configuration("client-b")); err != nil {
-		t.Fatal(err)
-	}
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	group := manager.tcpMirrorGroups[port]
-	if group.tcpEndpoint != endpoint {
-		t.Fatal("hot reload replaced an unchanged public endpoint")
-	}
-	if group.configuration.PrimaryClientID != "client-b" {
-		t.Fatal("hot reload did not replace the primary ClientID")
-	}
-}
-
 func TestManagedMirrorGroupAllowsSharedReservationAndBindings(t *testing.T) {
 	manager := newTestTCPProxyManager(t)
 	port := uint16(reserveTCPAddress(t).Port)
@@ -541,50 +511,46 @@ func TestTCPProxySyncSwapsExistingEndpoints(t *testing.T) {
 	}
 }
 
-func TestTCPProxySyncKeepsOldStateWhenNewEndpointConflicts(t *testing.T) {
+func TestPortConflictRollsBackMixedProxyChanges(t *testing.T) {
 	t.Parallel()
-
 	manager := newTestTCPProxyManager(t)
-	manager.Attach("client-one", "session-one", nil)
-
-	ports, initial := syncWithAvailablePorts(t, 1, reserveTCPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("existing", ports[0]),
-			},
-		}, nil)
+	manager.Attach("client", "session", nil)
+	ports, initial := syncWithAvailablePorts(t, 1, reserveTCPAndUDPPort, func(ports []uint16) SyncResult {
+		return manager.Sync("client", "session", SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("tcp", ports[0]), udpProxyDeclaration("udp", ports[0]),
+		}}, nil)
 	})
-	existingPort := ports[0]
 	if initial.Status != SyncStatusApplied {
-		t.Fatalf("initial proxy synchronization failed: %+v", initial.Error)
+		t.Fatalf("initial synchronization failed: %+v", initial.Error)
 	}
-	originalEndpoint := manager.endpoints[existingPort]
-	occupiedListener, err := net.Listen("tcp", "127.0.0.1:0")
+	port := ports[0]
+	tcp, udp := manager.endpointBindings[port], manager.udpEndpointBindings[port]
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer occupiedListener.Close()
-	occupiedPort := uint16(occupiedListener.Addr().(*net.TCPAddr).Port)
-
-	rejected := manager.Sync("client-one", "session-one", SyncRequest{
-		Revision: 2,
-		Proxies: []protocol.ProxyDeclaration{
-			tcpProxyDeclaration("existing", existingPort),
-			tcpProxyDeclaration("conflicting", occupiedPort),
-		},
-	}, nil)
-	if rejected.Status != SyncStatusRejected ||
-		rejected.Error == nil ||
-		rejected.Error.Code != ErrorPortConflict {
-		t.Fatalf("expected port conflict, got %+v", rejected)
+	defer listener.Close()
+	packet, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	state := manager.clients["client-one"]
-	if state.revision != 1 ||
-		len(state.tcpProxies) != 1 ||
-		state.tcpProxies["existing"] == nil ||
-		manager.endpoints[existingPort] != originalEndpoint {
-		t.Fatal("rejected synchronization changed the previous proxy state")
+	defer packet.Close()
+	for _, conflict := range []protocol.ProxyDeclaration{
+		tcpProxyDeclaration("conflict", uint16(listener.Addr().(*net.TCPAddr).Port)),
+		udpProxyDeclaration("conflict", uint16(packet.LocalAddr().(*net.UDPAddr).Port)),
+	} {
+		result := manager.Sync("client", "session", SyncRequest{Revision: 2, Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("new-tcp", port), udpProxyDeclaration("new-udp", port), conflict,
+		}}, nil)
+		if result.Status != SyncStatusRejected || result.Error == nil || result.Error.Code != ErrorPortConflict {
+			t.Fatalf("expected %s port conflict, got %+v", conflict.Type, result)
+		}
+		state := manager.clients["client"]
+		if state.revision != 1 || len(state.tcpProxies) != 1 || len(state.udpProxies) != 1 ||
+			state.tcpProxies["tcp"] != tcp || state.udpProxies["udp"] != udp ||
+			manager.endpointBindings[port] != tcp || manager.udpEndpointBindings[port] != udp {
+			t.Fatalf("%s conflict changed the previous bindings", conflict.Type)
+		}
 	}
 }
 
@@ -600,72 +566,37 @@ func TestProxySyncRejectsInactiveSession(t *testing.T) {
 	}
 }
 
-func TestUDPProxySyncKeepsOldStateWhenNewEndpointConflicts(t *testing.T) {
-	t.Parallel()
-
+func TestSessionReplacementReusesTCPAndUDPPortButRotatesBindings(t *testing.T) {
 	manager := newTestTCPProxyManager(t)
 	manager.Attach("client-one", "session-one", nil)
-	ports, initial := syncWithAvailablePorts(t, 1, reserveUDPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				udpProxyDeclaration("existing", ports[0]),
-			},
-		}, nil)
-	})
-	existingPort := ports[0]
-	if initial.Status != SyncStatusApplied {
-		t.Fatalf("initial UDP synchronization failed: %+v", initial.Error)
-	}
-	originalEndpoint := manager.udpEndpoints[existingPort]
-	occupiedConnection, err := net.ListenUDP("udp", &net.UDPAddr{
-		IP: net.ParseIP("127.0.0.1"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer occupiedConnection.Close()
-	occupiedPort := uint16(occupiedConnection.LocalAddr().(*net.UDPAddr).Port)
-
-	rejected := manager.Sync("client-one", "session-one", SyncRequest{
-		Revision: 2,
-		Proxies: []protocol.ProxyDeclaration{
-			udpProxyDeclaration("existing", existingPort),
-			udpProxyDeclaration("conflicting", occupiedPort),
-		},
-	}, nil)
-	if rejected.Status != SyncStatusRejected ||
-		rejected.Error == nil ||
-		rejected.Error.Code != ErrorPortConflict {
-		t.Fatalf("expected UDP port conflict, got %+v", rejected)
-	}
-	state := manager.clients["client-one"]
-	if state.revision != 1 ||
-		len(state.udpProxies) != 1 ||
-		state.udpProxies["existing"] == nil ||
-		manager.udpEndpoints[existingPort] != originalEndpoint {
-		t.Fatal("rejected synchronization changed the previous UDP proxy state")
-	}
-}
-
-func TestTCPAndUDPProxiesMayShareNumericPort(t *testing.T) {
-	manager := newTestTCPProxyManager(t)
-	manager.Attach("client-one", "session-one", nil)
+	var request SyncRequest
 	ports, result := syncWithAvailablePorts(t, 1, reserveTCPAndUDPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", SyncRequest{
+		request = SyncRequest{
 			Revision: 1,
 			Proxies: []protocol.ProxyDeclaration{
 				tcpProxyDeclaration("tcp-service", ports[0]),
 				udpProxyDeclaration("udp-service", ports[0]),
 			},
-		}, nil)
+		}
+		return manager.Sync("client-one", "session-one", request, nil)
 	})
 	port := ports[0]
 	if result.Status != SyncStatusApplied {
 		t.Fatalf("TCP and UDP numeric port sharing failed: %+v", result.Error)
 	}
-	if manager.endpoints[port] == nil || manager.udpEndpoints[port] == nil {
-		t.Fatal("TCP or UDP endpoint was not published")
+	tcp, udp := manager.endpointBindings[port], manager.udpEndpointBindings[port]
+	manager.Attach("client-one", "session-two", nil)
+	for revision, expected := range []protocol.ProxyStatus{protocol.ProxyStatusActive, protocol.ProxyStatusUnchanged} {
+		request.Revision = uint64(revision + 1)
+		result := manager.Sync("client-one", "session-two", request, nil)
+		if result.Status != SyncStatusApplied || len(result.Proxies) != 2 ||
+			result.Proxies[0].Status != expected || result.Proxies[1].Status != expected {
+			t.Fatalf("revision %d: expected both statuses %q, got %+v", request.Revision, expected, result)
+		}
+	}
+	if tcp.bindingID == manager.endpointBindings[port].bindingID || udp.bindingID == manager.udpEndpointBindings[port].bindingID ||
+		manager.endpoints[port] != tcp.endpoint || manager.udpEndpoints[port] != udp.endpoint {
+		t.Fatal("session replacement must preserve both endpoints and rotate both bindings")
 	}
 }
 

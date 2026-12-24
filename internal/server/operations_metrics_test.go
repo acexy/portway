@@ -110,6 +110,7 @@ func TestOperationsVNetSnapshotsAndConcurrentCollection(t *testing.T) {
 	}
 	if _, err := router.AuthorizePeerFlow("unknown-node", packetdata.Flow{
 		SourceIP: netip.MustParseAddr("172.20.0.9"), DestinationIP: netip.MustParseAddr("172.20.0.2"), Protocol: 17,
+		SourcePort: 50000, DestinationPort: 53,
 	}, time.Now()); err == nil {
 		t.Fatal("unregistered peer flow was authorized")
 	}

@@ -106,9 +106,13 @@ func TestMirrorReloadPreservesLiveSessionsAndSwitchesResponder(t *testing.T) {
 	}
 	exchange(sessions[0], "a", "before")
 	exchange(sessions[1], "a", "stable")
+	endpoint := manager.tcpMirrorGroups[port].tcpEndpoint
 	configuration.Governed[0].PrimaryClientID = "b"
 	if err := manager.ConfigureMirrorGroups(configuration); err != nil {
 		t.Fatal(err)
+	}
+	if endpoint == nil || manager.tcpMirrorGroups[port].tcpEndpoint != endpoint {
+		t.Fatal("primary switch replaced a live listener")
 	}
 	for _, run := range sessions {
 		select {

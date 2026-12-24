@@ -160,6 +160,9 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 	reply := opener
 	reply.SourceIP, reply.DestinationIP = opener.DestinationIP, opener.SourceIP
 	reply.SourcePort, reply.DestinationPort = opener.DestinationPort, opener.SourcePort
+	if endpoint.authorizeInbound(state, reply, now) || renewals != 0 {
+		t.Fatal("reverse SYN reused the original direct flow")
+	}
 	reply.TCPFlags = 0x10
 	for index := 0; index < 61; index++ {
 		now = now.Add(10 * time.Second)

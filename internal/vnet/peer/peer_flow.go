@@ -25,7 +25,7 @@ func (endpoint *PeerEndpoint) MarkRelay(flow packetdata.Flow, now time.Time) {
 }
 
 func (endpoint *PeerEndpoint) markRelayLocked(key packetdata.Key, flow packetdata.Flow, route peerFlowRoute, exists bool, now time.Time) {
-	if !exists && (flow.IsTCPReset() || (flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart())) {
+	if endpoint.closed || (!exists && flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart()) {
 		return
 	}
 	if !exists && endpoint.flows.Len() >= peerMaximumTrackedFlows {
@@ -51,26 +51,23 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 		return false, nil
 	}
 	if !exists {
-		if endpoint.flows.Len() >= peerMaximumTrackedFlows {
-			endpoint.capacityRejected++
-			endpoint.mutex.Unlock()
-			return true, nil
-		}
 		if flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart() {
 			endpoint.mutex.Unlock()
 			return false, nil
 		}
-		if !endpoint.admitFlowLocked(flow, now) {
+		route, ok = endpoint.startDirectFlowLocked(key, flow, state.offer.PeerGeneration, now)
+		if !ok {
 			endpoint.mutex.Unlock()
 			return true, nil
 		}
-		endpoint.nextFlow++
-		route = peerFlowRoute{instance: endpoint.nextFlow, direct: true, generation: state.offer.PeerGeneration, opener: flow, expiresAt: peerFlowExpiry(flow, now)}
-		endpoint.flows.Set(key, route)
 	}
 	if route.generation != state.offer.PeerGeneration {
 		endpoint.mutex.Unlock()
 		return false, nil
+	}
+	if flow.IsTCPStart() && route.opener.SourceIP != flow.SourceIP {
+		endpoint.mutex.Unlock()
+		return true, nil
 	}
 	current, present, err := endpoint.updateFlowLocked(state, key, route, now, flow.IsTCPReset())
 	if err != nil {
@@ -120,22 +117,17 @@ func (endpoint *PeerEndpoint) authorizeInbound(state *peerOfferState, flow packe
 	}
 	route, exists := endpoint.flowLocked(key, now)
 	if !exists {
-		if endpoint.flows.Len() >= peerMaximumTrackedFlows {
-			endpoint.capacityRejected++
-			return false
-		}
 		if (flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart()) ||
 			!peerPortAllowed(state.offer, flow.Protocol, flow.DestinationPort) {
 			return false
 		}
-		if !endpoint.admitFlowLocked(flow, now) {
+		route, ok = endpoint.startDirectFlowLocked(key, flow, state.offer.PeerGeneration, now)
+		if !ok {
 			return false
 		}
-		endpoint.nextFlow++
-		route = peerFlowRoute{instance: endpoint.nextFlow, direct: true, generation: state.offer.PeerGeneration, expiresAt: peerFlowExpiry(flow, now)}
-		endpoint.flows.Set(key, route)
 	}
-	if !route.direct || route.generation != state.offer.PeerGeneration {
+	if !route.direct || route.generation != state.offer.PeerGeneration ||
+		(flow.IsTCPStart() && route.opener.SourceIP != flow.SourceIP) {
 		return false
 	}
 	current, present, registrationError := endpoint.updateFlowLocked(state, key, route, now, flow.IsTCPReset())
@@ -144,6 +136,23 @@ func (endpoint *PeerEndpoint) authorizeInbound(state *peerOfferState, flow packe
 	}
 	endpoint.recordActivityLocked(key, current, flow, now)
 	return true
+}
+
+func (endpoint *PeerEndpoint) startDirectFlowLocked(key packetdata.Key, flow packetdata.Flow, generation uint64, now time.Time) (peerFlowRoute, bool) {
+	if endpoint.flows.Len() >= peerMaximumTrackedFlows {
+		endpoint.capacityRejected++
+		return peerFlowRoute{}, false
+	}
+	if !endpoint.admitFlowLocked(flow, now) {
+		return peerFlowRoute{}, false
+	}
+	endpoint.nextFlow++
+	route := peerFlowRoute{
+		instance: endpoint.nextFlow, direct: true, generation: generation,
+		opener: flow, expiresAt: peerFlowExpiry(flow, now),
+	}
+	endpoint.flows.Set(key, route)
+	return route, true
 }
 
 func (endpoint *PeerEndpoint) recordActivityLocked(key packetdata.Key, route peerFlowRoute, flow packetdata.Flow, now time.Time) {

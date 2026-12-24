@@ -19,6 +19,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+
+	packetdata "github.com/acexy/portway/internal/vnet/packet"
 )
 
 func TestUserspaceTCPForwardsRemoteFlowToLoopback(t *testing.T) {
@@ -183,17 +185,31 @@ func reserveClosedTCPPort(t *testing.T) uint16 {
 }
 
 func TestUserspaceTCPForwardsRemoteUDPFlowToLoopback(t *testing.T) {
-	dial := userspaceUDPEcho(t, 1150)
+	// Send an oversized backend reply before each echo. It must neither
+	// fragment nor truncate, and the same association must remain usable.
+	dial, proxy := userspaceUDPEcho(t, 1150, make([]byte, 2048))
 	conn := dial()
 	for _, size := range []int{1, 1150 - header.IPv4MinimumSize - header.UDPMinimumSize, 64} {
 		payload := bytes.Repeat([]byte{byte(size)}, size)
 		echoDatagram(t, conn, payload, make([]byte, len(payload)+1))
 	}
+	if proxy.Statistics().UDPAssociations != 1 {
+		t.Fatal("expected one live UDP association")
+	}
+	proxy.expireFlowsAt(time.Now().Add(userspaceUDPAssociationIdle + time.Second))
+	deadline := time.Now().Add(3 * time.Second)
+	for proxy.Statistics().UDPAssociations != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("expired UDP association retained its sockets")
+		}
+		runtime.Gosched()
+	}
+	echoDatagram(t, conn, []byte("reopened"), make([]byte, 16))
 }
 
 func BenchmarkUserspaceUDPSmallDatagrams(b *testing.B) {
 	const associations = 128
-	dial := userspaceUDPEcho(b, 1150)
+	dial, _ := userspaceUDPEcho(b, 1150, nil)
 	conns := make([]*gonet.UDPConn, associations)
 	payload := bytes.Repeat([]byte{0x5a}, 64)
 	reply := make([]byte, len(payload)+1)
@@ -228,7 +244,7 @@ func echoDatagram(t testing.TB, conn *gonet.UDPConn, payload, reply []byte) {
 	}
 }
 
-func userspaceUDPEcho(t testing.TB, mtu uint16) func() *gonet.UDPConn {
+func userspaceUDPEcho(t testing.TB, mtu uint16, oversized []byte) (func() *gonet.UDPConn, *UserspaceTCP) {
 	t.Helper()
 	backend, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -237,11 +253,17 @@ func userspaceUDPEcho(t testing.TB, mtu uint16) func() *gonet.UDPConn {
 	echoDone := make(chan struct{})
 	go func() {
 		defer close(echoDone)
-		buffer := make([]byte, userspaceUDPMaximumPayload)
+		buffer := make([]byte, mtu)
 		for {
 			n, addr, err := backend.ReadFromUDPAddrPort(buffer)
 			if err != nil {
 				return
+			}
+			if oversized != nil {
+				if _, err := backend.WriteToUDPAddrPort(oversized, addr); err != nil {
+					t.Error(err)
+					return
+				}
 			}
 			if _, err := backend.WriteToUDPAddrPort(buffer[:n], addr); err != nil {
 				return
@@ -261,6 +283,11 @@ func userspaceUDPEcho(t testing.TB, mtu uint16) func() *gonet.UDPConn {
 		peerStack.Wait()
 	})
 	proxy, err := NewUserspaceTCP(ctx, netip.MustParseAddr("172.20.0.3"), 16, mtu, func(packet []byte) error {
+		if oversized != nil {
+			if _, err := packetdata.ParseIPv4(packet); err != nil {
+				t.Errorf("loopback emitted an invalid reply: %v", err)
+			}
+		}
 		injectUserspaceTCPTestPacket(peerLink, packet)
 		return nil
 	})
@@ -297,7 +324,7 @@ func userspaceUDPEcho(t testing.TB, mtu uint16) func() *gonet.UDPConn {
 		}
 		t.Cleanup(func() { conn.Close() })
 		return conn
-	}
+	}, proxy
 }
 
 func newUserspaceTCPTestPeer(t testing.TB, address [4]byte) (*stack.Stack, *channel.Endpoint) {

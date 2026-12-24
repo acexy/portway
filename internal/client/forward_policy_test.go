@@ -126,29 +126,6 @@ func TestReplaceManagedForwardRuntimeRebindsUnchangedAddress(t *testing.T) {
 	assertTCPAddressUnavailable(t, address.String())
 }
 
-func TestReplaceManagedForwardRuntimeKeepsCurrentOnInvalidCandidate(t *testing.T) {
-	current := newForwardManager(
-		context.Background(), logging.New("test"), "client", "session", nil, nil, nil,
-	)
-	defer current.close()
-	candidate := newForwardManager(
-		context.Background(), logging.New("test"), "client", "session", nil, nil,
-		[]config.ForwardConfig{{
-			Name: "database", Type: protocol.ForwardTypeTCP,
-			Listen: config.EndpointConfig{IP: "127.0.0.1", Port: 20000},
-			Target: config.EndpointConfig{IP: "127.0.0.1", Port: 5432},
-		}},
-	)
-	defer candidate.close()
-	next, err := replaceManagedForwardRuntime(current, candidate, nil)
-	if err == nil {
-		t.Fatal("invalid candidate Forward generation was accepted")
-	}
-	if next != current {
-		t.Fatal("invalid candidate replaced the current Forward generation")
-	}
-}
-
 func assertTCPAddressAvailable(t *testing.T, address string) {
 	t.Helper()
 	listener, err := net.Listen("tcp", address)

@@ -129,7 +129,6 @@ func (registry *Registry) Sync(
 	if synchronizationError != nil {
 		return nil, synchronizationError
 	}
-	results := append([]protocol.ForwardResult(nil), transaction.Results()...)
 	if !transaction.Commit() {
 		return nil, newSyncError(
 			protocol.ForwardErrorSessionInactive,
@@ -137,7 +136,7 @@ func (registry *Registry) Sync(
 			"Forward generation changed while synchronizing",
 		)
 	}
-	return results, nil
+	return transaction.Results(), nil
 }
 
 // Validate checks one complete declaration without mutating Registry state.

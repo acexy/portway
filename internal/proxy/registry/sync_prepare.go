@@ -42,11 +42,11 @@ func (plan *syncCommitPreparation) record(declaration protocol.ProxyDeclaration,
 }
 
 func (manager *Registry) prepareTCP(plan *syncCommitPreparation, declaration protocol.ProxyDeclaration) *SyncResult {
-	existing := plan.existingProxies[declaration.Name]
+	binding := plan.existingProxies[declaration.Name]
 	endpoint := plan.reusableEndpoints[declaration.RemotePort]
-	unchanged := existing != nil && existing.endpoint == endpoint && sameProxyDeclaration(existing.declaration, declaration)
-	binding := existing
-	if !unchanged || existing.sessionID != plan.sessionID {
+	unchanged := binding != nil && binding.endpoint == endpoint &&
+		binding.sessionID == plan.sessionID && sameProxyDeclaration(binding.declaration, declaration)
+	if !unchanged {
 		if endpoint == nil {
 			address := net.JoinHostPort(manager.proxyBindIP, strconv.Itoa(int(declaration.RemotePort)))
 			var err error

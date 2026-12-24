@@ -20,9 +20,9 @@ import (
 	"github.com/acexy/portway/internal/security/ipfilter"
 )
 
-type timeoutRoundTripper func(*stdhttp.Request) (*stdhttp.Response, error)
+type roundTripFunc func(*stdhttp.Request) (*stdhttp.Response, error)
 
-func (roundTripper timeoutRoundTripper) RoundTrip(
+func (roundTripper roundTripFunc) RoundTrip(
 	request *stdhttp.Request,
 ) (*stdhttp.Response, error) {
 	return roundTripper(request)
@@ -54,7 +54,7 @@ func (body *blockingRequestBody) Close() error {
 func TestReverseProxyReturnsGatewayTimeoutForUpstreamTimeout(t *testing.T) {
 	binding, cleanup := newTestBinding(t, config.DefaultServer().Proxies.HTTP.HTTPConfig)
 	defer cleanup()
-	binding.proxy.Transport = timeoutRoundTripper(
+	binding.proxy.Transport = roundTripFunc(
 		func(*stdhttp.Request) (*stdhttp.Response, error) {
 			return nil, upstreamTimeoutError{}
 		},
@@ -80,7 +80,7 @@ func TestNoBodyDoesNotLimitSlowResponse(t *testing.T) {
 	configuration.RequestBodyTimeout = 10 * time.Millisecond
 	binding, cleanup := newTestBinding(t, configuration)
 	defer cleanup()
-	binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+	binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {
 		select {
 		case <-request.Context().Done():
 			return nil, request.Context().Err()
@@ -103,7 +103,7 @@ func TestReverseProxyReturnsServiceUnavailableForBackendCapacity(t *testing.T) {
 	binding, cleanup := newTestBinding(t, config.DefaultServer().Proxies.HTTP.HTTPConfig)
 	defer cleanup()
 	for _, capacityError := range []error{errConnectionCapacity, link.ErrCapacityReached} {
-		binding.proxy.Transport = timeoutRoundTripper(func(*stdhttp.Request) (*stdhttp.Response, error) {
+		binding.proxy.Transport = roundTripFunc(func(*stdhttp.Request) (*stdhttp.Response, error) {
 			return nil, capacityError
 		})
 		response := httptest.NewRecorder()
@@ -120,7 +120,7 @@ func TestReverseProxyRejectsOversizedRequestBody(t *testing.T) {
 	configuration.MaxRequestBodyBytes = 4
 	binding, cleanup := newTestBinding(t, configuration)
 	defer cleanup()
-	binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+	binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {
 		_, err := io.ReadAll(request.Body)
 		return nil, err
 	})
@@ -169,7 +169,7 @@ func TestStalledUploadReturnsHTTPError(t *testing.T) {
 			configuration.MaxRequestBodyBytes = test.maxSize
 			binding, cleanup := newTestBinding(t, configuration)
 			defer cleanup()
-			binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+			binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {
 				if test.maxSize > 0 {
 					t.Error("oversized request reached upstream")
 				}
@@ -197,7 +197,7 @@ func TestReverseProxyTimesOutRequestBody(t *testing.T) {
 	configuration.RequestBodyTimeout = 20 * time.Millisecond
 	binding, cleanup := newTestBinding(t, configuration)
 	defer cleanup()
-	binding.proxy.Transport = timeoutRoundTripper(func(request *stdhttp.Request) (*stdhttp.Response, error) {
+	binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {
 		_, err := io.ReadAll(request.Body)
 		return nil, err
 	})
@@ -216,7 +216,7 @@ func TestReverseProxyTimesOutRequestBody(t *testing.T) {
 	}
 }
 
-func newTestBinding(t *testing.T, configuration config.HTTPConfig) (*Binding, func()) {
+func newTestBinding(t testing.TB, configuration config.HTTPConfig) (*Binding, func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	broker := link.NewBroker(ctx)
@@ -235,7 +235,7 @@ func TestReverseProxyForwardsValidatedClientIPChain(t *testing.T) {
 	binding, cleanup := newTestBinding(t, config.DefaultServer().Proxies.HTTP.HTTPConfig)
 	defer cleanup()
 	var forwarded stdhttp.Header
-	binding.proxy.Transport = timeoutRoundTripper(
+	binding.proxy.Transport = roundTripFunc(
 		func(request *stdhttp.Request) (*stdhttp.Response, error) {
 			forwarded = request.Header.Clone()
 			return &stdhttp.Response{

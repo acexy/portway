@@ -3,6 +3,7 @@ package registry
 import (
 	"maps"
 
+	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/protocol"
 	proxytcp "github.com/acexy/portway/internal/proxy/tcp"
 	proxyudp "github.com/acexy/portway/internal/proxy/udp"
@@ -60,7 +61,7 @@ func (manager *Registry) snapshotClient(plan *syncCommitPreparation) *SyncResult
 	if plan.request.Revision <= state.revision {
 		return plan.reject(ErrorInvalidRequest, "", "proxy revision must increase")
 	}
-	if len(plan.request.Proxies) > maxProxiesPerClient {
+	if len(plan.request.Proxies) > limits.HardMaxBindingsPerClient {
 		return plan.reject(ErrorCapacityExceeded, "", "proxy limit exceeded")
 	}
 	plan.baseRevision = state.revision

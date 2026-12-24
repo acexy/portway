@@ -63,7 +63,13 @@ func TestPeerSocketReusesBindingWithFreshSessionAuthority(t *testing.T) {
 	defer collector.Close()
 	secret := make([]byte, 32)
 	secret[0] = 7
-	if err := second.Register(collector.LocalAddr().String(), base64.RawURLEncoding.EncodeToString(secret)); err != nil {
+	ticket := base64.RawURLEncoding.EncodeToString(secret)
+	for _, target := range []string{"localhost:7001", "[::1]:7001"} {
+		if err := second.Register(target, ticket); err == nil {
+			t.Fatalf("registered with a non-IPv4 target %q", target)
+		}
+	}
+	if err := second.Register(collector.LocalAddr().String(), ticket); err != nil {
 		t.Fatal(err)
 	}
 	_ = collector.SetReadDeadline(time.Now().Add(time.Second))
@@ -171,6 +177,10 @@ func TestPeerSocketReconnectionRebuildsDirectPath(t *testing.T) {
 		}
 		if first.authorizeInbound(oldState, flow, time.Now()) {
 			t.Fatal("closed session retained direct authority")
+		}
+		first.MarkRelay(flow, time.Now())
+		if first.Statistics().Active != 0 {
+			t.Fatal("late relay packet recreated flow ownership on the retired endpoint")
 		}
 	}
 }

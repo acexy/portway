@@ -43,11 +43,11 @@ func (s *Service) serveControlMessages(
 		if !needsConfiguration {
 			return nil
 		}
-		if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
-			return errors.New("initialized client session is no longer current")
-		}
 		if err := connection.SetDeadline(time.Time{}); err != nil {
 			return fmt.Errorf("clear initial configuration deadline: %w", err)
+		}
+		if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
+			return errors.New("initialized client session is no longer current")
 		}
 		needsConfiguration = false
 		writer.Ready()

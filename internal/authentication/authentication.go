@@ -2,6 +2,7 @@
 package authentication
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"sync/atomic"
@@ -126,13 +127,14 @@ func (snapshot *Snapshot) Resolve(selector []byte) (Record, bool) {
 
 // Store atomically publishes immutable authentication snapshots.
 type Store struct {
-	current        atomic.Pointer[Snapshot]
-	nextGeneration atomic.Uint64
+	current            atomic.Pointer[Snapshot]
+	nextGeneration     atomic.Uint64
+	unknownSelectorKey string
 }
 
 // NewStore creates a store with an initial validated snapshot.
 func NewStore(snapshot *Snapshot) *Store {
-	store := &Store{}
+	store := &Store{unknownSelectorKey: rand.Text()}
 	store.current.Store(snapshot.withGeneration(store.nextGeneration.Add(1)))
 	return store
 }
@@ -198,6 +200,16 @@ func (snapshot *Snapshot) withGeneration(generation uint64) *Snapshot {
 // Resolve resolves a selector against the current snapshot.
 func (store *Store) Resolve(selector []byte) (Record, bool) {
 	return store.Load().Resolve(selector)
+}
+
+// ResolveForHandshake keeps the proof exchange uniform on a miss. The
+// substitute key has no identity and must never authorize a connection.
+func (store *Store) ResolveForHandshake(selector []byte) (Record, bool) {
+	record, exists := store.Resolve(selector)
+	if !exists {
+		record.Token = store.unknownSelectorKey
+	}
+	return record, exists
 }
 
 // BindingGuard enters the server publication barrier before a broker mutates

@@ -216,7 +216,7 @@ func TestHandleConnectionFinishesSessionExpiredResponseBeforeClosingControlConne
 	}
 }
 
-func TestFailedResumeHelloReleasesPriorListenerOnExpiry(t *testing.T) {
+func TestFailedRecoveryKeepsListenerUntilOriginalExpiry(t *testing.T) {
 	ctx := t.Context()
 	broker := link.NewBroker(ctx)
 	defer broker.Close()
@@ -254,8 +254,11 @@ func TestFailedResumeHelloReleasesPriorListenerOnExpiry(t *testing.T) {
 	}
 	service.clientRegistry.Disconnect("client", "old", now)
 	service.proxyRegistry.Suspend("client", "old")
-	for range 2 {
+	for attempt := range 3 {
 		client, server := net.Pipe()
+		if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		done := make(chan error, 1)
 		go func() {
 			done <- service.handleConnection(ctx, transport.Inbound{
@@ -273,11 +276,29 @@ func TestFailedResumeHelloReleasesPriorListenerOnExpiry(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// A pipe write cannot complete without a reader. Drop the reply deterministically.
+		// Lose the first two Hellos, then reject an incomplete declaration.
+		if attempt == 2 {
+			if hello, err := protocol.ReadControl(client); err != nil || hello.Type != protocol.MessageServerHello {
+				t.Fatalf("resume hello: %s, %v", hello.Type, err)
+			}
+			if err := protocol.WriteControlWithRequestID(client, protocol.MessageSyncConfiguration, "request", protocol.SyncConfiguration{Revision: 1}); err != nil {
+				t.Fatal(err)
+			}
+			response, err := protocol.ReadControl(client)
+			var rejection protocol.SyncConfigurationResult
+			if err != nil || response.Type != protocol.MessageSyncConfigurationResult ||
+				protocol.DecodePayload(response, &rejection) != nil || rejection.Status != protocol.ConfigurationSyncStatusRejected {
+				t.Fatalf("expected configuration rejection, got %s, %v", response.Type, err)
+			}
+		}
 		client.Close()
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
+	}
+	if listener, err := net.Listen("tcp", address.String()); err == nil {
+		listener.Close()
+		t.Fatal("failed recovery released the listener before expiry")
 	}
 	_, expired := service.clientRegistry.Sweep(now.Add(session.RecoveryWindow), controlHeartbeatTimeout)
 	if len(expired) != 1 || expired[0].SessionID == "old" {
@@ -310,107 +331,81 @@ func (stream *closeTrackingStream) CloseWrite() error {
 	return nil
 }
 
-func TestManagedInitializationFailureRemovesNewSession(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func TestManagedInitializationFailurePreservesRecoveryDeadline(t *testing.T) {
+	for _, resumeID := range []string{"", "previous"} {
+		name := "new"
+		if resumeID != "" {
+			name = "resumed"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			configuration := config.DefaultServer()
+			service := NewService(logging.New("test"), configuration)
+			identity := setupManagedGeneration(t, service, 1)
+			broker := link.NewBroker(ctx)
+			defer broker.Close()
+			service.proxyRegistry = proxyregistry.New(ctx, service.logger, "127.0.0.1", broker, false, configuration.Proxies.HTTP.HTTPConfig)
+			defer service.proxyRegistry.Close()
 
-	token := "managed-token-with-at-least-32-random-bytes"
-	configuration := config.DefaultServer()
-	configuration.ManagedClients = map[string]config.ManagedClientConfig{
-		"managed-client": {
-			Authentication: config.ClientAuthenticationConfig{ClientID: "managed-client", Token: token},
-			Configuration: config.ManagedConfiguration{
-				Revision: 1,
-			},
-		},
-	}
-	snapshot, err := config.BuildAuthenticationSnapshot(configuration)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := authentication.NewStore(snapshot)
-	selector := authentication.Selector(token)
-	record, exists := store.Resolve(selector[:])
-	if !exists {
-		t.Fatal("managed authentication record was not indexed")
-	}
-	broker := link.NewBroker(ctx)
-	defer broker.Close()
-	service := &Service{
-		logger:              logging.New("test"),
-		configuration:       newConfigurationManager(configuration),
-		clientRegistry:      session.NewRegistry(),
-		linkBroker:          broker,
-		authenticationStore: store,
-		managed:             newManagedCoordinator(),
-	}
-	service.proxyRegistry = proxyregistry.New(
-		ctx,
-		logging.New("test"),
-		"127.0.0.1",
-		broker,
-		false,
-		configuration.Proxies.HTTP.HTTPConfig,
-	)
-	defer service.proxyRegistry.Close()
-
-	clientConnection, serverConnection := net.Pipe()
-	results := make(chan error, 1)
-	go func() {
-		results <- service.handleConnection(ctx, transport.Inbound{
-			Stream:         testStream{Conn: serverConnection},
-			Role:           protocol.RoleControl,
-			Authentication: record.Context,
-			RemoteAddress:  "pipe",
+			suspendedAt := time.Now().Add(-session.RecoveryWindow / 2)
+			if resumeID != "" {
+				service.clientRegistry.RegisterAuthenticated(identity.ClientID, "", resumeID, nil, suspendedAt, identity)
+				if !service.clientRegistry.Activate(identity.ClientID, resumeID, suspendedAt) {
+					t.Fatal("could not initialize original session")
+				}
+				service.clientRegistry.Disconnect(identity.ClientID, resumeID, suspendedAt)
+			}
+			client, server := net.Pipe()
+			defer client.Close()
+			if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- service.handleConnection(ctx, transport.Inbound{
+					Stream: testStream{Conn: server}, Role: protocol.RoleControl, Authentication: identity,
+				})
+			}()
+			read := func(expected protocol.MessageType) protocol.Envelope {
+				t.Helper()
+				envelope, err := protocol.ReadControl(client)
+				if err != nil || envelope.Type != expected {
+					t.Fatalf("expected %s, got %s: %v", expected, envelope.Type, err)
+				}
+				return envelope
+			}
+			send := func(kind protocol.MessageType, payload any) {
+				t.Helper()
+				if err := protocol.WriteControl(client, kind, payload); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read(protocol.MessageServerIdentification)
+			send(protocol.MessageClientIdentification, validTestClientIdentification())
+			send(protocol.MessageClientHello, protocol.ClientHello{
+				ClientID: identity.ClientID, ResumeSessionID: resumeID,
+				Capabilities: []protocol.Capability{protocol.CapabilityJSONControl},
+			})
+			read(protocol.MessageServerHello)
+			var preparation protocol.ManagedConfigPrepare
+			if err := protocol.DecodePayload(read(protocol.MessageManagedConfigPrepare), &preparation); err != nil {
+				t.Fatal(err)
+			}
+			status := protocol.ManagedConfigStatus{Revision: preparation.Revision, Digest: preparation.Digest}
+			send(protocol.MessageManagedConfigPrepared, status)
+			read(protocol.MessageManagedConfigActivate)
+			send(protocol.MessageManagedConfigApplied, status)
+			// net.Pipe cannot complete the final Committed write without a reader.
+			client.Close()
+			if err := <-done; err == nil || service.managed.get(identity.ClientID) != nil {
+				t.Fatalf("failed commit did not retire the rollout: %v", err)
+			}
+			_, expired := service.clientRegistry.Sweep(suspendedAt.Add(session.RecoveryWindow), controlHeartbeatTimeout)
+			if (resumeID != "") != (len(expired) == 1) || service.clientRegistry.SnapshotStats() != (session.Stats{}) {
+				t.Fatalf("wrong session retention after lost commit: %d expired, %+v remain", len(expired), service.clientRegistry.SnapshotStats())
+			}
 		})
-	}()
-	if _, err := protocol.ReadControl(clientConnection); err != nil {
-		t.Fatalf("read server identification: %v", err)
 	}
-	if err := protocol.WriteControl(
-		clientConnection,
-		protocol.MessageClientIdentification,
-		validTestClientIdentification(),
-	); err != nil {
-		t.Fatalf("write client identification: %v", err)
-	}
-	if err := protocol.WriteControl(
-		clientConnection,
-		protocol.MessageClientHello,
-		protocol.ClientHello{
-			ClientID: "managed-client",
-			Capabilities: []protocol.Capability{
-				protocol.CapabilityTCP,
-				protocol.CapabilityUDP,
-				protocol.CapabilityHTTP,
-				protocol.CapabilityJSONControl,
-			},
-		},
-	); err != nil {
-		t.Fatalf("write client hello: %v", err)
-	}
-	if _, err := protocol.ReadControl(clientConnection); err != nil {
-		t.Fatalf("read server hello: %v; handler: %v", err, <-results)
-	}
-	clientConnection.Close()
-	<-results
-
-	_, created, _, sessionError := service.clientRegistry.RegisterAuthenticated(
-		"managed-client",
-		"",
-		"replacement-session",
-		serverConnection,
-		time.Now(),
-		record.Context,
-	)
-	if sessionError != nil || !created {
-		t.Fatalf(
-			"failed managed initialization retained its session: created=%t error=%+v",
-			created,
-			sessionError,
-		)
-	}
-	service.clientRegistry.Remove("managed-client", "replacement-session")
 }
 
 func validTestClientIdentification() protocol.ClientIdentification {

@@ -73,7 +73,7 @@ func NewServer(
 			Certificates: []tls.Certificate{certificate},
 			NextProtos:   []string{alpn},
 		},
-		defaultQUICConfig(),
+		quicConfig(maxServerIncomingStreams),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("listen for QUIC connections on %q: %w", configuration.Address, err)

@@ -88,10 +88,10 @@ func (registry *Registry) BeginSync(
 	return transaction, nil
 }
 
-// Results returns the prepared wire results. The caller must not mutate them.
+// Results returns an immutable wire array, including when there are no Forwards.
 func (transaction *SyncTransaction) Results() []protocol.ForwardResult {
 	if transaction == nil {
-		return nil
+		return []protocol.ForwardResult{}
 	}
 	return transaction.results
 }

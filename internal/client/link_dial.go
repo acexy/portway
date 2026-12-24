@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strconv"
+	"sync"
 
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/protocol"
@@ -27,43 +29,24 @@ func (manager *linkManager) dialProxyConnections(
 	proxyType protocol.ProxyType,
 	local config.EndpointConfig,
 ) proxyDialResult {
-	type dialResult struct {
-		dataConnection  transport.Stream
-		localConnection net.Conn
-		kind            linkDialKind
-		err             error
-	}
-	results := make(chan dialResult, 2)
 	dialContext, cancelDial := context.WithCancel(ctx)
-	go func() {
-		connection, err := manager.transport.OpenDataStream(dialContext)
-		results <- dialResult{dataConnection: connection, kind: linkDialTransport, err: err}
-	}()
-	go func() {
-		localContext, cancelLocal := context.WithTimeout(dialContext, localDialTimeout)
-		defer cancelLocal()
-		address := net.JoinHostPort(local.IP, strconv.Itoa(int(local.Port)))
-		connection, err := (&net.Dialer{}).DialContext(localContext, string(proxyType), address)
-		results <- dialResult{localConnection: connection, kind: linkDialLocal, err: err}
-	}()
 	result := proxyDialResult{cancel: cancelDial}
-	for range 2 {
-		dial := <-results
-		if dial.err != nil {
-			if dial.kind == linkDialTransport {
-				result.transportError = dial.err
-			} else {
-				result.localError = dial.err
-			}
+	// Each dial owns its result fields until the join. Either failure cancels its peer.
+	var streamDial sync.WaitGroup
+	streamDial.Go(func() {
+		result.dataConnection, result.transportError = manager.transport.OpenDataStream(dialContext)
+		if result.transportError != nil {
 			cancelDial()
 		}
-		if dial.dataConnection != nil {
-			result.dataConnection = dial.dataConnection
-		}
-		if dial.localConnection != nil {
-			result.localConnection = dial.localConnection
-		}
+	})
+	localContext, cancelLocal := context.WithTimeout(dialContext, localDialTimeout)
+	address := net.JoinHostPort(local.IP, strconv.Itoa(int(local.Port)))
+	result.localConnection, result.localError = (&net.Dialer{}).DialContext(localContext, string(proxyType), address)
+	cancelLocal()
+	if result.localError != nil {
+		cancelDial()
 	}
+	streamDial.Wait()
 	if result.transportError != nil || result.localError != nil ||
 		result.dataConnection == nil || result.localConnection == nil {
 		if result.dataConnection != nil {
@@ -77,4 +60,24 @@ func (manager *linkManager) dialProxyConnections(
 		result.failure = classifyLinkDialFailure(ctx, result.transportError, result.localError)
 	}
 	return result
+}
+
+func classifyLinkDialFailure(
+	ctx context.Context,
+	transportError error,
+	localError error,
+) protocol.LinkErrorCode {
+	if ctx.Err() != nil {
+		return protocol.LinkErrorCancelled
+	}
+	if localError != nil && !errors.Is(localError, context.Canceled) {
+		return protocol.LinkErrorLocalDialFailed
+	}
+	if transportError != nil && !errors.Is(transportError, context.Canceled) {
+		return protocol.LinkErrorTransportFailed
+	}
+	if localError != nil {
+		return protocol.LinkErrorLocalDialFailed
+	}
+	return protocol.LinkErrorTransportFailed
 }

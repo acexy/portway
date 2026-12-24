@@ -42,32 +42,46 @@ func (s *Service) syncConfiguration(
 	if err := protocol.DecodePayload(envelope, &result); err != nil {
 		return protocol.SyncConfigurationResult{}, classifyControlProtocolError(err)
 	}
+	if err := validateConfigurationResult(request, result); err != nil {
+		return protocol.SyncConfigurationResult{}, err
+	}
+	return result, nil
+}
+
+func validateConfigurationResult(request protocol.SyncConfiguration, result protocol.SyncConfigurationResult) error {
 	if result.Revision != request.Revision {
-		return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: unexpected configuration revision", transport.ErrProtocol)
+		return fmt.Errorf("%w: unexpected configuration revision", transport.ErrProtocol)
+	}
+	if result.Proxies == nil || result.Forwards == nil {
+		return fmt.Errorf("%w: missing configuration result arrays", transport.ErrProtocol)
 	}
 	switch result.Status {
 	case protocol.ConfigurationSyncStatusApplied:
 		if result.Error != nil {
-			return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: applied configuration contains an error", transport.ErrProtocol)
+			return fmt.Errorf("%w: applied configuration contains an error", transport.ErrProtocol)
+		}
+		if len(result.Forwards) != len(request.Forwards) {
+			return fmt.Errorf("%w: unexpected Forward result count", transport.ErrProtocol)
 		}
 		if !matchesProxyResults(request.Proxies, result.Proxies) {
-			return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: Proxy results do not match declarations", transport.ErrProtocol)
+			return fmt.Errorf("%w: Proxy results do not match declarations", transport.ErrProtocol)
 		}
-		return result, nil
+		return nil
 	case protocol.ConfigurationSyncStatusRejected:
-		if result.Error == nil || !protocol.ValidErrorDetail(string(result.Error.Code), result.Error.Message) ||
+		if len(result.Proxies) != 0 || len(result.Forwards) != 0 ||
+			result.Error == nil || !protocol.ValidErrorDetail(string(result.Error.Code), result.Error.Message) ||
 			(result.Error.ResourceName != "" && config.ValidateResourceName(result.Error.ResourceName) != nil) ||
 			(result.Error.ResourceKind != "" && result.Error.ResourceKind != protocol.ConfigurationResourceProxy &&
 				result.Error.ResourceKind != protocol.ConfigurationResourceForward) {
-			return protocol.SyncConfigurationResult{}, fmt.Errorf(
+			return fmt.Errorf(
 				"%w: invalid configuration rejection",
 				transport.ErrProtocol,
 			)
 		}
 		if expected, known := result.Error.Code.RetryPolicy(); known && expected != result.Error.Retryable {
-			return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: configuration error %q has invalid retryable value", transport.ErrProtocol, result.Error.Code)
+			return fmt.Errorf("%w: configuration error %q has invalid retryable value", transport.ErrProtocol, result.Error.Code)
 		}
-		return protocol.SyncConfigurationResult{}, &configurationRegistrationError{
+		return &configurationRegistrationError{
 			code:         result.Error.Code,
 			resourceKind: result.Error.ResourceKind,
 			resourceName: result.Error.ResourceName,
@@ -75,7 +89,7 @@ func (s *Service) syncConfiguration(
 			retryable:    result.Error.Retryable,
 		}
 	default:
-		return protocol.SyncConfigurationResult{}, fmt.Errorf("%w: unknown configuration status %q", transport.ErrProtocol, result.Status)
+		return fmt.Errorf("%w: unknown configuration status", transport.ErrProtocol)
 	}
 }
 

@@ -61,7 +61,7 @@ func newLinkManager(
 
 func (manager *linkManager) open(request protocol.OpenLink) {
 	manager.mutex.Lock()
-	if _, exists := manager.links[request.LinkID]; exists {
+	if _, exists := manager.links[request.LinkID]; exists || manager.context.Err() != nil {
 		manager.mutex.Unlock()
 		return
 	}
@@ -70,17 +70,16 @@ func (manager *linkManager) open(request protocol.OpenLink) {
 		manager.reportFailure(request.LinkID, protocol.LinkErrorTransportFailed)
 		return
 	}
+	// A subsequent Managed activation may replace this name before the worker runs.
+	proxy := manager.proxies[request.ProxyName]
 	linkContext, cancel := context.WithCancel(manager.context)
-	deadline := time.Now().Add(10 * time.Second)
-	if expires := time.UnixMilli(request.ExpiresAtUnixMS); expires.Before(deadline) {
-		deadline = expires
-	}
-	expiry := time.AfterFunc(time.Until(deadline), cancel)
+	lifetime := min(10*time.Second, time.Until(time.UnixMilli(request.ExpiresAtUnixMS)))
+	expiry := time.AfterFunc(lifetime, cancel)
 	manager.links[request.LinkID] = cancel
 	manager.waitGroup.Go(func() {
 		defer manager.remove(request.LinkID)
 		defer expiry.Stop()
-		manager.run(linkContext, request, expiry)
+		manager.run(linkContext, request, proxy, expiry)
 	})
 	manager.mutex.Unlock()
 }
@@ -95,11 +94,8 @@ func (manager *linkManager) cancelLink(linkID string) {
 }
 
 func (manager *linkManager) close() {
-	manager.cancel()
 	manager.mutex.Lock()
-	for _, cancel := range manager.links {
-		cancel()
-	}
+	manager.cancel()
 	manager.mutex.Unlock()
 	manager.waitGroup.Wait()
 }
@@ -114,19 +110,19 @@ func (manager *linkManager) remove(linkID string) {
 	}
 }
 
-func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink, expiry *time.Timer) {
+func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink, proxy config.ProxyConfig, expiry *time.Timer) {
 	startedAt := time.Now()
-	proxyConfiguration, exists := manager.findProxy(request.ProxyName, request.ProxyType)
+	matched := proxy.Name == request.ProxyName && proxy.Type == request.ProxyType
 	logger := manager.logger
 	debug := logger.DebugEnabled()
-	if debug || !exists || request.ProxyType == protocol.ProxyTypeUDP {
+	if debug || !matched || request.ProxyType == protocol.ProxyTypeUDP {
 		logger = logger.WithFields(map[string]any{
 			"link_id":    request.LinkID,
 			"proxy_name": request.ProxyName,
 			"proxy_type": request.ProxyType,
 		})
 	}
-	if !exists {
+	if !matched {
 		manager.reportFailure(request.LinkID, protocol.LinkErrorLocalDialFailed)
 		logger.Error("proxy configuration was not found", errors.New("unknown proxy"))
 		return
@@ -145,12 +141,17 @@ func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink, 
 		})
 		return
 	}
+	network := protocol.ProxyTypeTCP
 	if request.ProxyType == protocol.ProxyTypeUDP {
-		manager.runUDP(ctx, logger, request, proxyConfiguration, expiry)
-		return
+		if request.MaxDatagramSize == 0 || request.MaxDatagramSize > 65507 ||
+			request.WriteTimeoutMS < 100 || request.WriteTimeoutMS > 30000 {
+			manager.reportFailure(request.LinkID, protocol.LinkErrorInvalidBinding)
+			return
+		}
+		network = protocol.ProxyTypeUDP
 	}
 
-	dialResult := manager.dialProxyConnections(ctx, protocol.ProxyTypeTCP, proxyConfiguration.Local)
+	dialResult := manager.dialProxyConnections(ctx, network, proxy.Local)
 	defer dialResult.cancel()
 	if dialResult.failure != "" {
 		failureCode := dialResult.failure
@@ -197,6 +198,10 @@ func (manager *linkManager) run(ctx context.Context, request protocol.OpenLink, 
 		return
 	}
 
+	if network == protocol.ProxyTypeUDP {
+		forwardUDP(ctx, logger, request, dataConnection, localConnection)
+		return
+	}
 	setupDuration := time.Since(startedAt)
 	if logger.TraceEnabled() {
 		logger.TraceWithFields("proxy link streaming started", map[string]any{
@@ -261,36 +266,12 @@ func (manager *linkManager) bindDataStream(
 	})
 }
 
-func (manager *linkManager) runUDP(
+func forwardUDP(
 	ctx context.Context,
 	logger *logging.Logger,
 	request protocol.OpenLink,
-	proxyConfiguration config.ProxyConfig,
-	expiry *time.Timer,
+	dataConnection, localConnection net.Conn,
 ) {
-	if request.MaxDatagramSize == 0 || request.MaxDatagramSize > 65507 ||
-		request.WriteTimeoutMS < 100 || request.WriteTimeoutMS > 30000 {
-		manager.reportFailure(request.LinkID, protocol.LinkErrorInvalidBinding)
-		return
-	}
-	dialResult := manager.dialProxyConnections(ctx, protocol.ProxyTypeUDP, proxyConfiguration.Local)
-	defer dialResult.cancel()
-	if dialResult.failure != "" {
-		manager.reportFailure(request.LinkID, dialResult.failure)
-		return
-	}
-	dataConnection, localConnection := dialResult.dataConnection, dialResult.localConnection
-	defer dataConnection.Close()
-	defer localConnection.Close()
-	stop := context.AfterFunc(ctx, func() { _ = dataConnection.Close() })
-	failure := manager.bindDataStream(dataConnection, request)
-	if !stop() || !expiry.Stop() || ctx.Err() != nil {
-		return
-	}
-	if failure != "" {
-		manager.reportFailure(request.LinkID, failure)
-		return
-	}
 	logger.Trace("UDP proxy association streaming started")
 	err := proxyudp.Forward(
 		ctx,
@@ -308,64 +289,26 @@ func (manager *linkManager) runUDP(
 	}
 }
 
-type linkDialKind uint8
-
-const (
-	linkDialTransport linkDialKind = iota + 1
-	linkDialLocal
-)
-
-func classifyLinkDialFailure(
-	ctx context.Context,
-	transportError error,
-	localError error,
-) protocol.LinkErrorCode {
-	if ctx.Err() != nil {
-		return protocol.LinkErrorCancelled
-	}
-	if localError != nil && !errors.Is(localError, context.Canceled) {
-		return protocol.LinkErrorLocalDialFailed
-	}
-	if transportError != nil && !errors.Is(transportError, context.Canceled) {
-		return protocol.LinkErrorTransportFailed
-	}
-	if localError != nil {
-		return protocol.LinkErrorLocalDialFailed
-	}
-	return protocol.LinkErrorTransportFailed
-}
-
-func (manager *linkManager) findProxy(
-	name string,
-	proxyType protocol.ProxyType,
-) (config.ProxyConfig, bool) {
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	proxyConfiguration, exists := manager.proxies[name]
-	return proxyConfiguration, exists &&
-		proxyConfiguration.Type == proxyType
-}
-
 func (manager *linkManager) updateProxies(proxies []config.ProxyConfig) {
+	indexed := indexProxyConfigurations(proxies)
 	manager.mutex.Lock()
-	manager.proxies = indexProxyConfigurations(proxies)
+	manager.proxies = indexed
 	manager.mutex.Unlock()
 }
 
 func indexProxyConfigurations(proxies []config.ProxyConfig) map[string]config.ProxyConfig {
-	indexed := coll.SliceGroupBySingle(proxies, func(proxyConfiguration config.ProxyConfig) string {
+	return coll.SliceGroupBySingle(proxies, func(proxyConfiguration config.ProxyConfig) string {
 		return proxyConfiguration.Name
 	})
-	if indexed == nil {
-		return map[string]config.ProxyConfig{}
-	}
-	return indexed
 }
 
 func (manager *linkManager) reportFailure(
 	linkID string,
 	code protocol.LinkErrorCode,
 ) {
+	if manager.context.Err() != nil {
+		return
+	}
 	_ = manager.writer.Write(protocol.MessageLinkFailed, protocol.LinkFailed{
 		LinkID: linkID,
 		Code:   code,
