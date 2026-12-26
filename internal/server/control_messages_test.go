@@ -22,6 +22,21 @@ import (
 	"github.com/acexy/portway/internal/session"
 )
 
+func TestVNetStatusRejectsInvalidDiagnosticsBeforeActivation(t *testing.T) {
+	service := &Service{vnetRuntime: &serverVNetRuntime{}}
+	session := &controlSession{logger: logging.New("test"), capabilities: []protocol.Capability{protocol.CapabilityVNetIPv4}}
+	for _, payload := range []string{
+		`{"state":"unknown","pool_generation":1,"config_generation":1}`,
+		`{"state":"active","config_generation":1}`,
+		`{"state":"active","pool_generation":1,"config_generation":1,"code":"invalid\ncode"}`,
+		`{"state":"active","pool_generation":1,"config_generation":1,"code":"` + strings.Repeat("a", 65) + `"}`,
+	} {
+		if err := service.handleVNetMessage(session, protocol.Envelope{Type: protocol.MessageVNetStatus, Payload: []byte(payload)}); err == nil {
+			t.Error("accepted invalid VNet status")
+		}
+	}
+}
+
 func TestForwardNotificationsRequireForwardCapability(t *testing.T) {
 	service := &Service{}
 	session := &controlSession{capabilities: []protocol.Capability{protocol.CapabilityTCP}}
@@ -50,139 +65,81 @@ func TestCloseSessionRejectsInvalidReasonBeforeRemoval(t *testing.T) {
 	}
 }
 
-func TestServeControlMessagesAcceptsGracefulClose(t *testing.T) {
-	t.Parallel()
+type controlResult struct {
+	closed bool
+	err    error
+}
 
-	clientConnection, serverConnection := net.Pipe()
-	defer clientConnection.Close()
-	defer serverConnection.Close()
-
-	type serverResult struct {
-		gracefullyClosed bool
-		err              error
-	}
-	results := make(chan serverResult, 1)
-	service := &Service{clientRegistry: session.NewRegistry()}
-	if _, _, _, err := service.clientRegistry.Register("client-one", "", "session-one", serverConnection, time.Now()); err != nil {
+func serveTestControl(t *testing.T, service *Service, needsConfiguration bool, capabilities ...protocol.Capability) (net.Conn, <-chan controlResult) {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() { client.Close() })
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	writer := control.NewWriter(serverConnection)
+	if _, _, _, err := service.clientRegistry.Register("client", "", "current", server, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	current := &controlSession{
+		clientID: "client", sessionID: "current", logger: logging.New("test"), writer: control.NewWriter(server),
+		capabilities:   append([]protocol.Capability{protocol.CapabilityJSONControl}, capabilities...),
+		authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client"},
+	}
+	done := make(chan controlResult, 1)
 	go func() {
-		gracefullyClosed, err := service.serveControlMessages(serverConnection, &controlSession{
-			clientID: "client-one", sessionID: "session-one", logger: logging.New("test").WithFields(map[string]any{
-				"client_id":  "client-one",
-				"session_id": "session-one",
-			}),
-			writer: writer, capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-		}, false, nil)
-		results <- serverResult{gracefullyClosed: gracefullyClosed, err: err}
+		defer server.Close()
+		closed, err := service.serveControlMessages(server, current, needsConfiguration, nil)
+		done <- controlResult{closed, err}
 	}()
+	return client, done
+}
 
-	if err := protocol.WriteControl(
-		clientConnection,
-		protocol.MessageCloseSession,
-		protocol.CloseSession{
-			SessionID: "session-one",
-			Reason:    protocol.CloseReasonClientShutdown,
-		},
-	); err != nil {
-		t.Fatalf("write close session: %v", err)
+func TestServeControlMessagesAcceptsGracefulClose(t *testing.T) {
+	service := &Service{clientRegistry: session.NewRegistry()}
+	client, done := serveTestControl(t, service, false, protocol.CapabilityTCP)
+	request := protocol.CloseSession{SessionID: "current", Reason: protocol.CloseReasonClientShutdown}
+	if err := protocol.WriteControl(client, protocol.MessageCloseSession, request); err != nil {
+		t.Fatal(err)
 	}
-
-	envelope, err := protocol.ReadControl(clientConnection)
-	if err != nil {
-		t.Fatalf("read close acknowledgment: %v", err)
+	envelope, err := protocol.ReadControl(client)
+	if err != nil || envelope.Type != protocol.MessageCloseAck {
+		t.Fatalf("close acknowledgment: type=%s err=%v", envelope.Type, err)
 	}
-	if envelope.Type != protocol.MessageCloseAck {
-		t.Fatalf("unexpected response type: %s", envelope.Type)
+	var ack protocol.CloseAck
+	if err := protocol.DecodePayload(envelope, &ack); err != nil || ack.SessionID != "current" {
+		t.Fatalf("close acknowledgment: session=%q err=%v", ack.SessionID, err)
 	}
-	var acknowledgment protocol.CloseAck
-	if err := protocol.DecodePayload(envelope, &acknowledgment); err != nil {
-		t.Fatalf("decode close acknowledgment: %v", err)
-	}
-	if acknowledgment.SessionID != "session-one" {
-		t.Fatalf("unexpected acknowledged session ID %q", acknowledgment.SessionID)
-	}
-
-	// The acknowledgment must already permit a fresh registration.
-	if _, created, _, err := service.clientRegistry.Register("client-one", "", "session-two", serverConnection, time.Now()); err != nil || !created {
+	if _, created, _, err := service.clientRegistry.Register("client", "", "next", nil, time.Now()); err != nil || !created {
 		t.Fatalf("client ID still reserved after close acknowledgment: %v", err)
 	}
-
-	result := <-results
-	if result.err != nil || !result.gracefullyClosed {
-		t.Fatalf(
-			"graceful close failed: closed=%t error=%v",
-			result.gracefullyClosed,
-			result.err,
-		)
+	if result := <-done; result.err != nil || !result.closed {
+		t.Fatalf("graceful close failed: %+v", result)
 	}
 }
 
 func TestServeControlMessagesRequiresInitialConfigurationSynchronization(t *testing.T) {
-	t.Parallel()
-
-	clientConnection, serverConnection := net.Pipe()
-	defer clientConnection.Close()
-	defer serverConnection.Close()
-
-	results := make(chan error, 1)
-	service := &Service{}
-	go func() {
-		_, err := service.serveControlMessages(serverConnection, &controlSession{
-			clientID: "client-one", sessionID: "session-one", logger: logging.New("test"),
-			writer: control.NewWriter(serverConnection), capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-		}, true, nil)
-		results <- err
-	}()
-
-	if err := protocol.WriteControl(
-		clientConnection,
-		protocol.MessagePing,
-		protocol.Heartbeat{Sequence: 1},
-	); err != nil {
+	client, done := serveTestControl(t, &Service{clientRegistry: session.NewRegistry()}, true, protocol.CapabilityTCP)
+	if err := protocol.WriteControl(client, protocol.MessagePing, protocol.Heartbeat{Sequence: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-results; err == nil ||
-		!strings.Contains(err.Error(), "expected initial sync_configuration") {
+	if err := (<-done).err; err == nil || !strings.Contains(err.Error(), "expected initial sync_configuration") {
 		t.Fatalf("unexpected initial message error: %v", err)
 	}
 }
 
 func TestServeControlMessagesRejectsTCPMessageWithoutCapability(t *testing.T) {
-	t.Parallel()
-
-	clientConnection, serverConnection := net.Pipe()
-	defer clientConnection.Close()
-	defer serverConnection.Close()
-
-	results := make(chan error, 1)
-	service := &Service{}
-	go func() {
-		_, err := service.serveControlMessages(serverConnection, &controlSession{
-			clientID: "client-one", sessionID: "session-one", logger: logging.New("test"),
-			writer: control.NewWriter(serverConnection), capabilities: []protocol.Capability{protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-		}, true, nil)
-		results <- err
-	}()
-
-	if err := protocol.WriteControlWithRequestID(
-		clientConnection,
-		protocol.MessageSyncConfiguration,
-		"request-one",
-		protocol.SyncConfiguration{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				{Name: "web", Type: protocol.ProxyTypeTCP, RemotePort: 8080},
-			},
-			Forwards: []protocol.ForwardDeclaration{},
-		},
-	); err != nil {
-		t.Fatalf("write proxy synchronization: %v", err)
+	client, done := serveTestControl(t, &Service{clientRegistry: session.NewRegistry()}, true)
+	request := protocol.SyncConfiguration{
+		Revision: 1,
+		Proxies:  []protocol.ProxyDeclaration{{Name: "web", Type: protocol.ProxyTypeTCP, RemotePort: 8080}},
+		Forwards: []protocol.ForwardDeclaration{},
 	}
-	envelope, err := protocol.ReadControl(clientConnection)
-	if err != nil {
+	if err := protocol.WriteControlWithRequestID(client, protocol.MessageSyncConfiguration, "request-one", request); err != nil {
 		t.Fatal(err)
+	}
+	envelope, err := protocol.ReadControl(client)
+	if err != nil || envelope.Type != protocol.MessageSyncConfigurationResult || envelope.RequestID != "request-one" {
+		t.Fatalf("configuration response: type=%s request=%q err=%v", envelope.Type, envelope.RequestID, err)
 	}
 	var rejection protocol.SyncConfigurationResult
 	if err := protocol.DecodePayload(envelope, &rejection); err != nil {
@@ -192,9 +149,7 @@ func TestServeControlMessagesRejectsTCPMessageWithoutCapability(t *testing.T) {
 		rejection.Error.Code != protocol.ConfigurationErrorProxyTypeNotAllowed {
 		t.Fatalf("unexpected capability rejection: %+v", rejection)
 	}
-
-	err = <-results
-	if !errors.Is(err, errConfigurationRejected) {
+	if err := (<-done).err; !errors.Is(err, errConfigurationRejected) {
 		t.Fatalf("unexpected capability validation error: %v", err)
 	}
 }

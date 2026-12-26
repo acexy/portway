@@ -93,8 +93,9 @@ func TestPeerRegistrationSurvivesOversizedDatagram(t *testing.T) {
 	}
 	defer sender.Close()
 	secret := make([]byte, 32)
+	fingerprint := fmt.Sprintf("%064x", 1)
 	registration, err := peer.EncodePeerSignal(peer.PeerSignal{
-		Kind: peer.PeerSignalRegister, ClientID: "client", SessionID: "session", Fingerprint: "registered",
+		Kind: peer.PeerSignalRegister, ClientID: "client", SessionID: "session", Fingerprint: fingerprint,
 	}, secret)
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +125,7 @@ func TestPeerRegistrationSurvivesOversizedDatagram(t *testing.T) {
 			t.Fatal("valid registration was not processed")
 		case <-poll.C:
 			server.mutex.RLock()
-			registered := server.sessions["client"].peerFingerprint == "registered"
+			registered := server.sessions["client"].peerFingerprint == fingerprint
 			server.mutex.RUnlock()
 			if registered {
 				server.stopPeerCoordinator()
@@ -217,9 +218,10 @@ func BenchmarkRelayWithoutPeerRegistration(b *testing.B) {
 
 func TestPeerQuotaSurvivesReplacementAndReleasesOnRemoval(t *testing.T) {
 	runtime := &serverVNetRuntime{
-		sessions:   make(map[string]serverVNetSession),
-		peerPairs:  make(map[string]*serverVNetPeerPair),
-		peerCounts: make(map[string]int),
+		peerPolicies: map[string]peerPolicy{"source": {ip: "172.20.0.2"}, "next": {ip: "172.20.0.3"}},
+		sessions:     make(map[string]serverVNetSession),
+		peerPairs:    make(map[string]*serverVNetPeerPair),
+		peerCounts:   make(map[string]int),
 	}
 	registered := serverVNetSession{peerFingerprint: "registered"}
 	runtime.sessions["source"] = registered
@@ -270,7 +272,7 @@ func TestPeerFlowMessageFlags(t *testing.T) {
 		{protocol.MessageVNetPeerFlowClose, packetdata.ProtocolTCP, 0x14, false},
 		{protocol.MessageVNetPeerFlowClose, packetdata.ProtocolUDP, packetdata.TCPResetFlag, false},
 	} {
-		payload := fmt.Sprintf(`{"protocol":%d,"tcp_flags":%d}`, test.network, test.flags)
+		payload := fmt.Sprintf(`{"peer_generation":1,"peer_client_id":"other","protocol":%d,"tcp_flags":%d}`, test.network, test.flags)
 		err := service.handleVNetMessage(session, protocol.Envelope{Type: test.kind, Payload: []byte(payload)})
 		if (err == nil) != test.valid {
 			t.Errorf("%s %s: %v", test.kind, payload, err)

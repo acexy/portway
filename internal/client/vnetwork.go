@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/acexy/golang-toolkit/util/coll"
+
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
@@ -104,25 +106,29 @@ func newClientVNetManager(
 	return manager
 }
 
-func (s *Service) attachVNetManager(
-	ctx context.Context,
-	logger *logging.Logger,
-	clientID string,
-	sessionID string,
-	writer *control.Writer,
-	transportSession transport.ClientSession,
-	serverAddress string,
-) *clientVNetManager {
+func (s *Service) attachVNetManager(ctx context.Context, session *controlSession, serverAddress string) *clientVNetManager {
+	hello := session.hello
+	if hello.ManagementMode != protocol.ManagementModeManaged || !coll.SliceContains(hello.Capabilities, protocol.CapabilityVNetIPv4) {
+		s.closeVNetManager()
+		s.vnetPeerRuntime.close()
+		return nil
+	}
+
+	// Losing direct paths does not revoke the process-owned network device.
+	session.peerNegotiated = coll.SliceContains(hello.Capabilities, protocol.CapabilityVNetP2PQUIC)
+	if !session.peerNegotiated {
+		s.vnetPeerRuntime.close()
+	}
 	s.vnetMutex.Lock()
 	defer s.vnetMutex.Unlock()
 	if s.vnetManager == nil {
 		s.vnetManager = newClientVNetManager(
-			ctx, logger, clientID, sessionID, writer, transportSession, serverAddress,
+			ctx, s.logger, hello.ClientID, hello.SessionID, session.writer, session.transport, serverAddress,
 		)
 		s.vnetManager.peerRuntime = &s.vnetPeerRuntime
-		return s.vnetManager
+	} else {
+		s.vnetManager.bindSession(hello.ClientID, hello.SessionID, session.writer, session.transport, serverAddress)
 	}
-	s.vnetManager.bindSession(clientID, sessionID, writer, transportSession, serverAddress)
 	return s.vnetManager
 }
 
@@ -314,6 +320,11 @@ func (manager *clientVNetManager) failPool(ctx context.Context, generation uint6
 }
 
 func (manager *clientVNetManager) deactivate(deactivation protocol.VNetDeactivate) error {
+	switch deactivation.Reason {
+	case protocol.VNetDeactivateDisabled, protocol.VNetDeactivateNodeRemoved, protocol.VNetDeactivatePolicyChanged, protocol.VNetDeactivateChannelFailure:
+	default:
+		return fmt.Errorf("%w: invalid VNet deactivation reason", transport.ErrProtocol)
+	}
 	manager.mutex.Lock()
 	if deactivation.PoolGeneration != 0 && manager.assignment.PoolGeneration != 0 &&
 		deactivation.PoolGeneration != manager.assignment.PoolGeneration {

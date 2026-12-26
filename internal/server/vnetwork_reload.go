@@ -8,7 +8,7 @@ import (
 	"github.com/acexy/portway/internal/vnet/system"
 )
 
-func (s *Service) validateVNetConfigurationTransition(
+func validateVNetConfigurationTransition(
 	current config.VirtualNetworkConfig,
 	candidate config.VirtualNetworkConfig,
 ) error {
@@ -19,6 +19,7 @@ func (s *Service) validateVNetConfigurationTransition(
 }
 
 func (runtime *serverVNetRuntime) applyConfiguration(configuration config.VirtualNetworkConfig, generation uint64) {
+	peerPolicies := indexPeerPolicies(configuration)
 	runtime.mutex.Lock()
 	if runtime.router != nil {
 		// One policy pass retires every revoked flow, including overlapping address migrations.
@@ -30,6 +31,7 @@ func (runtime *serverVNetRuntime) applyConfiguration(configuration config.Virtua
 	}
 	previous := runtime.configuration
 	runtime.configuration = configuration
+	runtime.peerPolicies = peerPolicies
 	runtime.configGeneration.Store(generation)
 	device := runtime.device
 	userspaceTCP := runtime.userspaceTCP

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -37,13 +38,25 @@ func (s *Service) serveHTTP(server *http.Server, listener net.Listener, listener
 	}
 }
 
-func (s *Service) shutdownHTTP(server *http.Server, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	if err := server.Shutdown(ctx); err != nil {
-		// Shutdown leaves active sockets open when the graceful deadline expires.
-		s.logger.Warn("forcing HTTP server shutdown", errors.Join(err, server.Close()))
+type httpShutdown struct {
+	server  *http.Server
+	timeout time.Duration
+}
+
+// Start all drains together so slow handlers cannot extend another listener's budget.
+func (s *Service) shutdownHTTP(servers []httpShutdown) {
+	start := time.Now()
+	var drains sync.WaitGroup
+	for _, target := range servers {
+		drains.Go(func() {
+			ctx, cancel := context.WithDeadline(context.Background(), start.Add(target.timeout))
+			defer cancel()
+			if err := target.server.Shutdown(ctx); err != nil {
+				s.logger.Warn("forcing HTTP server shutdown", errors.Join(err, target.server.Close()))
+			}
+		})
 	}
+	drains.Wait()
 }
 
 func (s *Service) listenPublicHTTP(

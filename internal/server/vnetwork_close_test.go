@@ -114,7 +114,7 @@ func TestVNetGracefulCloseOverTransports(t *testing.T) {
 			if err := protocol.DecodePayload(envelope, &acknowledgment); err != nil || acknowledgment.SessionID != "session-one" {
 				t.Fatalf("invalid close acknowledgment: %+v error=%v", acknowledgment, err)
 			}
-			if runtime.hasSession("client-one") {
+			if runtime.operationsStats().sessions != 0 {
 				t.Fatal("acknowledgment preceded VNet session removal")
 			}
 			if _, created, _, err := service.clientRegistry.Register("client-one", "", "session-two", inbound.Stream, time.Now()); err != nil || !created {

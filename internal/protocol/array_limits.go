@@ -10,6 +10,9 @@ import (
 // VNetMaximumPeerCandidates includes the server-reflexive endpoint.
 const VNetMaximumPeerCandidates = 16
 
+// VNetMaximumPeerPortRanges keeps both lists in an offer below 64 KiB combined.
+const VNetMaximumPeerPortRanges = 1024
+
 // Check only array elements with a wire limit. Leave other control messages
 // on the standard decoding path, including high-frequency Ping and OpenLink.
 func checkArrayLimit(decoder *jsontext.Decoder, maximum int64, overflow error) error {
@@ -54,4 +57,8 @@ func (*ManagedForward) UnmarshalJSONFrom(decoder *jsontext.Decoder) error {
 
 func (*VNetPeerCandidate) UnmarshalJSONFrom(decoder *jsontext.Decoder) error {
 	return checkArrayLimit(decoder, VNetMaximumPeerCandidates, ErrInvalidControlMessage)
+}
+
+func (*VNetPeerPortRange) UnmarshalJSONFrom(decoder *jsontext.Decoder) error {
+	return checkArrayLimit(decoder, VNetMaximumPeerPortRanges, ErrInvalidControlMessage)
 }

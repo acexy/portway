@@ -211,6 +211,9 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &status); err != nil {
 			return err
 		}
+		if !status.Valid() {
+			return fmt.Errorf("%w: invalid VNet status", protocol.ErrInvalidControlMessage)
+		}
 		if err := s.vnetRuntime.activate(clientID, sessionID, status); err != nil {
 			return fmt.Errorf("activate VNet channel pool: %w", err)
 		}
@@ -224,6 +227,10 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &status); err != nil {
 			return err
 		}
+		if status.PeerGeneration == 0 || status.PeerClientID == clientID || config.ValidateClientID(status.PeerClientID) != nil ||
+			!status.Valid() {
+			return fmt.Errorf("%w: invalid VNet peer status", protocol.ErrInvalidControlMessage)
+		}
 		if err := s.vnetRuntime.peerStatus(clientID, sessionID, status); err != nil {
 			return fmt.Errorf("update VNet peer status: %w", err)
 		}
@@ -231,6 +238,9 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 		var flow protocol.VNetPeerFlow
 		if err := protocol.DecodePayload(envelope, &flow); err != nil {
 			return err
+		}
+		if flow.PeerGeneration == 0 || flow.PeerClientID == clientID || config.ValidateClientID(flow.PeerClientID) != nil {
+			return fmt.Errorf("%w: invalid VNet peer flow identity", protocol.ErrInvalidControlMessage)
 		}
 		metadata := packetdata.Flow{Protocol: flow.Protocol, TCPFlags: flow.TCPFlags}
 		if envelope.Type == protocol.MessageVNetPeerFlowClose {

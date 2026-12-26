@@ -111,35 +111,41 @@ func TestPublicHTTPAdmissionSharesSlotsAndExpiresTLSHandshake(t *testing.T) {
 	})
 }
 
-func TestHTTPShutdownClosesActiveConnectionAtDeadline(t *testing.T) {
+func TestHTTPShutdownSharesStartAcrossListeners(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		listener := &queuedHTTPListener{make(chan net.Conn, 1), make(chan struct{})}
-		accepted, cancelled := make(chan struct{}), make(chan struct{})
-		server := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
-			close(accepted)
-			<-request.Context().Done()
-			close(cancelled)
-		})}
-		defer server.Close()
-		done := make(chan error, 1)
-		go func() { done <- server.Serve(listener) }()
-		conn, peer := net.Pipe()
-		defer peer.Close()
-		listener.connections <- conn
-		if _, err := io.WriteString(peer, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
-			t.Fatal(err)
+		var servers []httpShutdown
+		done := make(chan error, 2)
+		var cancelled atomic.Int32
+		for _, timeout := range []time.Duration{2 * time.Second, time.Second} {
+			listener := &queuedHTTPListener{make(chan net.Conn, 1), make(chan struct{})}
+			accepted := make(chan struct{})
+			server := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+				close(accepted)
+				<-request.Context().Done()
+				cancelled.Add(1)
+			})}
+			defer server.Close()
+			go func() { done <- server.Serve(listener) }()
+			conn, peer := net.Pipe()
+			defer peer.Close()
+			listener.connections <- conn
+			if _, err := io.WriteString(peer, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			<-accepted
+			servers = append(servers, httpShutdown{server, timeout})
 		}
-		<-accepted
+		start := time.Now()
 		service := &Service{logger: logging.New("test")}
-		service.shutdownHTTP(server, time.Second)
+		service.shutdownHTTP(servers)
 		synctest.Wait()
-		select {
-		case <-cancelled:
-		default:
-			t.Fatal("active handler survived shutdown deadline")
+		if elapsed := time.Since(start); elapsed != 2*time.Second || cancelled.Load() != 2 {
+			t.Fatalf("drain took %v, cancelled %d handlers", elapsed, cancelled.Load())
 		}
-		if err := <-done; err != http.ErrServerClosed {
-			t.Fatal(err)
+		for range servers {
+			if err := <-done; err != http.ErrServerClosed {
+				t.Fatal(err)
+			}
 		}
 	})
 }

@@ -111,8 +111,6 @@ func NetworkStatusSupported() bool { return networkStatusSupported() }
 // NetworkUninstallSupported reports whether this platform has a safe manual removal path.
 func NetworkUninstallSupported() bool { return networkUninstallSupported() }
 
-func RuntimeHelperSupported() bool { return runtimeHelperSupported() }
-
 // PlatformSupported reports whether this executable can provide a VNet packet device.
 func PlatformSupported() bool { return platformSupported() }
 

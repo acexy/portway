@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"github.com/acexy/golang-toolkit/util/json"
+	"github.com/acexy/portway/internal/authentication"
 )
 
 const (
@@ -42,7 +43,7 @@ type PeerSignal struct {
 
 // EncodePeerSignal authenticates one bounded UDP signal.
 func EncodePeerSignal(signal PeerSignal, secret []byte) ([]byte, error) {
-	if len(secret) < 16 || signal.ClientID == "" || signal.Kind < PeerSignalRegister || signal.Kind > PeerSignalProbeAck {
+	if len(secret) != authentication.TicketSize || signal.ClientID == "" || signal.Kind < PeerSignalRegister || signal.Kind > PeerSignalProbeAck {
 		return nil, errors.New("invalid VNet peer signal")
 	}
 	payload, err := json.ToBytesError(signal)
@@ -83,7 +84,7 @@ func ParsePeerSignal(data []byte) (PeerSignal, error) {
 
 // VerifyPeerSignal authenticates a parsed signal frame.
 func VerifyPeerSignal(data []byte, secret []byte) error {
-	if len(secret) < 16 || len(data) < peerSignalHeaderSize+peerSignalMACSize {
+	if len(secret) != authentication.TicketSize || len(data) < peerSignalHeaderSize+peerSignalMACSize {
 		return errors.New("invalid VNet peer signal secret")
 	}
 	payloadEnd := len(data) - peerSignalMACSize

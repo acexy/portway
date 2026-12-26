@@ -80,6 +80,12 @@ func NewService(logger *logging.Logger, configuration config.ServerConfig) *Serv
 
 // Run runs the server until the parent context is canceled.
 func (s *Service) Run(ctx context.Context) error {
+	started := false
+	defer func() {
+		if started {
+			s.logger.InfoWithField("server stopped", "event", "server_stopped")
+		}
+	}()
 	configuration := s.configuration.snapshot()
 	if err := config.ValidateProxyMirrorConfiguration(configuration); err != nil {
 		return fmt.Errorf("validate proxy mirror configuration: %w", err)
@@ -113,13 +119,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	s.transportServer = transportServer
 	defer transportServer.Close()
-	listenerErrors := make(chan error, 4)
-
-	var sessions sync.WaitGroup
-	defer sessions.Wait()
 	sessionContext, cancelSessions := context.WithCancel(ctx)
-	// Cover setup failures before the normal shutdown ordering is installed.
-	defer cancelSessions()
 	s.linkBroker = link.NewBroker(sessionContext)
 	defer s.linkBroker.Close()
 	s.startVNet(sessionContext, configuration)
@@ -140,7 +140,22 @@ func (s *Service) Run(ctx context.Context) error {
 		sourceFilter,
 	)
 	defer s.proxyRegistry.Close()
-	defer cancelSessions()
+	// Configuration publishers and stream handlers must exit before their
+	// registries and VNet task groups can be retired.
+	var sessions sync.WaitGroup
+	defer sessions.Wait()
+	listenerErrors := make(chan error, 3)
+	publicAdmission := newHTTPAdmission(maxPublicHTTPConnections)
+	var operationsAdmission *httpAdmission
+	var servers []httpShutdown
+	defer func() {
+		cancelSessions()
+		s.shutdownHTTP(servers)
+		publicAdmission.close()
+		if operationsAdmission != nil {
+			operationsAdmission.close()
+		}
+	}()
 	if err := s.proxyRegistry.ConfigureMirrorGroups(configuration.Proxies.Mirror); err != nil {
 		return fmt.Errorf("configure proxy mirror groups: %w", err)
 	}
@@ -149,8 +164,6 @@ func (s *Service) Run(ctx context.Context) error {
 	); err != nil {
 		return fmt.Errorf("configure managed reservations: %w", err)
 	}
-	publicAdmission := newHTTPAdmission(maxPublicHTTPConnections)
-	defer publicAdmission.close()
 	for _, scheme := range []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS} {
 		server, listener, err := s.listenPublicHTTP(sessionContext, configuration, sourceFilter, publicAdmission, scheme)
 		if err != nil {
@@ -160,17 +173,11 @@ func (s *Service) Run(ctx context.Context) error {
 			continue
 		}
 		sessions.Go(func() { s.serveHTTP(server, listener, listenerErrors) })
-		defer s.shutdownHTTP(server, configuration.Proxies.HTTP.GracefulShutdownTimeout)
+		servers = append(servers, httpShutdown{server, configuration.Proxies.HTTP.GracefulShutdownTimeout})
 		if scheme == protocol.HTTPPublicSchemeHTTPS {
 			sessions.Go(func() { s.watchHTTPSCertificate(sessionContext) })
 		}
 	}
-	sessions.Go(func() {
-		s.monitorClients(sessionContext)
-	})
-	sessions.Go(func() {
-		s.watchConfiguration(sessionContext)
-	})
 	if configuration.Operations.ListenAddress != "" {
 		operationsListener, listenError := (&net.ListenConfig{}).Listen(
 			ctx,
@@ -184,8 +191,7 @@ func (s *Service) Run(ctx context.Context) error {
 				listenError,
 			)
 		}
-		operationsAdmission := newHTTPAdmission(maxOperationsConnections)
-		defer operationsAdmission.close()
+		operationsAdmission = newHTTPAdmission(maxOperationsConnections)
 		operationsServer := &http.Server{
 			Handler:        s.operationsHandler(),
 			BaseContext:    httpBaseContext(sessionContext),
@@ -197,10 +203,12 @@ func (s *Service) Run(ctx context.Context) error {
 		sessions.Go(func() {
 			s.serveHTTP(operationsServer, operationsAdmission.wrap(operationsListener, nil), listenerErrors)
 		})
-		defer s.shutdownHTTP(operationsServer, operationsShutdownTimeout)
+		servers = append(servers, httpShutdown{operationsServer, operationsShutdownTimeout})
 	}
+	sessions.Go(func() { s.monitorClients(sessionContext) })
+	sessions.Go(func() { s.watchConfiguration(sessionContext) })
 	s.logServerStarted(configuration)
-	defer s.logger.InfoWithField("server stopped", "event", "server_stopped")
+	started = true
 	s.ready.Store(true)
 	defer s.ready.Store(false)
 
@@ -225,7 +233,7 @@ func (s *Service) startVNet(sessionContext context.Context, configuration config
 	var err error
 	var vnetDevice system.Device
 	if configuration.VirtualNetwork.Enabled {
-		vnetDevice, err = system.PrepareNetwork(serverNetworkSpec(configuration.VirtualNetwork))
+		vnetDevice, err = system.PrepareNetworkContext(sessionContext, serverNetworkSpec(configuration.VirtualNetwork))
 		if err != nil {
 			s.logger.WithComponent("vnet").Warn("VNet device is not ready; VNet remains installation required", err)
 		}

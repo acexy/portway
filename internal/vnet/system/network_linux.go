@@ -184,7 +184,6 @@ func platformRootGroup() string { return "root" }
 
 func manualNetworkManagementSupported() bool { return true }
 func networkUninstallSupported() bool        { return true }
-func runtimeHelperSupported() bool           { return false }
 func platformSupported() bool                { return true }
 func runtimeReprepareSupported() bool        { return false }
 
@@ -245,14 +244,10 @@ func linuxNetworkRoutesExcluding(ctx context.Context, ownedInterface string) ([]
 	if err != nil {
 		return nil, fmt.Errorf("inspect Linux VNet routes: %w", err)
 	}
-	return parseLinuxNetworkRoutesExcluding(data, ownedInterface)
+	return parseLinuxNetworkRoutes(data, ownedInterface)
 }
 
-func parseLinuxNetworkRoutes(data []byte) ([]networkEntry, error) {
-	return parseLinuxNetworkRoutesExcluding(data, "")
-}
-
-func parseLinuxNetworkRoutesExcluding(data []byte, ownedInterface string) ([]networkEntry, error) {
+func parseLinuxNetworkRoutes(data []byte, ownedInterface string) ([]networkEntry, error) {
 	var entries []struct {
 		Destination string `json:"dst"`
 		Device      string `json:"dev"`

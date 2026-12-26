@@ -98,6 +98,7 @@ type serverVNetRuntime struct {
 	waitGroup         sync.WaitGroup
 	peerConnection    *net.UDPConn
 	peerListenAddress string
+	peerPolicies      map[string]peerPolicy
 	peerPairs         map[string]*serverVNetPeerPair
 	peerCounts        map[string]int
 	peerSequence      atomic.Uint64
@@ -118,6 +119,7 @@ func newServerVNetRuntime(
 		context: ctx, cancel: cancel, logger: logger,
 		configuration: configuration, sessions: make(map[string]serverVNetSession),
 		router: router, broker: vnet.NewPoolBroker(), device: device,
+		peerPolicies:   indexPeerPolicies(configuration),
 		peerPairs:      make(map[string]*serverVNetPeerPair),
 		peerCounts:     make(map[string]int),
 		prepareNetwork: system.PrepareNetworkContext,
@@ -292,7 +294,7 @@ func (runtime *serverVNetRuntime) assignmentStateLocked() protocol.VNetState {
 }
 
 func (runtime *serverVNetRuntime) assignLocked(clientID string, sessionID string) error {
-	registrationSecret := make([]byte, 32)
+	registrationSecret := make([]byte, authentication.TicketSize)
 	if _, err := rand.Read(registrationSecret); err != nil {
 		return fmt.Errorf("generate VNet peer registration ticket: %w", err)
 	}
@@ -397,13 +399,6 @@ func (runtime *serverVNetRuntime) activate(clientID string, sessionID string, st
 		}
 	}
 	return nil
-}
-
-func (runtime *serverVNetRuntime) hasSession(clientID string) bool {
-	runtime.mutex.RLock()
-	defer runtime.mutex.RUnlock()
-	_, exists := runtime.sessions[clientID]
-	return exists
 }
 
 func (runtime *serverVNetRuntime) resetOffered(clientID string, sessionID string, generation uint64) {

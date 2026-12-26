@@ -58,9 +58,9 @@ portway0 / utunN / Wintun，或 loopback 用户态网络栈
 Connection。Peer 流量仍受目标节点 TCP/UDP Allowlist 和认证虚拟地址约束。服务端负责
 协调身份、策略、激活和撤销；Direct Flow 激活后，业务包不再经过服务端。
 
-`portwayd` 和每个参与的 `portway` 都会独占绑定 UDP 端口 `P+1`，其中 `P` 是已配置的
-Transport 端口。防火墙需要同时允许 Transport 端口和 `P+1/UDP`。本地端口绑定冲突会
-终止进程；NAT、CGNAT 或防火墙穿透失败只会保持 Relay。
+直连需要 `portwayd` 和各客户端分别独占 `P+1/UDP`，其中 `P` 为 Transport 端口。
+端口无法绑定、`P` 为 65535 或 NAT、防火墙阻止探测时，流量继续走中继。
+任一端的 TCP 或 UDP 入站规则超过 1024 个端口区间时，该节点也仅使用中继，所有规则仍然生效。
 
 ```text
 Relay
@@ -78,9 +78,6 @@ VNet 可以使用 TCP 或 QUIC 作为认证的客户端—服务端 Transport。
 QUIC：其独立 Stream 更适合 VNet 的并行 Packet Channel，并可避免丢包时 TCP 连接级
 队头阻塞；QUIC 还提供 TLS 1.3 服务端身份校验。UDP Transport 不可用或持续被阻断时
 再使用 TCP。
-
-Transport 选择不控制客户端间 P2P：VNet 直连流量始终使用独立 QUIC Datagram
-Connection。因此，即使主 Transport 使用 TCP，P2P 仍需要 `P+1/UDP`。
 
 ```yaml
 # server.yaml
@@ -189,8 +186,7 @@ Windows 运行期地址变更会原地迁移现有 Adapter；启动前会替换�
 
 ## 安全与运行注意事项
 
-- 在主机、云和上游防火墙中放行 Transport 端口及 `P+1/UDP`。穿透失败时 Relay
-  保持可用；本地 P2P 端口无法绑定则 VNet 启动失败。
+- 放行 Transport 端口。需要直连时，在主机、云和上游防火墙上另行放行 `P+1/UDP`。
 - Linux 和 macOS 的 `tun` 模式需要特权网络配置。macOS 使用短生命周期 `sudo`
   Helper；没有有效 sudo 授权缓存时可能要求交互输入密码，脱离终端的进程无法在启动后
   再发起密码询问。

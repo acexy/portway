@@ -93,9 +93,18 @@ type VNetBindResult struct {
 // VNetStatus reports readiness independently of Proxy and Forward state.
 type VNetStatus struct {
 	State            VNetState `json:"state"`
-	PoolGeneration   uint64    `json:"pool_generation,omitempty"`
+	PoolGeneration   uint64    `json:"pool_generation"`
 	ConfigGeneration uint64    `json:"config_generation"`
 	Code             string    `json:"code,omitempty"`
+}
+
+// Valid bounds client diagnostics before logging or changing pool state.
+func (status VNetStatus) Valid() bool {
+	switch status.State {
+	case VNetStateReady, VNetStateActive, VNetStateRecovering, VNetStateDisabled, VNetStateInstallationRequired, VNetStateFailed:
+		return status.PoolGeneration != 0 && status.ConfigGeneration != 0 && (status.Code == "" || validControlName(status.Code))
+	}
+	return false
 }
 
 // VNetPeerRole determines which endpoint initiates the QUIC handshake.
@@ -161,6 +170,15 @@ type VNetPeerStatus struct {
 	PeerClientID   string        `json:"peer_client_id"`
 	State          VNetPeerState `json:"state"`
 	Code           string        `json:"code,omitempty"`
+}
+
+// Valid bounds the state and diagnostics even for retired peer generations.
+func (status VNetPeerStatus) Valid() bool {
+	switch status.State {
+	case VNetPeerStateReady, VNetPeerStateFailed, VNetPeerStateClosed:
+		return status.Code == "" || validControlName(status.Code)
+	}
+	return false
 }
 
 // VNetPeerRevoke invalidates one direct path generation.

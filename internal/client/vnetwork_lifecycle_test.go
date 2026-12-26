@@ -133,14 +133,67 @@ func lifecycleVNetAssignment() protocol.VNetAssignment {
 	}
 }
 
+func TestVNetRejectsUnnegotiatedAssignmentBeforeSetup(t *testing.T) {
+	ticket := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	for _, test := range []struct {
+		mode   protocol.VNetNetworkMode
+		peer   bool
+		ticket string
+	}{
+		{protocol.VNetNetworkModeLoopback, false, ""},
+		{protocol.VNetNetworkModeTUN, false, ticket},
+		{protocol.VNetNetworkModeTUN, true, "invalid"},
+	} {
+		assignment := lifecycleVNetAssignment()
+		assignment.NetworkMode, assignment.PeerRegistrationTicket = test.mode, test.ticket
+		var wire bytes.Buffer
+		if err := protocol.WriteControl(&wire, protocol.MessageVNetAssignment, assignment); err != nil {
+			t.Fatal(err)
+		}
+		envelope, err := protocol.ReadControl(&wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager := &clientVNetManager{clientID: "managed-a", logger: logging.New("test")}
+		session := &controlSession{vnet: manager, peerNegotiated: test.peer}
+		if err := session.handleVNet(envelope); !errors.Is(err, transport.ErrProtocol) || manager.assignment.PoolGeneration != 0 {
+			t.Errorf("mode=%s peer=%t: invalid assignment passed admission: %v", test.mode, test.peer, err)
+		}
+	}
+}
+
+func TestPeerStatusWriteFailureAllowsReconnect(t *testing.T) {
+	local, remote := net.Pipe()
+	defer local.Close()
+	remote.Close()
+	session := &controlSession{
+		peerNegotiated: true,
+		vnet:           &clientVNetManager{writer: control.NewWriter(local)},
+	}
+	offer := protocol.Envelope{Type: protocol.MessageVNetPeerOffer, Payload: []byte(`{"peer_client_id":"remote","peer_generation":1}`)}
+	if err := session.handleVNet(offer); err == nil || transport.IsPermanent(err) {
+		t.Fatalf("expected a retryable status write failure, got %v", err)
+	}
+	offer.Payload = []byte(`{"peer_client_id":"remote","peer_generation":0}`)
+	if err := session.handleVNet(offer); !errors.Is(err, transport.ErrProtocol) {
+		t.Fatalf("invalid generation did not fail the protocol: %v", err)
+	}
+}
+
 func TestVNetDeviceSurvivesControlSessionRebind(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	service := NewService(logging.New("test"), config.ClientConfig{})
-	manager := service.attachVNetManager(
-		ctx, logging.New("test"), "managed-a", "session-a",
-		control.NewWriter(&bytes.Buffer{}), nil, "127.0.0.1:3344",
-	)
+	const serverAddress = "127.0.0.1:3344"
+	hello := protocol.ServerHello{
+		ClientID: "managed-a", SessionID: "session-a", ManagementMode: protocol.ManagementModeManaged,
+		Capabilities: []protocol.Capability{protocol.CapabilityVNetIPv4, protocol.CapabilityVNetP2PQUIC},
+	}
+	first := &controlSession{hello: hello, writer: control.NewWriter(&bytes.Buffer{})}
+	manager := service.attachVNetManager(ctx, first, serverAddress)
+	if manager == nil || !first.peerNegotiated {
+		t.Fatal("initial VNet session did not negotiate direct paths")
+	}
 	device := &countingVNetDevice{}
 	assignment := lifecycleVNetAssignment()
 	manager.mutex.Lock()
@@ -155,12 +208,11 @@ func TestVNetDeviceSurvivesControlSessionRebind(t *testing.T) {
 	}
 
 	secondStatus := &bytes.Buffer{}
-	rebound := service.attachVNetManager(
-		ctx, logging.New("test"), "managed-a", "session-b",
-		control.NewWriter(secondStatus), nil, "127.0.0.1:3344",
-	)
-	if rebound != manager {
-		t.Fatal("control-session rebind replaced the VNet manager")
+	hello.SessionID = "session-b"
+	hello.Capabilities = []protocol.Capability{protocol.CapabilityVNetIPv4}
+	second := &controlSession{hello: hello, writer: control.NewWriter(secondStatus)}
+	if rebound := service.attachVNetManager(ctx, second, serverAddress); rebound != manager || second.peerNegotiated {
+		t.Fatal("losing P2P should retire only the direct path")
 	}
 	prepared := atomic.Int32{}
 	manager.prepareNetwork = func(context.Context, system.NetworkSpec) (system.Device, error) {

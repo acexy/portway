@@ -40,7 +40,7 @@ func TestApplyConfigurationCandidateReplacesAuthenticationSnapshot(t *testing.T)
 		clientRegistry:      session.NewRegistry(),
 		authenticationStore: authentication.NewStore(snapshot),
 	}
-	if err := service.applyConfigurationCandidate(replacement); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), replacement); err != nil {
 		t.Fatal(err)
 	}
 	selector := authentication.Selector(replacementToken)
@@ -79,7 +79,7 @@ func TestApplyConfigurationCandidateReusesGeneratedTokenWhenSourceOmitsIt(t *tes
 		t.Fatal("generated authentication record is unavailable")
 	}
 
-	if err := service.applyConfigurationCandidate(candidate); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 		t.Fatal(err)
 	}
 	updated, exists := store.Resolve(selector[:])
@@ -90,7 +90,7 @@ func TestApplyConfigurationCandidateReusesGeneratedTokenWhenSourceOmitsIt(t *tes
 		t.Fatal("generated Token authentication generation changed during reload")
 	}
 	candidate.Authentication.SharedToken = &generatedToken
-	if err := service.applyConfigurationCandidate(candidate); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 		t.Fatal(err)
 	}
 	if service.configuration.snapshot().SharedTokenGenerated || !store.IsCurrent(previous.Context) {
@@ -272,7 +272,7 @@ func TestApplyConfigurationCandidateTokenChangeRevokesOnlyAffectedRecord(t *test
 	}
 	registry.Disconnect("managed-client", "managed-session", time.Now())
 
-	if err := service.applyConfigurationCandidate(candidate); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 		t.Fatal(err)
 	}
 	if stats := registry.SnapshotStats(); stats != (session.Stats{Active: 1, Suspended: 1}) {
@@ -351,7 +351,7 @@ func TestReloadReservesIndependentClientIDsWithoutRotatingShared(t *testing.T) {
 			Configuration: config.ManagedConfiguration{Revision: 1},
 		},
 	}
-	if err := service.applyConfigurationCandidate(candidate); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 		t.Fatal(err)
 	}
 	published := service.authenticationStore.Load()
@@ -367,7 +367,7 @@ func TestReloadReservesIndependentClientIDsWithoutRotatingShared(t *testing.T) {
 			t.Fatalf("control connection for %s was not closed: %v", id, err)
 		}
 	}
-	if err := service.applyConfigurationCandidate(current); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), current); err != nil {
 		t.Fatal(err)
 	}
 	if !service.authenticationStore.Load().AuthorizesClient(shared, "managed") || published.AuthorizesClient(shared, "managed") {
@@ -495,7 +495,7 @@ func TestApplyConfigurationCandidateRevokesOnlyChangedGovernedSession(t *testing
 		t.Fatalf("register governed proxy: %+v", result)
 	}
 
-	if err := service.applyConfigurationCandidate(candidate); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 		t.Fatal(err)
 	}
 	if serverTestHeartbeatAccepted(registry, "governed-client", "session-1", 1, time.Now()) {
@@ -532,7 +532,7 @@ func TestApplyConfigurationCandidateUpdatesSourceDigestWithoutGeneration(t *test
 		clientRegistry:      session.NewRegistry(),
 		authenticationStore: authentication.NewStore(snapshot),
 	}
-	if err := service.applyConfigurationCandidate(candidate); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 		t.Fatal(err)
 	}
 	updated := service.configuration.snapshot()
@@ -567,7 +567,7 @@ func TestApplyConfigurationCandidateHotReloadsForwardPolicy(t *testing.T) {
 		IPRange: "10.0.0.0/8",
 		TCP:     config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 5000, End: 6999}}},
 	}}
-	if err := service.applyConfigurationCandidate(candidate); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 		t.Fatalf("hot reload Forward policy: %v", err)
 	}
 	updated := service.configuration.snapshot()
@@ -599,7 +599,7 @@ func TestApplyConfigurationCandidateRejectsInvalidForwardPolicyAtomically(t *tes
 	}
 	candidate := current
 	candidate.Forwards.Rules = nil
-	if err := service.applyConfigurationCandidate(candidate); err == nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err == nil {
 		t.Fatal("enabled Forward policy without rules was accepted")
 	}
 	updated := service.configuration.snapshot()
@@ -639,7 +639,7 @@ func TestApplyConfigurationCandidateChangesLogLevelRepeatedly(t *testing.T) {
 	} {
 		candidate := service.configuration.snapshot()
 		candidate.LogLevel = testCase.configured
-		if err := service.applyConfigurationCandidate(candidate); err != nil {
+		if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 			t.Fatalf("apply log level %q: %v", testCase.configured, err)
 		}
 		if service.configuration.snapshot().LogLevel != testCase.configured {
@@ -682,7 +682,7 @@ func TestRejectedConfigurationCandidateKeepsLogLevel(t *testing.T) {
 	candidate := current
 	candidate.LogLevel = config.LogLevelTrace
 	candidate.Transport.ListenAddress = "127.0.0.1:7001"
-	if err := service.applyConfigurationCandidate(candidate); err == nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err == nil {
 		t.Fatal("restart-required candidate was accepted")
 	}
 	if activeLogger.GetLevel() != logrus.InfoLevel {
@@ -709,7 +709,7 @@ func TestApplyConfigurationCandidateReportsRestartField(t *testing.T) {
 		clientRegistry:      session.NewRegistry(),
 		authenticationStore: authentication.NewStore(snapshot),
 	}
-	err = service.applyConfigurationCandidate(candidate)
+	err = service.applyConfigurationCandidate(t.Context(), candidate)
 	var restartError restartRequiredError
 	if !errors.As(err, &restartError) ||
 		restartError.field != "transport.listen_address" {
@@ -759,7 +759,7 @@ func TestApplyConfigurationCandidateReloadsHTTPSCertificatePaths(t *testing.T) {
 			CertFile: replacementCertificateFile,
 			KeyFile:  replacementKeyFile,
 		}}}
-	if err := service.applyConfigurationCandidate(candidate); err != nil {
+	if err := service.applyConfigurationCandidate(t.Context(), candidate); err != nil {
 		t.Fatalf("apply HTTPS certificate path update: %v", err)
 	}
 	if !reflect.DeepEqual(service.configuration.snapshot().Proxies.HTTPS, candidate.Proxies.HTTPS) {
@@ -775,7 +775,7 @@ func TestApplyConfigurationCandidateReloadsHTTPSCertificatePaths(t *testing.T) {
 		candidate.Proxies.HTTPS.Certificates...,
 	)
 	invalidCandidate.Proxies.HTTPS.Certificates[0].KeyFile = replacementCertificateFile
-	if err := service.applyConfigurationCandidate(invalidCandidate); err == nil {
+	if err := service.applyConfigurationCandidate(t.Context(), invalidCandidate); err == nil {
 		t.Fatal("invalid HTTPS certificate path update was accepted")
 	}
 	if !reflect.DeepEqual(service.configuration.snapshot().Proxies.HTTPS, candidate.Proxies.HTTPS) {
@@ -843,7 +843,7 @@ func TestConfigurationReloadWaitsForAuthenticationRegistrationBarrier(t *testing
 	service.authenticationBarrier.RLock()
 	results := make(chan error, 1)
 	go func() {
-		results <- service.applyConfigurationCandidate(candidate)
+		results <- service.applyConfigurationCandidate(t.Context(), candidate)
 	}()
 	select {
 	case err := <-results:

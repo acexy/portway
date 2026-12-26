@@ -59,38 +59,7 @@ func openDevice() (Device, error) {
 	return nil, errors.New("Windows VNet device is created during network preparation")
 }
 
-func createWindowsDevice() (*windowsDevice, error) {
-	dllPath, err := windowsWintunPath()
-	if err != nil {
-		return nil, err
-	}
-	return createWindowsDeviceFrom(dllPath)
-}
-
-func createWindowsDeviceFrom(dllPath string) (*windowsDevice, error) {
-	networkLock, inUse, err := acquireWindowsNetworkLock()
-	if err != nil {
-		return nil, err
-	}
-	if inUse {
-		_ = windows.CloseHandle(networkLock)
-		return nil, errors.New("Windows VNet network is in use")
-	}
-	releaseNetworkLock := true
-	defer func() {
-		if releaseNetworkLock {
-			_ = windows.CloseHandle(networkLock)
-		}
-	}()
-	device, err := createWindowsDeviceWithLock(dllPath, networkLock)
-	if err != nil {
-		return nil, err
-	}
-	releaseNetworkLock = false
-	return device, nil
-}
-
-func createWindowsDeviceWithLock(dllPath string, networkLock windows.Handle) (*windowsDevice, error) {
+func createWindowsDevice(dllPath string, networkLock windows.Handle) (*windowsDevice, error) {
 	api, err := loadWindowsWintun(dllPath)
 	if err != nil {
 		return nil, err

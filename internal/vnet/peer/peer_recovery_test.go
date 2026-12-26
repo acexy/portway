@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -217,12 +218,36 @@ func TestLatePeerRenewalCannotAuthorizeReplacementFlow(t *testing.T) {
 	}
 }
 
+func TestPeerInboundPolicy(t *testing.T) {
+	for _, ranges := range [][]protocol.VNetPeerPortRange{
+		{{Start: 0, End: 1}}, {{Start: 2, End: 1}},
+		{{Start: 1, End: 2}, {Start: 2, End: 3}},
+		{{Start: 4, End: 4}, {Start: 1, End: 2}},
+	} {
+		if validPeerPorts(ranges) {
+			t.Errorf("accepted invalid inbound policy %v", ranges)
+		}
+	}
+	offer := protocol.VNetPeerOffer{InboundTCP: []protocol.VNetPeerPortRange{{Start: 1, End: 22}, {Start: 80, End: 65535}}}
+	if !validPeerPorts(offer.InboundTCP) || !peerPortAllowed(offer, packetdata.ProtocolTCP, 22) ||
+		!peerPortAllowed(offer, packetdata.ProtocolTCP, 65535) || peerPortAllowed(offer, packetdata.ProtocolTCP, 23) ||
+		peerPortAllowed(offer, packetdata.ProtocolUDP, 80) {
+		t.Fatal("inbound policy lost a boundary, gap or protocol constraint")
+	}
+}
+
 func TestPeerOfferRetirementCancelsProbesAndReleasesCapacity(t *testing.T) {
 	endpoint := &PeerEndpoint{context: t.Context(), clientID: "local", offers: make(map[uint64]*peerOfferState)}
 	offer := protocol.VNetPeerOffer{
 		PeerGeneration: 1, PeerClientID: "remote", PeerVirtualIP: "172.20.0.3",
-		PairTicket: base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
-		Role:       protocol.VNetPeerRoleServer, ExpiresAtUnixMS: time.Now().Add(time.Minute).UnixMilli(),
+		PeerFingerprint: strings.Repeat("a", 64),
+		PairTicket:      base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+		Role:            protocol.VNetPeerRoleServer, ExpiresAtUnixMS: time.Now().Add(time.Minute).UnixMilli(),
+	}
+	invalid := offer
+	invalid.InboundUDP = []protocol.VNetPeerPortRange{{Start: 2, End: 1}}
+	if err := endpoint.ApplyOffer(invalid); err == nil || len(endpoint.offers) != 0 {
+		t.Fatal("invalid policy reached peer discovery")
 	}
 	for i := range limits.HardMaxPeersPerNode {
 		endpoint.offers[uint64(i+2)] = &peerOfferState{}

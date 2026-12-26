@@ -48,8 +48,8 @@ type Stats struct {
 
 // SnapshotStats returns aggregate UDP accounting values.
 func (limiter *Limiter) SnapshotStats() Stats {
-	limiter.mutex.Lock()
-	defer limiter.mutex.Unlock()
+	limiter.mutex.RLock()
+	defer limiter.mutex.RUnlock()
 	return Stats{
 		Associations:        limiter.total,
 		PendingAssociations: limiter.pending,
@@ -161,18 +161,21 @@ func (limiter *Limiter) acquire(clientID, proxyName string, source netip.Addr, v
 // Activate transitions a pending association to active accounting.
 func (lease *AssociationLease) Activate() {
 	lease.mutex.Lock()
+	defer lease.mutex.Unlock()
 	if lease.closed || !lease.pending {
-		lease.mutex.Unlock()
 		return
 	}
-	lease.pending = false
-	lease.mutex.Unlock()
-
 	lease.limiter.mutex.Lock()
+	lease.releasePending()
+	lease.limiter.mutex.Unlock()
+}
+
+// Both lease and limiter locks are held, in that order.
+func (lease *AssociationLease) releasePending() {
+	lease.pending = false
 	lease.limiter.pending--
 	decrement(lease.limiter.pendingClients, lease.proxyKey.clientID)
 	decrement(lease.limiter.pendingProxies, lease.proxyKey)
-	lease.limiter.mutex.Unlock()
 }
 
 // ReserveQueue reserves queued payload bytes for this association.
@@ -213,17 +216,14 @@ func (lease *AssociationLease) ReleaseQueue(size int) {
 // Close releases all association accounting exactly once.
 func (lease *AssociationLease) Close() {
 	lease.mutex.Lock()
+	defer lease.mutex.Unlock()
 	if lease.closed {
-		lease.mutex.Unlock()
 		return
 	}
 	lease.closed = true
-	pending := lease.pending
-	queued := lease.queued
-	lease.queued = 0
-	lease.mutex.Unlock()
 
 	lease.limiter.mutex.Lock()
+	defer lease.limiter.mutex.Unlock()
 	lease.limiter.total--
 	decrement(lease.limiter.clients, lease.proxyKey.clientID)
 	decrement(lease.limiter.proxies, lease.proxyKey)
@@ -233,13 +233,11 @@ func (lease *AssociationLease) Close() {
 	if lease.source.IsValid() && lease.limiter.visitors[lease.visitor] == 0 {
 		decrement(lease.limiter.sources, lease.source)
 	}
-	if pending {
-		lease.limiter.pending--
-		decrement(lease.limiter.pendingClients, lease.proxyKey.clientID)
-		decrement(lease.limiter.pendingProxies, lease.proxyKey)
+	if lease.pending {
+		lease.releasePending()
 	}
-	lease.limiter.queuedBytes.Add(-int64(queued))
-	lease.limiter.mutex.Unlock()
+	lease.limiter.queuedBytes.Add(-int64(lease.queued))
+	lease.queued = 0
 }
 
 func decrement[K comparable](values map[K]int, key K) {

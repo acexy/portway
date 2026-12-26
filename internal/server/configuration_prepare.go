@@ -8,7 +8,7 @@ import (
 )
 
 // preparedConfiguration owns candidate values only; publication and resource
-// retirement remain in applyConfigurationCandidateContext.
+// retirement remain in applyConfigurationCandidate.
 type preparedConfiguration struct {
 	configuration     config.ServerConfig
 	changes           configurationChanges
@@ -53,7 +53,7 @@ func (s *Service) prepareConfigurationCandidate(
 	if err := config.ValidateProxyMirrorConfiguration(candidate); err != nil {
 		return nil, err
 	}
-	if err := s.validateVNetConfigurationTransition(current.VirtualNetwork, candidate.VirtualNetwork); err != nil {
+	if err := validateVNetConfigurationTransition(current.VirtualNetwork, candidate.VirtualNetwork); err != nil {
 		return nil, err
 	}
 

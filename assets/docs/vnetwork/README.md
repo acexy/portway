@@ -72,10 +72,11 @@ subject to the destination node's TCP/UDP allowlist and authenticated virtual
 address. The server coordinates identity, policy, activation, and revocation but
 does not relay packets once a direct flow is active.
 
-Both `portwayd` and each participating `portway` exclusively bind UDP port `P+1`,
-where `P` is the configured transport port. Permit both the transport port and
-`P+1/UDP` through the firewall. A local bind conflict is fatal; NAT, CGNAT, or
-firewall traversal failure only keeps Relay active.
+Direct paths require `portwayd` and each client to bind `P+1/UDP` exclusively,
+where `P` is the transport port. Traffic stays on the relay if the bind fails,
+`P` is 65535, or NAT or a firewall blocks probing. A node with more than 1024
+inbound port ranges for either TCP or UDP also uses the relay exclusively.
+The relay enforces the complete policy.
 
 ```text
 Relay
@@ -94,10 +95,6 @@ QUIC is recommended when UDP is available because its independent streams fit
 VNet's parallel packet channels and avoid TCP connection-level head-of-line
 blocking during loss. QUIC also provides TLS 1.3 server identity verification.
 Use TCP when UDP transport is unavailable or consistently blocked.
-
-The transport choice does not control client-to-client P2P: direct VNet traffic
-always uses a separate QUIC Datagram connection. A deployment therefore still
-needs `P+1/UDP` for P2P even when its main transport is TCP.
 
 ```yaml
 # server.yaml
@@ -223,9 +220,8 @@ command help because VNet is managed automatically during `run`.
 
 ## Security and operational considerations
 
-- Allow the configured transport port and `P+1/UDP` in host, cloud, and upstream
-  firewalls. Failed traversal retains Relay; failure to bind the local P2P port
-  prevents VNet startup.
+- Allow the transport port. For direct paths, also allow `P+1/UDP` through
+  host, cloud, and upstream firewalls.
 - Linux and macOS `tun` mode needs privileged network setup. macOS uses a
   short-lived `sudo` helper and may require an interactive password when no sudo
   authorization is cached. A detached process cannot prompt after startup.

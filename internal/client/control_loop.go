@@ -8,7 +8,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/acexy/golang-toolkit/util/coll"
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
@@ -24,9 +23,6 @@ func (s *Service) runControlLoop(
 	heartbeat *heartbeatState,
 ) error {
 	sessionID, writer, sessionLogger := session.hello.SessionID, session.writer, session.logger
-	vnetNegotiated := coll.SliceContains(session.hello.Capabilities, protocol.CapabilityVNetIPv4)
-	session.peerNegotiated = coll.SliceContains(session.hello.Capabilities, protocol.CapabilityVNetP2PQUIC)
-	managed := session.hello.ManagementMode == protocol.ManagementModeManaged
 	sessionContext, cancelSession := context.WithCancel(ctx)
 	defer cancelSession()
 
@@ -87,15 +83,8 @@ func (s *Service) runControlLoop(
 		session.transport,
 	)
 	defer session.links.close()
-	if !vnetNegotiated || !session.peerNegotiated || !managed {
-		s.closeVNetManager()
-		s.vnetPeerRuntime.close()
-	}
-	if vnetNegotiated && managed {
-		session.vnet = s.attachVNetManager(
-			ctx, s.logger.WithComponent("vnet"), session.hello.ClientID,
-			sessionID, writer, session.transport, connection.RemoteAddr().String(),
-		)
+	session.vnet = s.attachVNetManager(ctx, session, connection.RemoteAddr().String())
+	if session.vnet != nil {
 		defer session.vnet.detachSession()
 	}
 

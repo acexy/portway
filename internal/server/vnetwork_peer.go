@@ -1,13 +1,12 @@
 package server
 
 import (
-	"crypto/rand"
-	"encoding/base64"
 	"errors"
 	"net"
 	"net/netip"
 	"time"
 
+	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/protocol"
@@ -90,7 +89,7 @@ func (runtime *serverVNetRuntime) readPeerRegistrations(connection *net.UDPConn)
 		}
 		data := buffer[:length]
 		signal, err := peer.ParsePeerSignal(data)
-		if err != nil || signal.Kind != peer.PeerSignalRegister || signal.SessionID == "" || signal.Fingerprint == "" {
+		if err != nil || signal.Kind != peer.PeerSignalRegister || signal.SessionID == "" || !peer.ValidFingerprint(signal.Fingerprint) {
 			continue
 		}
 		runtime.mutex.RLock()
@@ -146,6 +145,9 @@ func (runtime *serverVNetRuntime) canOfferPeerLocked(sourceID, targetID string) 
 	if runtime.sessions[sourceID].peerFingerprint == "" || runtime.sessions[targetID].peerFingerprint == "" {
 		return false
 	}
+	if runtime.peerPolicies[sourceID].ip == "" || runtime.peerPolicies[targetID].ip == "" {
+		return false
+	}
 	key, _, _ := peerPairKey(sourceID, targetID)
 	if pair := runtime.peerPairs[key]; pair != nil {
 		return !pair.retryAfter.IsZero() && !time.Now().Before(pair.retryAfter)
@@ -161,6 +163,10 @@ func (runtime *serverVNetRuntime) offerPeer(sourceID string, targetID string) {
 	if !eligible {
 		return
 	}
+	pairTicket, _, err := authentication.NewTicket()
+	if err != nil {
+		return
+	}
 	runtime.mutex.Lock()
 	if !runtime.canOfferPeerLocked(sourceID, targetID) ||
 		!runtime.hasCurrentPoolLocked(sourceID) || !runtime.hasCurrentPoolLocked(targetID) {
@@ -169,12 +175,7 @@ func (runtime *serverVNetRuntime) offerPeer(sourceID string, targetID string) {
 	}
 	key, firstID, secondID := peerPairKey(sourceID, targetID)
 	source, target := runtime.sessions[sourceID], runtime.sessions[targetID]
-	configuration := runtime.configuration
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
-		runtime.mutex.Unlock()
-		return
-	}
+	sourcePolicy, targetPolicy := runtime.peerPolicies[sourceID], runtime.peerPolicies[targetID]
 	generation := runtime.peerSequence.Add(1)
 	pair := &serverVNetPeerPair{
 		generation: generation, firstID: firstID, secondID: secondID,
@@ -183,22 +184,17 @@ func (runtime *serverVNetRuntime) offerPeer(sourceID string, targetID string) {
 	runtime.storePeerPairLocked(key, pair)
 
 	expires := pair.expiresAt.UnixMilli()
-	secretText := base64.RawURLEncoding.EncodeToString(secret)
-	sourceNode, _ := config.VNetNode(configuration, sourceID)
-	targetNode, _ := config.VNetNode(configuration, targetID)
 	sourceOffer := protocol.VNetPeerOffer{
-		PeerGeneration: generation, PeerClientID: targetID, PeerVirtualIP: targetNode.IP,
-		PeerFingerprint: target.peerFingerprint, PairTicket: secretText,
+		PeerGeneration: generation, PeerClientID: targetID, PeerVirtualIP: targetPolicy.ip,
+		PeerFingerprint: target.peerFingerprint, PairTicket: pairTicket,
 		Role: protocol.VNetPeerRoleClient, Candidates: append([]protocol.VNetPeerCandidate(nil), target.peerCandidates...),
-		InboundTCP: peerPortRanges(sourceNode.Ports.TCP.PortRanges),
-		InboundUDP: peerPortRanges(sourceNode.Ports.UDP.PortRanges), ExpiresAtUnixMS: expires,
+		InboundTCP: sourcePolicy.tcp, InboundUDP: sourcePolicy.udp, ExpiresAtUnixMS: expires,
 	}
 	targetOffer := protocol.VNetPeerOffer{
-		PeerGeneration: generation, PeerClientID: sourceID, PeerVirtualIP: sourceNode.IP,
-		PeerFingerprint: source.peerFingerprint, PairTicket: secretText,
+		PeerGeneration: generation, PeerClientID: sourceID, PeerVirtualIP: sourcePolicy.ip,
+		PeerFingerprint: source.peerFingerprint, PairTicket: pairTicket,
 		Role: protocol.VNetPeerRoleServer, Candidates: append([]protocol.VNetPeerCandidate(nil), source.peerCandidates...),
-		InboundTCP: peerPortRanges(targetNode.Ports.TCP.PortRanges),
-		InboundUDP: peerPortRanges(targetNode.Ports.UDP.PortRanges), ExpiresAtUnixMS: expires,
+		InboundTCP: targetPolicy.tcp, InboundUDP: targetPolicy.udp, ExpiresAtUnixMS: expires,
 	}
 	sourceQueued := source.peerNotifier.enqueue(protocol.MessageVNetPeerOffer, sourceOffer)
 	targetQueued := target.peerNotifier.enqueue(protocol.MessageVNetPeerOffer, targetOffer)
@@ -233,10 +229,29 @@ func (runtime *serverVNetRuntime) hasCurrentPoolLocked(clientID string) bool {
 	return exists && !session.suspended && pool.MatchesSession(session.sessionID, session.poolGeneration)
 }
 
+// Offers share immutable ranges from one configuration generation. Nodes
+// whose full policy cannot fit the direct-path budget stay on the relay.
+type peerPolicy struct {
+	ip       string
+	tcp, udp []protocol.VNetPeerPortRange
+}
+
+func indexPeerPolicies(configuration config.VirtualNetworkConfig) map[string]peerPolicy {
+	policies := make(map[string]peerPolicy, len(configuration.Nodes))
+	for _, node := range configuration.Nodes {
+		tcp, udp := node.Ports.TCP.PortRanges, node.Ports.UDP.PortRanges
+		if len(tcp) > protocol.VNetMaximumPeerPortRanges || len(udp) > protocol.VNetMaximumPeerPortRanges {
+			continue
+		}
+		policies[node.ClientID] = peerPolicy{ip: node.IP, tcp: peerPortRanges(tcp), udp: peerPortRanges(udp)}
+	}
+	return policies
+}
+
 func peerPortRanges(ranges []config.PortRange) []protocol.VNetPeerPortRange {
 	result := make([]protocol.VNetPeerPortRange, len(ranges))
 	for index, portRange := range ranges {
-		result[index] = protocol.VNetPeerPortRange{Start: portRange.Start, End: portRange.End}
+		result[index] = protocol.VNetPeerPortRange(portRange)
 	}
 	return result
 }
@@ -253,7 +268,7 @@ func (runtime *serverVNetRuntime) peerStatus(clientID string, sessionID string, 
 	switch status.State {
 	case protocol.VNetPeerStateFailed, protocol.VNetPeerStateClosed:
 		runtime.mutex.Unlock()
-		runtime.failPeerPair(clientID, status.PeerClientID, status.PeerGeneration, status.Code)
+		runtime.failPeerPair(clientID, status.PeerClientID, status.PeerGeneration, "peer_unavailable")
 		return nil
 	case protocol.VNetPeerStateReady:
 	default:
@@ -314,9 +329,7 @@ func (runtime *serverVNetRuntime) updatePeerFlow(
 	if sourceError != nil || destinationError != nil {
 		return packetdata.ErrInvalidPacket
 	}
-	configuration := runtime.configuration
-	target, configured := config.VNetNode(configuration, request.PeerClientID)
-	if !configured || target.IP != request.DestinationIP {
+	if runtime.peerPolicies[request.PeerClientID].ip != request.DestinationIP {
 		return vnet.ErrTargetUnavailable
 	}
 	flow := packetdata.Flow{

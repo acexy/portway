@@ -223,7 +223,13 @@ func TestConcurrentQueueBudgetAndReload(t *testing.T) {
 		}
 	}
 	for _, lease := range leases {
+		workers.Go(lease.Activate)
 		workers.Go(lease.Close)
+		workers.Go(func() {
+			if stats := limiter.SnapshotStats(); stats.PendingAssociations > stats.Associations {
+				t.Errorf("inconsistent pending count: %+v", stats)
+			}
+		})
 	}
 	workers.Wait()
 	if got := limiter.SnapshotStats(); got != (Stats{}) {

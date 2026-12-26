@@ -81,7 +81,7 @@ func prepareWindowsNetwork(ctx context.Context, spec NetworkSpec, dllPath string
 		}
 		return nil, err
 	}
-	device, err := createWindowsDeviceWithLock(dllPath, networkLock)
+	device, err := createWindowsDevice(dllPath, networkLock)
 	if err != nil {
 		return nil, err
 	}
@@ -473,7 +473,6 @@ func repairPlatformNetwork(spec NetworkSpec) (Device, error) {
 func platformRootGroup() string              { return "" }
 func manualNetworkManagementSupported() bool { return false }
 func networkUninstallSupported() bool        { return true }
-func runtimeHelperSupported() bool           { return false }
 func platformSupported() bool                { return true }
 func runtimeReprepareSupported() bool        { return windowsProcessElevated() }
 func runPlatformHelper(arguments []string) (bool, error) {

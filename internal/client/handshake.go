@@ -201,6 +201,9 @@ func (s *Service) exchangeHello(connection net.Conn, resumeSessionID string) (pr
 		return protocol.ServerHello{}, fmt.Errorf("%w: %w", transport.ErrProtocol, err)
 	}
 	for _, capability := range serverHello.Capabilities {
+		if capability == protocol.CapabilityVNetIPv4 && serverHello.ManagementMode != protocol.ManagementModeManaged {
+			return protocol.ServerHello{}, fmt.Errorf("%w: VNet requires a managed session", transport.ErrProtocol)
+		}
 		if !coll.SliceContains(capabilities, capability) {
 			return protocol.ServerHello{}, fmt.Errorf("%w: server selected an unadvertised capability", transport.ErrProtocol)
 		}

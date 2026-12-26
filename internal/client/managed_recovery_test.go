@@ -31,6 +31,35 @@ func (t recoveryTransport) Connect(context.Context) (transport.ClientSession, er
 	return t.session, nil
 }
 
+func exchangeRecoveryHello(peer net.Conn, mode protocol.ManagementMode, resumeID string) error {
+	if err := peer.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		return err
+	}
+	identity := protocol.ServerIdentification{Product: protocol.ProductServer, Version: "test"}
+	if err := protocol.WriteControl(peer, protocol.MessageServerIdentification, identity); err != nil {
+		return err
+	}
+	if message, err := protocol.ReadControl(peer); err != nil || message.Type != protocol.MessageClientIdentification {
+		return errors.New("expected client identification")
+	}
+	envelope, err := protocol.ReadControl(peer)
+	if err != nil || envelope.Type != protocol.MessageClientHello {
+		return errors.New("expected client hello")
+	}
+	var hello protocol.ClientHello
+	if err := protocol.DecodePayload(envelope, &hello); err != nil {
+		return err
+	}
+	if hello.ResumeSessionID != resumeID {
+		return errors.New("unexpected recovery ID")
+	}
+	return protocol.WriteControl(peer, protocol.MessageServerHello, protocol.ServerHello{
+		ClientID: "client", SessionID: "new-session", ManagementMode: mode, Resumed: resumeID != "",
+		Capabilities:     []protocol.Capability{protocol.CapabilityJSONControl, protocol.CapabilityTCP, protocol.CapabilityTCPForward},
+		ServerTimeUnixMS: time.Now().UnixMilli(),
+	})
+}
+
 func TestManagedInitializationFailureRetainsNewResumeID(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -45,7 +74,6 @@ func TestManagedInitializationFailureRetainsNewResumeID(t *testing.T) {
 	}
 	clientSide, serverSide := net.Pipe()
 	defer clientSide.Close()
-	defer serverSide.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	configuration := config.DefaultClient()
@@ -55,32 +83,15 @@ func TestManagedInitializationFailureRetainsNewResumeID(t *testing.T) {
 	service.identification = protocol.ClientIdentification{Product: protocol.ProductClient, Version: "test", OS: protocol.OperatingSystemLinux, Arch: protocol.ArchitectureAMD64, Hostname: "test"}
 	serverDone := make(chan error, 1)
 	go func() {
-		serverSide.SetDeadline(time.Now().Add(5 * time.Second))
+		defer serverSide.Close()
 		send := func() error {
-			if err := protocol.WriteControl(serverSide, protocol.MessageServerIdentification, protocol.ServerIdentification{Product: protocol.ProductServer, Version: "test"}); err != nil {
-				return err
-			}
-			if _, err := protocol.ReadControl(serverSide); err != nil {
-				return err
-			}
-			envelope, err := protocol.ReadControl(serverSide)
-			if err != nil {
-				return err
-			}
-			var hello protocol.ClientHello
-			if err := protocol.DecodePayload(envelope, &hello); err != nil {
-				return err
-			}
-			if hello.ResumeSessionID != "old-session" {
-				return errors.New("missing recovery ID")
-			}
-			if err := protocol.WriteControl(serverSide, protocol.MessageServerHello, protocol.ServerHello{ClientID: "client", SessionID: "new-session", ManagementMode: protocol.ManagementModeManaged, Resumed: true, Capabilities: hello.Capabilities, ServerTimeUnixMS: time.Now().UnixMilli()}); err != nil {
+			if err := exchangeRecoveryHello(serverSide, protocol.ManagementModeManaged, "old-session"); err != nil {
 				return err
 			}
 			if err := protocol.WriteControl(serverSide, protocol.MessageManagedConfigPrepare, protocol.ManagedConfigPrepare{Revision: 1, Digest: digest, Proxies: proxies, Forwards: forwards}); err != nil {
 				return err
 			}
-			envelope, err = protocol.ReadControl(serverSide)
+			envelope, err := protocol.ReadControl(serverSide)
 			if err != nil {
 				return err
 			}
@@ -113,8 +124,7 @@ func TestDeclaredInitializationFailureRetainsResumeIdentity(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				local, peer := net.Pipe()
 				defer local.Close()
-				defer peer.Close()
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 				defer cancel()
 				configuration := config.DefaultClient()
 				configuration.Authentication.ClientID = "client"
@@ -122,43 +132,23 @@ func TestDeclaredInitializationFailureRetainsResumeIdentity(t *testing.T) {
 				service := NewService(logging.New("test"), configuration)
 				service.transport = recoveryTransport{recoveryTransportSession{stream: recoveryControlStream{local}}}
 				service.identification = protocol.ClientIdentification{Product: protocol.ProductClient, Version: "test", OS: protocol.OperatingSystemLinux, Arch: protocol.ArchitectureAMD64, Hostname: "test"}
+				var resumeID, expectedID string
+				if resumed {
+					resumeID, expectedID = "old-session", "new-session"
+				}
 				serverDone := make(chan error, 1)
 				go func() {
 					defer peer.Close()
-					peer.SetDeadline(time.Now().Add(3 * time.Second))
-					if err := protocol.WriteControl(peer, protocol.MessageServerIdentification, protocol.ServerIdentification{Product: protocol.ProductServer, Version: "test"}); err != nil {
-						serverDone <- err
-						return
-					}
-					if _, err := protocol.ReadControl(peer); err != nil {
+					if err := exchangeRecoveryHello(peer, mode, resumeID); err != nil {
 						serverDone <- err
 						return
 					}
 					envelope, err := protocol.ReadControl(peer)
-					if err != nil {
-						serverDone <- err
-						return
-					}
-					var hello protocol.ClientHello
-					if err := protocol.DecodePayload(envelope, &hello); err != nil {
-						serverDone <- err
-						return
-					}
-					if err := protocol.WriteControl(peer, protocol.MessageServerHello, protocol.ServerHello{ClientID: "client", SessionID: "new-session", ManagementMode: mode, Resumed: resumed, Capabilities: hello.Capabilities, ServerTimeUnixMS: time.Now().UnixMilli()}); err != nil {
-						serverDone <- err
-						return
-					}
-					envelope, err = protocol.ReadControl(peer)
 					if err == nil && envelope.Type != protocol.MessageSyncConfiguration {
 						err = errors.New("expected configuration synchronization")
 					}
 					serverDone <- err
 				}()
-				resumeID := ""
-				expectedID := ""
-				if resumed {
-					resumeID, expectedID = "old-session", "new-session"
-				}
 				id, established, stable, err := service.runControlSession(ctx, resumeID, time.Time{})
 				if err == nil || transport.IsPermanent(err) || established || stable || id != expectedID {
 					t.Fatalf("unexpected failed initialization: id=%q established=%v stable=%v err=%v", id, established, stable, err)
@@ -228,6 +218,10 @@ func TestHelloRejectsInvalidNegotiation(t *testing.T) {
 		}},
 		{"peer without VNet", "", func(hello *protocol.ServerHello) {
 			hello.Capabilities = append(hello.Capabilities, protocol.CapabilityVNetP2PQUIC)
+		}},
+		{"unmanaged VNet", "", func(hello *protocol.ServerHello) {
+			hello.ManagementMode = protocol.ManagementModeGoverned
+			hello.Capabilities = append(hello.Capabilities, protocol.CapabilityVNetIPv4)
 		}},
 	} {
 		hello := protocol.ServerHello{

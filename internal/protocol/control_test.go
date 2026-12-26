@@ -98,6 +98,8 @@ func TestDecodePayloadBoundsControlArrays(t *testing.T) {
 		{&ManagedConfigPrepare{}, "forwards", limits.HardMaxBindingsPerClient},
 		{&ManagedConfigActivate{}, "forwards", limits.HardMaxBindingsPerClient},
 		{&VNetPeerOffer{}, "candidates", VNetMaximumPeerCandidates},
+		{&VNetPeerOffer{}, "inbound_tcp", VNetMaximumPeerPortRanges},
+		{&VNetPeerOffer{}, "inbound_udp", VNetMaximumPeerPortRanges},
 	} {
 		// Empty elements isolate the decoder's count limit from semantic validation.
 		decode := func(count int) error {

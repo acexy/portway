@@ -46,6 +46,9 @@ func TestPeerSignalAuthentication(t *testing.T) {
 	if err := VerifyPeerSignal(encoded, secret); err != nil {
 		t.Fatalf("verify signal: %v", err)
 	}
+	if _, err := EncodePeerSignal(signal, secret[:16]); err == nil {
+		t.Fatal("accepted a short peer ticket")
+	}
 	encoded[len(encoded)-1] ^= 1
 	if err := VerifyPeerSignal(encoded, secret); err == nil {
 		t.Fatal("tampered signal was accepted")

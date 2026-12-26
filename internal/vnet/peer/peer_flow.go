@@ -4,9 +4,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/netip"
+	"sort"
 	"time"
 
-	"github.com/acexy/golang-toolkit/util/coll"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet/internal/flowcontrol"
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
@@ -170,14 +170,27 @@ func (route *peerFlowRoute) extend(flow packetdata.Flow, now time.Time) {
 	}
 }
 
+func validPeerPorts(ranges []protocol.VNetPeerPortRange) bool {
+	if len(ranges) > protocol.VNetMaximumPeerPortRanges {
+		return false
+	}
+	var previousEnd uint16
+	for _, interval := range ranges {
+		if interval.Start <= previousEnd || interval.End < interval.Start {
+			return false
+		}
+		previousEnd = interval.End
+	}
+	return true
+}
+
 func peerPortAllowed(offer protocol.VNetPeerOffer, networkProtocol uint8, port uint16) bool {
 	ranges := offer.InboundUDP
 	if networkProtocol == packetdata.ProtocolTCP {
 		ranges = offer.InboundTCP
 	}
-	return coll.SliceContainsBy(ranges, func(portRange protocol.VNetPeerPortRange) bool {
-		return port >= portRange.Start && port <= portRange.End
-	})
+	index := sort.Search(len(ranges), func(i int) bool { return ranges[i].End >= port })
+	return index < len(ranges) && port >= ranges[index].Start
 }
 
 func peerFlowKey(flow packetdata.Flow) (packetdata.Key, bool) {

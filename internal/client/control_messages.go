@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/acexy/golang-toolkit/util/coll"
+
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/protocol"
@@ -146,7 +148,17 @@ func (session *controlSession) handleVNet(envelope protocol.Envelope) error {
 	}
 	switch envelope.Type {
 	case protocol.MessageVNetAssignment:
-		return handlePayload(envelope, manager.applyAssignment)
+		return handlePayload(envelope, func(assignment protocol.VNetAssignment) error {
+			if assignment.NetworkMode == protocol.VNetNetworkModeLoopback &&
+				!coll.SliceContains(session.hello.Capabilities, protocol.CapabilityVNetLoopback) {
+				return fmt.Errorf("%w: unnegotiated VNet loopback", transport.ErrProtocol)
+			}
+			if assignment.PeerRegistrationTicket != "" && (!session.peerNegotiated ||
+				assignment.State != protocol.VNetStateEnabled || !authentication.ValidTicket(assignment.PeerRegistrationTicket)) {
+				return fmt.Errorf("%w: invalid VNet peer registration", transport.ErrProtocol)
+			}
+			return manager.applyAssignment(assignment)
+		})
 	case protocol.MessageVNetActivate:
 		return handlePayload(envelope, manager.activate)
 	case protocol.MessageOpenVNetChannel:
@@ -163,22 +175,34 @@ func (session *controlSession) handleVNet(envelope protocol.Envelope) error {
 	if !session.peerNegotiated {
 		return fmt.Errorf("%w: unexpected VNet peer message %s", transport.ErrProtocol, envelope.Type)
 	}
-	var err error
+	validPeer := func(generation uint64, id string) bool {
+		return generation != 0 && id != session.hello.ClientID && config.ValidateClientID(id) == nil
+	}
 	switch envelope.Type {
 	case protocol.MessageVNetPeerOffer:
-		err = handlePayload(envelope, func(offer protocol.VNetPeerOffer) error {
+		return handlePayload(envelope, func(offer protocol.VNetPeerOffer) error {
+			if !validPeer(offer.PeerGeneration, offer.PeerClientID) {
+				return fmt.Errorf("%w: invalid VNet peer identity", transport.ErrProtocol)
+			}
 			offer.ExpiresAtUnixMS = session.localExpiry(offer.ExpiresAtUnixMS, 15*time.Second)
 			return manager.peerOffer(offer)
 		})
 	case protocol.MessageVNetPeerActivate:
-		err = handlePayload(envelope, manager.peerActivate)
+		return handlePayload(envelope, func(activation protocol.VNetPeerActivate) error {
+			if !validPeer(activation.PeerGeneration, activation.PeerClientID) {
+				return fmt.Errorf("%w: invalid VNet peer activation", transport.ErrProtocol)
+			}
+			return manager.peerActivate(activation)
+		})
 	case protocol.MessageVNetPeerRevoke:
-		return handlePayload(envelope, func(message protocol.VNetPeerRevoke) error { manager.peerRevoke(message); return nil })
+		return handlePayload(envelope, func(message protocol.VNetPeerRevoke) error {
+			if !validPeer(message.PeerGeneration, message.PeerClientID) || !protocol.ValidErrorDetail(message.Reason, "") {
+				return fmt.Errorf("%w: invalid VNet peer revocation", transport.ErrProtocol)
+			}
+			manager.peerRevoke(message)
+			return nil
+		})
 	default:
 		return fmt.Errorf("%w: unsupported VNet message %s", transport.ErrProtocol, envelope.Type)
 	}
-	if err != nil {
-		return fmt.Errorf("%w: %w", transport.ErrProtocol, err)
-	}
-	return nil
 }

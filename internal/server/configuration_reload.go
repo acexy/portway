@@ -44,7 +44,7 @@ func (s *Service) watchConfiguration(ctx context.Context) {
 		}
 		candidate, err := config.LoadServer(sourcePath)
 		if err == nil {
-			err = s.applyConfigurationCandidateContext(ctx, candidate)
+			err = s.applyConfigurationCandidate(ctx, candidate)
 		}
 		if err != nil {
 			if err.Error() != lastError {
@@ -92,11 +92,7 @@ func (s *Service) watchHTTPSCertificate(ctx context.Context) {
 	}
 }
 
-func (s *Service) applyConfigurationCandidate(candidate config.ServerConfig) error {
-	return s.applyConfigurationCandidateContext(context.Background(), candidate)
-}
-
-func (s *Service) applyConfigurationCandidateContext(
+func (s *Service) applyConfigurationCandidate(
 	ctx context.Context,
 	candidate config.ServerConfig,
 ) error {

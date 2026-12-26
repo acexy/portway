@@ -3,7 +3,6 @@ package peer
 import (
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 
 	quicgo "github.com/quic-go/quic-go"
 
+	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet/internal/flowcontrol"
@@ -219,8 +219,8 @@ func (endpoint *PeerEndpoint) Register(serverAddress string, ticket string) erro
 	endpoint.waitGroup.Add(1)
 	endpoint.mutex.Unlock()
 	defer endpoint.waitGroup.Done()
-	secret, err := base64.RawURLEncoding.DecodeString(ticket)
-	if err != nil || len(secret) < 16 {
+	secret, valid := authentication.DecodeTicket(ticket)
+	if !valid {
 		return errors.New("invalid VNet P2P registration ticket")
 	}
 	address, err := netip.ParseAddrPort(serverAddress)
@@ -231,7 +231,7 @@ func (endpoint *PeerEndpoint) Register(serverAddress string, ticket string) erro
 	message, err := EncodePeerSignal(PeerSignal{
 		Kind: PeerSignalRegister, ClientID: endpoint.clientID, SessionID: endpoint.sessionID,
 		Fingerprint: endpoint.fingerprint, HostCandidates: endpoint.HostCandidates(),
-	}, secret)
+	}, secret[:])
 	if err != nil {
 		return err
 	}
@@ -248,21 +248,27 @@ func (endpoint *PeerEndpoint) ApplyOffer(offer protocol.VNetPeerOffer) error {
 	if err := endpoint.context.Err(); err != nil {
 		return err
 	}
-	secret, err := base64.RawURLEncoding.DecodeString(offer.PairTicket)
+	secret, valid := authentication.DecodeTicket(offer.PairTicket)
 	peerIP, ipError := netip.ParseAddr(offer.PeerVirtualIP)
-	if err != nil || len(secret) < 16 || ipError != nil || !peerIP.Is4() ||
+	if !valid || !ValidFingerprint(offer.PeerFingerprint) || ipError != nil || !peerIP.Is4() || peerIP == endpoint.virtualIP ||
+		!validPeerPorts(offer.InboundTCP) || !validPeerPorts(offer.InboundUDP) ||
 		offer.PeerGeneration == 0 || offer.PeerClientID == "" || offer.PeerClientID == endpoint.clientID ||
 		(offer.Role != protocol.VNetPeerRoleClient && offer.Role != protocol.VNetPeerRoleServer) ||
 		offer.ExpiresAtUnixMS <= time.Now().UnixMilli() || len(offer.Candidates) > protocol.VNetMaximumPeerCandidates {
 		return errors.New("invalid VNet peer offer")
 	}
 	for _, candidate := range offer.Candidates {
+		address, err := netip.ParseAddrPort(candidate.Address)
+		if err != nil || !address.Addr().Is4() || address.Port() == 0 {
+			return errors.New("invalid VNet peer candidate address")
+		}
 		if candidate.Type != protocol.VNetPeerCandidateHost &&
 			candidate.Type != protocol.VNetPeerCandidateServerReflexive {
 			return errors.New("invalid VNet peer candidate type")
 		}
 	}
-	state := &peerOfferState{offer: offer, secret: secret, failedCandidates: make(map[string]bool), probeAttempts: make(map[string]int)}
+	offer.PairTicket = ""
+	state := &peerOfferState{offer: offer, secret: secret[:], failedCandidates: make(map[string]bool), probeAttempts: make(map[string]int)}
 	endpoint.mutex.Lock()
 	if err := endpoint.context.Err(); err != nil {
 		endpoint.mutex.Unlock()
