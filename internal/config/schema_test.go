@@ -232,6 +232,11 @@ permissions:
 // Exercise the annotated examples too. The default full templates deliberately
 // leave optional listeners, grants, mirror groups and declarations commented.
 func TestAnnotatedTemplateExamples(t *testing.T) {
+	t.Run("LF", func(t *testing.T) { testAnnotatedTemplates(t, "\n") })
+	t.Run("CRLF", func(t *testing.T) { testAnnotatedTemplates(t, "\r\n") })
+}
+
+func testAnnotatedTemplates(t *testing.T, lineEnding string) {
 	example := regexp.MustCompile(`(?m)^([ ]*)# ([ ]*(?:[a-z][a-z0-9_]*:|- )[^\n]*)$`)
 	read := func(language, name string) string {
 		t.Helper()
@@ -239,9 +244,11 @@ func TestAnnotatedTemplateExamples(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return example.ReplaceAllString(string(data), "$1$2")
+		// Exercise both checkout formats regardless of the local Git settings.
+		text := strings.ReplaceAll(string(data), "\r\n", "\n")
+		return example.ReplaceAllString(strings.ReplaceAll(text, "\n", lineEnding), "$1$2")
 	}
-	expanded := func(name string) string {
+	expanded := func(name string) (string, map[string]any) {
 		t.Helper()
 		en, zh := read("", name), read("zh", name)
 		var english, chinese map[string]any
@@ -254,7 +261,7 @@ func TestAnnotatedTemplateExamples(t *testing.T) {
 		if !reflect.DeepEqual(english, chinese) {
 			t.Fatalf("different template fields or values in %s", name)
 		}
-		return en
+		return en, english
 	}
 	random := func() string {
 		t.Helper()
@@ -270,9 +277,10 @@ func TestAnnotatedTemplateExamples(t *testing.T) {
 			t.Fatal(err)
 		}
 		name := filepath.Join(mode, mode+"-client.yaml")
-		writeTestConfiguration(t, filepath.Join(root, name), strings.ReplaceAll(expanded(name), "YOUR_"+strings.ToUpper(mode)+"_TOKEN", random()))
+		record, _ := expanded(name)
+		writeTestConfiguration(t, filepath.Join(root, name), strings.ReplaceAll(record, "YOUR_"+strings.ToUpper(mode)+"_TOKEN", random()))
 	}
-	server := expanded("server.yaml")
+	server, document := expanded("server.yaml")
 	decoded := DefaultServer()
 	if err := decodeYAML("server.yaml", []byte(server), &decoded); err != nil {
 		t.Fatal(err)
@@ -280,13 +288,19 @@ func TestAnnotatedTemplateExamples(t *testing.T) {
 	if len(decoded.Proxies.Mirror.Governed) != 1 || len(decoded.Proxies.Mirror.Managed) != 1 {
 		t.Fatal("missing mirror examples")
 	}
-	// Mirror members belong to separate example identities.
-	begin, end := strings.Index(server, "  mirror:\n"), strings.Index(server, "\n  http:\n")
-	if begin < 0 || end <= begin {
-		t.Fatal("missing example sections")
+	// Mirror members use separate identities. Exclude only that key from the
+	// cross-file check, regardless of section order or checkout line endings.
+	proxies, ok := document["proxies"].(map[string]any)
+	if !ok {
+		t.Fatal("expected a proxies mapping in the server template")
+	}
+	delete(proxies, "mirror")
+	withoutMirrors, err := yaml.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
 	}
 	path := filepath.Join(root, "server.yaml")
-	writeTestConfiguration(t, path, server[:begin]+server[end:])
+	writeTestConfiguration(t, path, string(withoutMirrors))
 	loaded, err := LoadServer(path)
 	if err != nil {
 		t.Fatal(err)
@@ -305,7 +319,8 @@ func TestAnnotatedTemplateExamples(t *testing.T) {
 		t.Errorf("template UDP Forward limits differ from defaults: %+v", loaded.Forwards.UDP)
 	}
 	clientPath := filepath.Join(root, "client.yaml")
-	writeTestConfiguration(t, clientPath, strings.ReplaceAll(expanded("client.yaml"), "PORTWAY_TOKEN_REQUIRED", random()))
+	clientTemplate, _ := expanded("client.yaml")
+	writeTestConfiguration(t, clientPath, strings.ReplaceAll(clientTemplate, "PORTWAY_TOKEN_REQUIRED", random()))
 	client, err := LoadClient(clientPath)
 	if err != nil {
 		t.Fatal(err)
