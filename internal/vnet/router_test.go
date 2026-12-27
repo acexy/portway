@@ -295,17 +295,13 @@ func testVNetConfiguration() config.VirtualNetworkConfig {
 		CIDR:           "172.20.0.0/16",
 		ServerIP:       "172.20.0.1",
 		PacketChannels: 4,
-		ServerPorts: config.VNetPortPermissions{TCP: config.ForwardPortPermission{
-			PortRanges: []config.PortRange{{Start: 22, End: 22}},
-		}},
+		ServerPorts:    config.VNetPortPermissions{TCP: config.PortList{{Start: 22, End: 22}}},
 		Nodes: []config.VNetNodeConfig{
 			{ClientID: "client-a", IP: "172.20.0.2"},
 			{
 				ClientID: "client-b",
 				IP:       "172.20.0.3",
-				Ports: config.VNetPortPermissions{TCP: config.ForwardPortPermission{
-					PortRanges: []config.PortRange{{Start: 8080, End: 8080}},
-				}},
+				Ports:    config.VNetPortPermissions{TCP: config.PortList{{Start: 8080, End: 8080}}},
 			},
 		},
 	}

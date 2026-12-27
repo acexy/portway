@@ -19,11 +19,9 @@ forwards:
   udp:
     association_idle_timeout: 30s
   rules:
-    - ip_range: 127.0.0.1/32
+    - cidr: 127.0.0.1/32
       udp:
-        port_ranges:
-          - start: 53
-            end: 53
+        - 53
 `)
 	configuration, err := LoadServer(path)
 	if err != nil {
@@ -38,16 +36,14 @@ forwards:
 func TestForwardRulesRequireStrictFieldsAndNonemptyProtocols(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.yaml")
 	for _, extra := range []string{
-		"  enabld: true", "  udp:\n    max_datagram_szie: 1234",
-		"      tcpx: true", "      tcp: {}", "      tcp:\n        port_ranges: []",
+		"  enabld: true", "  udp:\n    max_datagram_byets: 1234",
+		"      tcpx: true", "      tcp: {}", "      tcp: []",
 	} {
 		writeTestConfiguration(t, path, `forwards:
   rules:
-    - ip_range: 127.0.0.1/32
+    - cidr: 127.0.0.1/32
       udp:
-        port_ranges:
-          - start: 53
-            end: 53
+        - 53
 `+extra+"\n")
 		if _, err := LoadServer(path); err == nil {
 			t.Fatalf("accepted invalid field %q", extra)
@@ -56,12 +52,12 @@ func TestForwardRulesRequireStrictFieldsAndNonemptyProtocols(t *testing.T) {
 }
 
 func testForwardRule(cidr string, forwardType protocol.ForwardType, start uint16, end uint16) ForwardIPRule {
-	rule := ForwardIPRule{IPRange: cidr}
+	rule := ForwardIPRule{CIDR: cidr}
 	portRange := []PortRange{{Start: start, End: end}}
 	if forwardType == protocol.ForwardTypeTCP {
-		rule.TCP.PortRanges = portRange
+		rule.TCP = portRange
 	} else {
-		rule.UDP.PortRanges = portRange
+		rule.UDP = portRange
 	}
 	return rule
 }
@@ -140,11 +136,11 @@ func TestForwardRulesRequireConcreteUnicastTargets(t *testing.T) {
 	}
 }
 
-func TestLoadServerRequiresRulesWhenDisabledForwardSectionIsPresent(t *testing.T) {
+func TestLoadServerAllowsDisabledForwardsWithoutRules(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "server.yaml")
 	writeTestConfiguration(t, path, "forwards:\n  enabled: false\n")
-	if _, err := LoadServer(path); err == nil || !strings.Contains(err.Error(), "forwards.rules") {
-		t.Fatalf("disabled configured Forward without rules was accepted: %v", err)
+	if _, err := LoadServer(path); err != nil {
+		t.Fatalf("disabled Forward without rules: %v", err)
 	}
 }
 
@@ -165,24 +161,20 @@ authentication:
 permissions:
   forwards:
     rules:
-      - ip_range: 10.20.0.0/16
+      - cidr: 10.20.0.0/16
         tcp:
-          port_ranges:
-            - start: 5432
-              end: 5432
+          - 5432
 `)
 	writeTestConfiguration(t, filepath.Join(managedDirectory, "client.yaml"), `
 authentication:
   client_id: managed-client
   token: managed-forward-token-with-more-than-thirty-two-characters
-permissions:
+restrictions:
   forwards:
     rules:
-      - ip_range: 10.30.0.0/16
+      - cidr: 10.30.0.0/16
         udp:
-          port_ranges:
-            - start: 53
-              end: 53
+          - 53
 configuration:
   revision: 1
   proxies: []
@@ -201,18 +193,14 @@ configuration:
 forwards:
   enabled: true
   rules:
-    - ip_range: 10.0.0.0/8
+    - cidr: 10.0.0.0/8
       tcp:
-        port_ranges:
-          - start: 5000
-            end: 5999
+        - "5000-5999"
       udp:
-        port_ranges:
-          - start: 53
-            end: 53
+        - 53
 authentication:
-  governed_clients_path: governed
-  managed_clients_path: managed
+  governed_clients_dir: governed
+  managed_clients_dir: managed
 `)
 	configuration, err := LoadServer(serverPath)
 	if err != nil {
@@ -236,24 +224,20 @@ authentication:
 permissions:
   forwards:
     rules:
-      - ip_range: 10.20.0.0/16
+      - cidr: 10.20.0.0/16
         tcp:
-          port_ranges:
-            - start: 4900
-              end: 5100
+          - "4900-5100"
 `)
 	serverPath := filepath.Join(directory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 forwards:
   enabled: true
   rules:
-    - ip_range: 10.0.0.0/8
+    - cidr: 10.0.0.0/8
       tcp:
-        port_ranges:
-          - start: 5000
-            end: 5999
+        - "5000-5999"
 authentication:
-  governed_clients_path: governed
+  governed_clients_dir: governed
 `)
 	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "not a subset") {
@@ -289,13 +273,11 @@ configuration:
 forwards:
   enabled: true
   rules:
-    - ip_range: 10.0.0.0/8
+    - cidr: 10.0.0.0/8
       tcp:
-        port_ranges:
-          - start: 22
-            end: 22
+        - 22
 authentication:
-  managed_clients_path: managed
+  managed_clients_dir: managed
 `)
 	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "target is not allowed") {
@@ -306,11 +288,10 @@ authentication:
 func TestDisabledForwardKeepsGovernedAndManagedConfigurationDormant(t *testing.T) {
 	configuration := DefaultServer()
 	configuration.Forwards = ForwardServerConfig{
-		Configured: true,
-		Enabled:    false,
+		Enabled: false,
 		Rules: []ForwardIPRule{{
-			IPRange: "127.0.0.1/32",
-			TCP:     ForwardPortPermission{PortRanges: []PortRange{{Start: 5432, End: 5432}}},
+			CIDR: "127.0.0.1/32",
+			TCP:  PortList{{Start: 5432, End: 5432}},
 		}},
 	}
 	configuration.GovernedClients = map[string]GovernedClientConfig{
@@ -345,7 +326,7 @@ func TestForwardRuleIndexBoundaries(t *testing.T) {
 		testForwardRule("10.1.0.0/16", protocol.ForwardTypeTCP, 22, 23),
 		testForwardRule("10.0.0.0/16", protocol.ForwardTypeTCP, 80, 80),
 	}
-	rules[1].TCP.PortRanges = append(rules[1].TCP.PortRanges, PortRange{Start: 443, End: 444})
+	rules[1].TCP = append(rules[1].TCP, PortRange{Start: 443, End: 444})
 	index := IndexForwardRules(rules)
 	for _, tt := range []struct {
 		ip      string
@@ -365,7 +346,7 @@ func TestForwardRuleIndexBoundaries(t *testing.T) {
 			t.Fatalf("unexpected authorization: %+v", tt)
 		}
 	}
-	if rules[0].IPRange != "2001:db8::/32" {
+	if rules[0].CIDR != "2001:db8::/32" {
 		t.Fatal("index changed source order")
 	}
 }

@@ -81,7 +81,9 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 ```
 
 Create `client.yaml` on the client:

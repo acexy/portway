@@ -77,14 +77,14 @@ func TestReverseProxyReturnsGatewayTimeoutForUpstreamTimeout(t *testing.T) {
 
 func TestNoBodyDoesNotLimitSlowResponse(t *testing.T) {
 	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
-	configuration.RequestBodyTimeout = 10 * time.Millisecond
+	configuration.Timeouts.RequestBodyTimeout = 10 * time.Millisecond
 	binding, cleanup := newTestBinding(t, configuration)
 	defer cleanup()
 	binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {
 		select {
 		case <-request.Context().Done():
 			return nil, request.Context().Err()
-		case <-time.After(3 * configuration.RequestBodyTimeout):
+		case <-time.After(3 * configuration.Timeouts.RequestBodyTimeout):
 		}
 		return &stdhttp.Response{
 			StatusCode: stdhttp.StatusOK, Header: make(stdhttp.Header),
@@ -117,7 +117,7 @@ func TestReverseProxyReturnsServiceUnavailableForBackendCapacity(t *testing.T) {
 
 func TestReverseProxyRejectsOversizedRequestBody(t *testing.T) {
 	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
-	configuration.MaxRequestBodyBytes = 4
+	configuration.Limits.MaxRequestBodyBytes = 4
 	binding, cleanup := newTestBinding(t, configuration)
 	defer cleanup()
 	binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {
@@ -165,8 +165,8 @@ func TestStalledUploadReturnsHTTPError(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
-			configuration.RequestBodyTimeout = test.timeout
-			configuration.MaxRequestBodyBytes = test.maxSize
+			configuration.Timeouts.RequestBodyTimeout = test.timeout
+			configuration.Limits.MaxRequestBodyBytes = test.maxSize
 			binding, cleanup := newTestBinding(t, configuration)
 			defer cleanup()
 			binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {
@@ -194,7 +194,7 @@ func TestStalledUploadReturnsHTTPError(t *testing.T) {
 
 func TestReverseProxyTimesOutRequestBody(t *testing.T) {
 	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
-	configuration.RequestBodyTimeout = 20 * time.Millisecond
+	configuration.Timeouts.RequestBodyTimeout = 20 * time.Millisecond
 	binding, cleanup := newTestBinding(t, configuration)
 	defer cleanup()
 	binding.proxy.Transport = roundTripFunc(func(request *stdhttp.Request) (*stdhttp.Response, error) {

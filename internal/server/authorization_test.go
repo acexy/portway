@@ -33,11 +33,9 @@ func TestValidateGovernedProxiesAppliesTypePortAndDomainPermissions(t *testing.T
 					Authentication: config.ClientAuthenticationConfig{ClientID: "customer-a"},
 					Permissions: config.GovernedPermissions{
 						Proxies: config.GovernedProxyPermissions{
-							TCP: &config.ProxyPermission{
-								PortRanges: []config.PortRange{{Start: 20000, End: 20999}},
-							},
+							TCP: config.PortList{{Start: 20000, End: 20999}},
 							HTTP: &config.HTTPPermission{
-								PublicSchemes: []protocol.HTTPPublicScheme{
+								Schemes: []protocol.HTTPPublicScheme{
 									protocol.HTTPPublicSchemeHTTPS,
 								},
 								Domains: []string{"*.customer-a.example.com"},

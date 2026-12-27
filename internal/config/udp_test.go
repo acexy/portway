@@ -7,6 +7,9 @@ func TestDefaultUDPConfigIsValid(t *testing.T) {
 	if configuration.MaxDatagramSize != 8*1024 {
 		t.Fatalf("default UDP datagram size = %d, want %d", configuration.MaxDatagramSize, 8*1024)
 	}
+	if configuration.MaxAssociationsPerSourceIP != 128 {
+		t.Fatalf("default UDP associations per source IP = %d, want 128", configuration.MaxAssociationsPerSourceIP)
+	}
 	if err := validateUDPConfig(configuration); err != nil {
 		t.Fatalf("default UDP configuration is invalid: %v", err)
 	}

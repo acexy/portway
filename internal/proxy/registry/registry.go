@@ -217,7 +217,7 @@ func NewConfigured(
 	if len(sourceFilters) > 0 {
 		sourceFilter = sourceFilters[0]
 	}
-	limiter := proxyhttp.NewConnectionLimiter(httpConfiguration.MaxIdleConnections)
+	limiter := proxyhttp.NewConnectionLimiter(httpConfiguration.Limits.MaxBackendConnections)
 	if broker != nil && (httpEnabled || httpsEnabled) {
 		broker.SetIdleReclaimer(limiter.ReclaimIdle)
 	}

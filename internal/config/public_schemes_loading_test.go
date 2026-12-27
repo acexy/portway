@@ -75,11 +75,11 @@ func TestLoadGovernedStrictHTTPPublicSchemes(t *testing.T) {
 		wantError   string
 	}{
 		{name: "omitted defaults to HTTP", httpFields: "      domains: [app.example.com]\n", wantSchemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}},
-		{name: "empty defaults to HTTP", httpFields: "      public_schemes: []\n      domains: [app.example.com]\n", wantSchemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}},
-		{name: "explicit HTTPS", httpFields: "      public_schemes: [https]\n      domains: [app.example.com]\n", enableHTTPS: true, wantSchemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTPS}},
-		{name: "duplicate scheme", httpFields: "      public_schemes: [https, https]\n      domains: [app.example.com]\n", wantError: "duplicate scheme"},
-		{name: "unknown scheme", httpFields: "      public_schemes: [ftp]\n      domains: [app.example.com]\n", wantError: "must be http or https"},
-		{name: "wrong YAML type", httpFields: "      public_schemes: https\n      domains: [app.example.com]\n", wantError: "cannot unmarshal"},
+		{name: "empty defaults to HTTP", httpFields: "      schemes: []\n      domains: [app.example.com]\n", wantSchemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}},
+		{name: "explicit HTTPS", httpFields: "      schemes: [https]\n      domains: [app.example.com]\n", enableHTTPS: true, wantSchemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTPS}},
+		{name: "duplicate scheme", httpFields: "      schemes: [https, https]\n      domains: [app.example.com]\n", wantError: "duplicate scheme"},
+		{name: "unknown scheme", httpFields: "      schemes: [ftp]\n      domains: [app.example.com]\n", wantError: "must be http or https"},
+		{name: "wrong YAML type", httpFields: "      schemes: https\n      domains: [app.example.com]\n", wantError: "cannot unmarshal"},
 		{name: "duplicate domain", httpFields: "      domains: [app.example.com, app.example.com]\n", wantError: "duplicate domain"},
 	}
 	for _, testCase := range testCases {
@@ -101,9 +101,11 @@ permissions:
 			serverConfiguration := `
 proxies:
   http:
-    listen_address: 127.0.0.1:8080
+    listeners:
+      http:
+        listen_address: 127.0.0.1:8080
 authentication:
-  governed_clients_path: governed
+  governed_clients_dir: governed
 `
 			if testCase.enableHTTPS {
 				certificatePath := filepath.Join(directory, "server.crt")
@@ -113,15 +115,17 @@ authentication:
 				serverConfiguration = fmt.Sprintf(`
 proxies:
   http:
-    listen_address: 127.0.0.1:8080
-  https:
-    listen_address: 127.0.0.1:8443
-    certificates:
-      - domains: [app.example.com]
-        cert_file: %s
-        key_file: %s
+    listeners:
+      http:
+        listen_address: 127.0.0.1:8080
+      https:
+        listen_address: 127.0.0.1:8443
+        certificates:
+          - domains: [app.example.com]
+            cert_file: %s
+            key_file: %s
 authentication:
-  governed_clients_path: governed
+  governed_clients_dir: governed
 `, certificatePath, keyPath)
 			}
 			writeTestConfiguration(t, serverPath, serverConfiguration)
@@ -136,7 +140,7 @@ authentication:
 			if err != nil {
 				t.Fatal(err)
 			}
-			actual := configuration.GovernedClients["governed-client"].Permissions.Proxies.HTTP.PublicSchemes
+			actual := configuration.GovernedClients["governed-client"].Permissions.Proxies.HTTP.Schemes
 			if !equalPublicSchemes(actual, testCase.wantSchemes) {
 				t.Fatalf("public schemes = %v, want %v", actual, testCase.wantSchemes)
 			}
@@ -183,9 +187,11 @@ configuration:
 			writeTestConfiguration(t, serverPath, `
 proxies:
   http:
-    listen_address: 127.0.0.1:8080
+    listeners:
+      http:
+        listen_address: 127.0.0.1:8080
 authentication:
-  managed_clients_path: managed
+  managed_clients_dir: managed
 `)
 
 			configuration, err := LoadServer(serverPath)
@@ -226,12 +232,12 @@ func TestConfiguredPublicSchemesRequireMatchingListeners(t *testing.T) {
 		for _, testCase := range testCases {
 			t.Run(mode+"/"+testCase.name, func(t *testing.T) {
 				configuration := DefaultServer()
-				configuration.Proxies.HTTP.ListenAddress = testCase.httpListener
-				configuration.Proxies.HTTPS.ListenAddress = testCase.httpsListener
+				configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress = testCase.httpListener
+				configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress = testCase.httpsListener
 				if mode == "governed" {
 					configuration.GovernedClients = map[string]GovernedClientConfig{
 						"client": {Permissions: GovernedPermissions{
-							Proxies: GovernedProxyPermissions{HTTP: &HTTPPermission{PublicSchemes: testCase.schemes}},
+							Proxies: GovernedProxyPermissions{HTTP: &HTTPPermission{Schemes: testCase.schemes}},
 						}},
 					}
 				} else {

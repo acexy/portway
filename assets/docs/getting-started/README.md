@@ -41,6 +41,8 @@ portwayd version
 `full` for a fully annotated template. Existing files are never overwritten. Without an explicit
 path, `portway run` reads `client.yaml` and `portwayd run` reads `server.yaml` from the current directory.
 
+Use the same credential on both sides. Before starting, copy the generated client’s `authentication.token` into `authentication.shared.token` on the server. In the full templates, uncomment only the optional examples you need.
+
 Relative paths in YAML start in the directory containing the main configuration file. This applies
 to QUIC certificates, keys and CA files, public HTTPS certificate pairs, authentication directories
 and the IP deny list. If you launch Portway from a different directory, check these paths before
@@ -60,7 +62,9 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 ```
 
 The client publishes local SSH on TCP port `22022` at the server:
@@ -107,16 +111,16 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 
 forwards:
   enabled: true
   rules:
-    - ip_range: 10.20.1.0/24
+    - cidr: 10.20.1.0/24
       tcp:
-        port_ranges:
-          - start: 5432
-            end: 5432
+        - 5432
 ```
 
 The client creates a local loopback entry point:
@@ -151,12 +155,12 @@ VNet assigns stable private IPv4 addresses to the server and Managed clients, pr
 VPN-like node-to-node experience. It is not an unrestricted network: each destination node's
 TCP and UDP inbound port policy remains the access boundary.
 
-Create a Managed client record under `managed_clients_path`, then configure addresses and policies
+Create a Managed client record under `managed_clients_dir`, then configure addresses and policies
 on the server:
 
 ```yaml
 authentication:
-  managed_clients_path: ./managed
+  managed_clients_dir: ./managed
 
 virtual_network:
   enabled: true
@@ -164,17 +168,13 @@ virtual_network:
   server_ip: 172.20.0.1
   server_ports:
     tcp:
-      port_ranges:
-        - start: 22
-          end: 22
+      - 22
   nodes:
     - client_id: edge-a
       ip: 172.20.0.2
       ports:
         tcp:
-          port_ranges:
-            - start: 8080
-              end: 8080
+          - 8080
 ```
 
 Managed clients only provide identity, token, and transport settings that match their server-side

@@ -91,7 +91,7 @@ func runRestrictedTCPForwardEndToEnd(t *testing.T, mode protocol.ManagementMode)
 	}
 	serverConfiguration := config.DefaultServer()
 	serverConfiguration.Transport.ListenAddress = serverAddress.String()
-	serverConfiguration.Authentication.SharedToken = nil
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{}
 	serverConfiguration.Forwards = loopbackForwardPolicy()
 	clientConfiguration := config.DefaultClient()
 	clientConfiguration.Authentication.ClientID = "restricted-forward-client"
@@ -119,7 +119,7 @@ func runRestrictedTCPForwardEndToEnd(t *testing.T, mode protocol.ManagementMode)
 				Authentication: config.ClientAuthenticationConfig{
 					ClientID: clientConfiguration.Authentication.ClientID, Token: token,
 				},
-				Permissions:   config.ManagedPermissions{Forwards: config.ForwardRules{Rules: loopbackForwardPolicy().Rules}},
+				Restrictions:  config.ManagedRestrictions{Forwards: config.ForwardRules{Rules: loopbackForwardPolicy().Rules}},
 				Configuration: config.ManagedConfiguration{Revision: 1, Proxies: []config.ProxyConfig{}, Forwards: []config.ForwardConfig{forward}},
 			},
 		}
@@ -131,8 +131,8 @@ func runRestrictedTCPForwardEndToEnd(t *testing.T, mode protocol.ManagementMode)
 func loopbackForwardPolicy() config.ForwardServerConfig {
 	ports := []config.PortRange{{Start: 1, End: 65535}}
 	return config.ForwardServerConfig{Enabled: true, Rules: []config.ForwardIPRule{{
-		IPRange: "127.0.0.1/32",
-		TCP:     config.ForwardPortPermission{PortRanges: ports},
-		UDP:     config.ForwardPortPermission{PortRanges: ports},
+		CIDR: "127.0.0.1/32",
+		TCP:  ports,
+		UDP:  ports,
 	}}}
 }

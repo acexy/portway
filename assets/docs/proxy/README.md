@@ -59,7 +59,9 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 ```
 
 The client publishes local SSH and UDP DNS:
@@ -103,14 +105,16 @@ certificate.
 ```yaml
 proxies:
   http:
-    listen_address: 0.0.0.0:80
-  https:
-    listen_address: 0.0.0.0:443
-    certificates:
-      - domains:
-          - app.example.com
-        cert_file: /path/to/app.example.com.crt
-        key_file: /path/to/app.example.com.key
+    listeners:
+      http:
+        listen_address: 0.0.0.0:80
+      https:
+        listen_address: 0.0.0.0:443
+        certificates:
+          - domains:
+              - app.example.com
+            cert_file: /path/to/app.example.com.crt
+            key_file: /path/to/app.example.com.key
 ```
 
 Register the domain on the client:
@@ -137,6 +141,22 @@ Public HTTP supports HTTP/2 prior knowledge. An HTTP/1.1 `Upgrade: h2c` request
 receives 400. The proxy leaves compression negotiation to the visitor and origin.
 When the proxy rejects an HTTP/1 request with a body, it closes that connection
 after replying so a stalled upload cannot delay the error response.
+
+## Capacity and timeouts
+
+Most deployments can omit `proxies.http.timeouts`, `proxies.http.limits`, and `proxies.udp`. Set only the fields you need to override.
+
+| Field under `proxies` | Default | Effect |
+|---|---:|---|
+| `http.timeouts.public_idle_timeout` | `60s` | How long a public connection waits for the next request |
+| `http.timeouts.backend_idle_timeout` | `90s` | How long a backend connection can sit idle in the pool. Active requests and upgraded connections are unaffected. |
+| `udp.associations.max_per_source_ip` | `128` | Maximum simultaneous associations from one public source IP across all UDP proxies on this server |
+
+Set `backend_idle_timeout` to `0s` to disable timed eviction. The server can still reclaim idle connections when it needs capacity.
+
+HTTP and HTTPS share `proxies.http.limits` and `proxies.http.timeouts`. The `max_backend_connections` limit counts active and idle backend connections together. The `max_idle_connections_per_domain` limit applies only to each domain's idle pool. The per-domain HTTP/2 limit `max_concurrent_http2_streams_per_domain` cannot exceed `max_concurrent_requests_per_domain`. If omitted, it defaults to the smaller of 128 and the per-domain request limit.
+
+Under `proxies.udp`, the `associations`, `pending_associations` and `new_associations_per_second` groups limit association count, pending count and creation rate. Each group has a `max_total`, a `max_per_client` and a `max_per_proxy`. Use `queue` for queued bytes and datagrams. Omitted sub-limits follow a lower parent limit. Explicit values above the parent are rejected.
 
 ## Mirror Proxy
 
@@ -165,9 +185,8 @@ proxies:
       - name: telemetry
         type: tcp
         public:
-          port_ranges:
-            - start: 2233
-              end: 2233
+          ports:
+            - 2233
         primary_client_id: governed-primary
         client_ids:
           - governed-primary

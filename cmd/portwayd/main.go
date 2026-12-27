@@ -262,8 +262,8 @@ func runServerCommand(
 		"config_file":           configPath,
 		"log_level":             configuration.LogLevel,
 		"transport":             configuration.Transport.Type,
-		"governed_clients_path": configuration.Authentication.GovernedClientsPath,
-		"managed_clients_path":  configuration.Authentication.ManagedClientsPath,
+		"governed_clients_dir":  configuration.Authentication.GovernedClientsDir,
+		"managed_clients_dir":   configuration.Authentication.ManagedClientsDir,
 		"governed_client_count": len(configuration.GovernedClients),
 		"managed_client_count":  len(configuration.ManagedClients),
 	})

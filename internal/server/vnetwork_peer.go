@@ -239,7 +239,7 @@ type peerPolicy struct {
 func indexPeerPolicies(configuration config.VirtualNetworkConfig) map[string]peerPolicy {
 	policies := make(map[string]peerPolicy, len(configuration.Nodes))
 	for _, node := range configuration.Nodes {
-		tcp, udp := node.Ports.TCP.PortRanges, node.Ports.UDP.PortRanges
+		tcp, udp := node.Ports.TCP, node.Ports.UDP
 		if len(tcp) > protocol.VNetMaximumPeerPortRanges || len(udp) > protocol.VNetMaximumPeerPortRanges {
 			continue
 		}

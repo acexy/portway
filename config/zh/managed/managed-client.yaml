@@ -5,89 +5,60 @@ authentication:
   client_id: managed-client
   # 必须包含大于 32 个 UTF-8 字符且保持全局唯一；推荐使用自动生成的 256-bit
   # 随机值。禁止提交生产 Token。热加载修改本记录 Token 时，只断开本 ClientID。
-  token: PORTWAY_TOKEN_REQUIRED
+  token: YOUR_MANAGED_TOKEN
 
-# Managed Forward 可选权限边界。Managed Forward 始终受全局 forwards.rules 约束；
-# 此可选规则只能进一步收紧，不能扩张。省略时仅使用全局边界；只有本记录包含
-# configuration.forwards 时才允许配置。只修改权限会随服务端原子快照热加载，
-# 不要求增加 configuration.revision。若收紧后的规则不再允许任一已配置目标，
-# 服务端会拒绝完整候选，而不是静默删除该 Forward。
-permissions:
-  forwards:
-    rules:
-      - ip_range: 10.40.0.0/16
-        tcp:
-          port_ranges:
-            - start: 5432
-              end: 5432
+# 仅配置 configuration.forwards 时才可添加额外限制。每条限制须完整包含于一条全局规则。
+# 省略时仅使用全局规则。限制排除任一已声明目标时，整份配置快照都会被拒绝。
+# restrictions:
+#   forwards:
+#     rules:
+#       - cidr: 10.20.1.15/32
+#         tcp:
+#           - 5432
 
-# 必填。服务端所有的完整客户端配置。Managed 客户端禁止在 client.yaml 中配置
-# 本地 proxies 或 forwards；认证后由服务端下发两个完整集合，客户端不能覆盖。
+# 声明由服务端完整下发，客户端 client.yaml 省略 proxies 和 forwards。
 configuration:
-  # 必填。大于 0 的单调递增整数。每次修改 configuration.proxies 或
-  # configuration.forwards 都必须递增；相同 revision 对应不同内容或降低 revision
-  # 会拒绝完整热加载候选。只修改 permissions 不要求递增。
+  # revision 必须为正整数。修改或回退 proxies 或 forwards 时必须递增。
+  # 只修改 restrictions 无需递增。两个集合中的名称必须全局唯一。
   revision: 1
 
-  # 可选，默认空。TCP/UDP/HTTP 合计硬上限 128；HTTPS 复用 type=http，
-  # 不是第四种代理类型。
-  # 所有 Managed 记录之间，同协议公网端口和 HTTP 域名必须全局唯一；
-  # 客户端离线时资源仍为该 ClientID 保留。如果本 ClientID 属于 server.yaml 中的
-  # Managed 镜像组，本集合必须为组内每个公共端口包含恰好一个类型和公网端口均
-  # 匹配的 Proxy；加入镜像组不会自动创建这些条目。
+  # 可选，最多 128 个 Proxy。离线时仍保留公网资源。只有符合镜像规则的成员可共享端口。
+  # 镜像组中的每个成员必须为组内每个端口声明一个对应的代理。
   proxies:
     - name: ssh
-      # 必填。表示 portwayd 与 portway 之间的代理语义，而非公网入口 scheme；
-      # 可选值：tcp、udp、http。公网 TLS 在 portwayd 终止，不存在 https 类型。
       type: tcp
-      # 可选，默认 127.0.0.1；也可以是客户端可访问的其他规范 IP，不接受主机名。
       local:
         ip: 127.0.0.1
         port: 22
       public:
-        port: 22022
+        port: 22222
 
-    # UDP 示例。
-    - name: dns
-      type: udp
-      # 可选，默认 127.0.0.1；必须是规范 IP。
-      local:
-        ip: 127.0.0.1
-        port: 53
-      public:
-        port: 5353
+    # - name: dns
+    #   type: udp
+    #   local:
+    #     port: 53
+    #   public:
+    #     port: 5354
 
-    # 公网 HTTP/HTTPS 示例。同一域名绑定由所有已启用的 HTTP/HTTPS Listener
-    # 共用；HTTPS 还要求服务端 SNI 证书覆盖该域名。TLS 在 portwayd 终止，
-    # 并始终以明文 HTTP 回源 Managed 客户端的本地目标。
-    - name: web
-      type: http
-      # 可选，默认 127.0.0.1；必须是规范 IP。
-      local:
-        ip: 127.0.0.1
-        port: 8080
-      public:
-        # HTTP 可选；留空或省略默认 [http]。显式值可为 http、https 且不得重复；
-        # 每个所选入口都必须全局启用。TCP/UDP 禁止配置。
-        schemes:
-          - https
-        domain: app.example.com
+    # HTTP 的 public.schemes 默认仅含 http。HTTPS 须启用相应入口并配置覆盖该域名的证书。
+    # TLS 在服务端终止，本地服务使用 HTTP。local.ip 默认 127.0.0.1。
+    # - name: web
+    #   type: http
+    #   local:
+    #     port: 8080
+    #   public:
+    #     schemes:
+    #       - https
+    #     domain: managed.apps.example.com
 
-  # 可选，默认空。Managed Forward 完整期望集合。客户端禁止在 client.yaml 中
-  # 配置本地 forwards。
-  # listen_ip/listen_port 只在客户端使用；target_ip/target_port 同时受全局规则和
-  # 可选 Managed 规则审批。修改或删除条目使用 Prepare/Activate，并自动断开
-  # 受影响连接。
-  forwards:
-    - name: database
-      # 必填。可选值：tcp、udp。
-      type: tcp
-      # 必填。客户端规范监听 IP，不接受主机名。
-      listen:
-        ip: 127.0.0.1
-        port: 15432
-      # 必填。填写 portwayd 可达的规范单播 IP，禁止主机名、IPv4 映射的
-      # IPv6 地址和带 Zone 的 IPv6 地址。
-      target:
-        ip: 10.40.1.20
-        port: 5432
+  # 可选，最多 128 个 TCP/UDP Forward。客户端绑定 listen.ip 和 listen.port。
+  # 服务端连接 target.ip 和 target.port。填写规范单播 IP 和已授权的端口。
+  # forwards:
+  #   - name: database
+  #     type: tcp
+  #     listen:
+  #       ip: 127.0.0.1
+  #       port: 15432
+  #     target:
+  #       ip: 10.20.1.15
+  #       port: 5432

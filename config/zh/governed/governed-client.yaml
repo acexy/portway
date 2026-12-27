@@ -5,63 +5,48 @@ authentication:
   client_id: governed-client
   # 必须包含大于 32 个 UTF-8 字符且保持全局唯一；推荐使用自动生成的 256-bit
   # 随机值。禁止提交生产 Token。热加载修改本记录 Token 时，只断开本 ClientID。
-  token: PORTWAY_TOKEN_REQUIRED
+  token: YOUR_GOVERNED_TOKEN
 
-# 必填。限制本客户端声明的完整 Proxy 和 Forward 配置；任一条目越权时服务端
-# 拒绝完整声明集合，不会静默删除个别条目。权限变化支持热加载，只吊销当前
-# Governed ClientID；客户端重连后重新提交完整期望集合。
+# 权限可省略，省略时不授予任何权限。任一越权声明都会导致整批拒绝。
+# 修改授权或配额只吊销本客户端的会话。
 permissions:
   proxies:
-    # 协议规则节点存在即表示允许该协议。仅允许 Forward 时可省略整个 proxies。
+    # 省略协议即禁止该协议。端口列表必须非空、升序且不重叠。
+    # 镜像成员必须获准使用组内全部公共端口。
     tcp:
-      # 公网端口闭区间，范围 1-65535；必须排序且不得重叠。
-      # 如果本 ClientID 属于 server.yaml 中的 Governed 镜像组，这些范围必须覆盖
-      # 该组全部公共 TCP 端口。范围可以更大，但不能是其子集；成员身份不会授予权限。
-      port_ranges:
-        - start: 20000
-          end: 20999
-        - start: 22000
-          end: 22099
+      - "20000-20999"
+      - "22000-22099"
     udp:
-      # 公网端口闭区间，范围 1-65535；必须排序且不得重叠。
-      # Governed UDP 镜像成员与 TCP 遵循相同的完整覆盖规则。
-      port_ranges:
-        - start: 30000
-          end: 30999
-    http:
-      public_schemes:
-        - https
-      domains:
-        - app.example.com
-        - "*.customer.example.com"
-    # 可选 Proxy 资源上限。省略字段使用面向生产的安全默认值；显式 0 非法。
-    # max_active_links 只统计 Proxy Link，程序级硬上限仍同时约束两个方向。
-    limits:
-      max_total: 20
-      max_tcp: 10
-      max_udp: 5
-      max_http: 10
-      max_active_links: 100
+      - 5353
+    # 先在服务端启用相应入口。schemes 省略或为空时只允许 HTTP。
+    # http:
+    #   schemes:
+    #     - https
+    #   domains:
+    #     - app.example.com
+    #     - "*.customer.example.com"
 
-  # Governed 客户端只有显式配置规则后才获得 Forward 权限。
-  # 每条规则必须完整包含于 server.yaml 的某一条 forwards.rules，禁止跨全局规则
-  # 拼接或自动裁剪。权限变化支持热加载，并吊销受影响 Governed Session 及其连接。
-  forwards:
-    rules:
-      - ip_range: 10.20.0.0/16
-        tcp:
-          port_ranges:
-            - start: 5432
-              end: 5432
-      - ip_range: 10.30.0.53/32
-        udp:
-          port_ranges:
-            - start: 53
-              end: 53
-    # 可选 Forward 资源上限。省略字段使用面向生产的安全默认值；显式 0 非法。
-    # max_active_links 只统计 Forward Link，程序级硬上限仍同时约束两个方向。
-    limits:
-      max_total: 5
-      max_tcp: 4
-      max_udp: 1
-      max_active_links: 20
+    # 可选。下列为默认值。省略的类型配额随 max_total 收紧，显式值须为正且不得越界。
+    # max_links 合计本客户端正在建立和已建立的 Proxy Link。
+    # limits:
+    #   max_total: 20
+    #   max_tcp: 10
+    #   max_udp: 5
+    #   max_http: 10
+    #   max_links: 100
+
+  # 默认禁止 Forward。每条规则必须完整包含于 server.yaml 的一条全局规则。
+  # Forward 配额独立计算。max_links 包含正在建立和已建立的 Forward Link。
+  # forwards:
+  #   rules:
+  #     - cidr: 10.20.1.15/32
+  #       tcp:
+  #         - 5432
+  #     - cidr: 10.30.0.53/32
+  #       udp:
+  #         - 53
+  #   limits:
+  #     max_total: 20
+  #     max_tcp: 10
+  #     max_udp: 5
+  #     max_links: 100

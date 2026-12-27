@@ -100,13 +100,13 @@ func runTCPMirrorProxyEndToEnd(t *testing.T, serverConfiguration config.ServerCo
 	primaryToken := "primary-token-with-at-least-32-random-bytes"
 	mirrorToken := "mirror-token-with-at-least-32-random-bytes"
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Authentication.SharedToken = nil
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{}
 	permission := func(clientID string, token string) config.GovernedClientConfig {
 		limits := config.DefaultProxyPermissionLimits()
 		return config.GovernedClientConfig{
 			Authentication: config.ClientAuthenticationConfig{ClientID: clientID, Token: token},
 			Permissions: config.GovernedPermissions{Proxies: config.GovernedProxyPermissions{
-				TCP:    &config.ProxyPermission{PortRanges: []config.PortRange{{Start: proxyPort, End: proxyPort}}},
+				TCP:    config.PortList{{Start: proxyPort, End: proxyPort}},
 				Limits: limits,
 			}},
 		}
@@ -315,16 +315,16 @@ func TestTCPMultiModeAuthenticationEndToEnd(t *testing.T) {
 	serverConfiguration := config.DefaultServer()
 	serverConfiguration.Transport.ListenAddress = serverAddress.String()
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Authentication.SharedToken = &sharedToken
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{Enabled: true, Token: sharedToken}
 	serverConfiguration.GovernedClients = map[string]config.GovernedClientConfig{
 		"governed-authority": {
 			Authentication: config.ClientAuthenticationConfig{ClientID: "governed-authority", Token: governedToken},
 			Permissions: config.GovernedPermissions{
 				Proxies: config.GovernedProxyPermissions{
-					TCP: &config.ProxyPermission{PortRanges: []config.PortRange{{
+					TCP: config.PortList{{
 						Start: uint16(governedProxyAddress.Port),
 						End:   uint16(governedProxyAddress.Port),
-					}}},
+					}},
 					Limits: config.ProxyPermissionLimits{MaxTotal: 1},
 				},
 			},

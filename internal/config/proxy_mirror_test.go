@@ -70,7 +70,7 @@ func TestValidateProxyMirrorConfigurationAllowsMultiplePorts(t *testing.T) {
 	configuration.GovernedClients["client-a"] = GovernedClientConfig{
 		Authentication: ClientAuthenticationConfig{ClientID: "client-a"},
 		Permissions: GovernedPermissions{Proxies: GovernedProxyPermissions{
-			TCP: &ProxyPermission{PortRanges: []PortRange{{Start: 22000, End: 22002}}},
+			TCP: PortList{{Start: 22000, End: 22002}},
 		}},
 	}
 	configuration.Proxies.Mirror.Governed = []ProxyMirrorGroupConfig{{
@@ -91,7 +91,7 @@ func governedMirrorClient(clientID string, port uint16) GovernedClientConfig {
 	return GovernedClientConfig{
 		Authentication: ClientAuthenticationConfig{ClientID: clientID},
 		Permissions: GovernedPermissions{Proxies: GovernedProxyPermissions{
-			TCP: &ProxyPermission{PortRanges: []PortRange{{Start: port, End: port}}},
+			TCP: PortList{{Start: port, End: port}},
 		}},
 	}
 }

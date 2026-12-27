@@ -58,7 +58,7 @@ func TestUpgradeIdleTimeoutStartsAfterSwitch(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
 				if scenario != "suspended" {
-					configuration.UpgradeIdleTimeout = time.Second
+					configuration.Timeouts.UpgradeIdleTimeout = time.Second
 				}
 				binding, cleanup := newTestBinding(t, configuration)
 				defer cleanup()

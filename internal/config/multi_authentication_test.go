@@ -29,11 +29,9 @@ authentication:
 permissions:
   proxies:
     tcp:
-      port_ranges:
-        - start: 20000
-          end: 20999
+      - "20000-20999"
     http:
-      public_schemes: [http]
+      schemes: [http]
       domains:
         - "*.customer-a.example.com"
 `)
@@ -56,11 +54,15 @@ configuration:
 	writeTestConfiguration(t, serverPath, `
 proxies:
   http:
-    listen_address: 127.0.0.1:8080
+    listeners:
+      http:
+        listen_address: 127.0.0.1:8080
 authentication:
-  shared_token: cG9ydHdheS10ZXN0LXNoYXJlZC10b2tlbi0wMDAwMDE
-  governed_clients_path: governed
-  managed_clients_path: managed
+  shared:
+    enabled: true
+    token: cG9ydHdheS10ZXN0LXNoYXJlZC10b2tlbi0wMDAwMDE
+  governed_clients_dir: governed
+  managed_clients_dir: managed
 `)
 
 	configuration, err := LoadServer(serverPath)
@@ -134,7 +136,7 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  managed_clients_path: managed
+  managed_clients_dir: managed
 `)
 
 	if _, err := LoadServer(serverPath); err == nil ||
@@ -161,9 +163,7 @@ authentication:
 permissions:
   proxies:
     tcp:
-      port_ranges:
-        - start: 20000
-          end: 20999
+      - "20000-20999"
 `)
 	writeTestConfiguration(t, filepath.Join(managedDirectory, "internal-a.yaml"), `
 authentication:
@@ -176,8 +176,8 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  governed_clients_path: governed
-  managed_clients_path: managed
+  governed_clients_dir: governed
+  managed_clients_dir: managed
 `)
 
 	_, err := LoadServer(serverPath)
@@ -213,8 +213,8 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  governed_clients_path: governed
-  managed_clients_path: managed
+  governed_clients_dir: governed
+  managed_clients_dir: managed
 `)
 
 	_, err := LoadServer(serverPath)
@@ -309,7 +309,7 @@ func TestValidateEndpointIPsRequireCanonicalForm(t *testing.T) {
 
 	serverConfiguration := DefaultServer()
 	sharedToken := "cG9ydHdheS10ZXN0LXNlcnZlci10b2tlbi0wMDAwMDA"
-	serverConfiguration.Authentication.SharedToken = &sharedToken
+	serverConfiguration.Authentication.Shared = SharedAuthenticationConfig{Enabled: true, Token: sharedToken}
 	serverConfiguration.Proxies.BindIP = "2001:0db8::1"
 	if err := validateServer(serverConfiguration); err == nil {
 		t.Fatal("expected non-canonical proxy bind IP rejection")
@@ -349,7 +349,7 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  managed_clients_path: managed
+  managed_clients_dir: managed
 `)
 
 	if _, err := LoadServer(serverPath); err == nil ||
@@ -367,7 +367,7 @@ func TestValidateGovernedPermissionsRequiresRulesForAllowedTypes(t *testing.T) {
 			name: "TCP without ranges",
 			permissions: GovernedPermissions{
 				Proxies: GovernedProxyPermissions{
-					TCP: &ProxyPermission{}, Limits: DefaultProxyPermissionLimits(),
+					TCP: PortList{}, Limits: DefaultProxyPermissionLimits(),
 				},
 				Forwards: GovernedForwardPermissions{Limits: DefaultForwardPermissionLimits()},
 			},
@@ -376,7 +376,7 @@ func TestValidateGovernedPermissionsRequiresRulesForAllowedTypes(t *testing.T) {
 			name: "UDP without ranges",
 			permissions: GovernedPermissions{
 				Proxies: GovernedProxyPermissions{
-					UDP: &ProxyPermission{}, Limits: DefaultProxyPermissionLimits(),
+					UDP: PortList{}, Limits: DefaultProxyPermissionLimits(),
 				},
 				Forwards: GovernedForwardPermissions{Limits: DefaultForwardPermissionLimits()},
 			},
@@ -402,10 +402,10 @@ func TestValidateGovernedPermissionsRequiresRulesForAllowedTypes(t *testing.T) {
 	valid := GovernedPermissions{
 		Proxies: GovernedProxyPermissions{
 			Limits: DefaultProxyPermissionLimits(),
-			TCP:    &ProxyPermission{PortRanges: []PortRange{{Start: 20000, End: 20999}}},
-			UDP:    &ProxyPermission{PortRanges: []PortRange{{Start: 30000, End: 30999}}},
+			TCP:    PortList{{Start: 20000, End: 20999}},
+			UDP:    PortList{{Start: 30000, End: 30999}},
 			HTTP: &HTTPPermission{
-				PublicSchemes: []protocol.HTTPPublicScheme{
+				Schemes: []protocol.HTTPPublicScheme{
 					protocol.HTTPPublicSchemeHTTP,
 					protocol.HTTPPublicSchemeHTTPS,
 				},
@@ -417,7 +417,7 @@ func TestValidateGovernedPermissionsRequiresRulesForAllowedTypes(t *testing.T) {
 	if err := validateGovernedPermissions(valid); err != nil {
 		t.Fatalf("valid governed permissions were rejected: %v", err)
 	}
-	valid.Proxies.TCP.PortRanges = []PortRange{
+	valid.Proxies.TCP = []PortRange{
 		{Start: 22000, End: 22099},
 		{Start: 20000, End: 20999},
 	}
@@ -460,7 +460,7 @@ func TestLoadGovernedClientRejectsPermissionLimitOutsideHardBoundary(t *testing.
 		},
 		{
 			name:  "active link overflow",
-			field: "max_active_links",
+			field: "max_links",
 			value: hardMaxActiveLinksPerClient + 1,
 		},
 	}
@@ -519,7 +519,7 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  managed_clients_path: managed
+  managed_clients_dir: managed
 `)
 
 	if _, err := LoadServer(serverPath); err == nil ||
@@ -537,7 +537,7 @@ func TestServerSourceManifestDetectsAuthenticationFileChange(t *testing.T) {
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  governed_clients_path: governed
+  governed_clients_dir: governed
 `)
 	clientPath := filepath.Join(governedDirectory, "customer-a.yaml")
 	writeTestConfiguration(t, clientPath, `
@@ -672,7 +672,7 @@ func TestSourceDigestTracksDecodedBytesAcrossReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	configuration = ServerConfig{Authentication: ServerAuthenticationConfig{GovernedClientsPath: directory}, SourceDigest: hex.EncodeToString(digest.Sum(nil))}
+	configuration = ServerConfig{Authentication: ServerAuthenticationConfig{GovernedClientsDir: directory}, SourceDigest: hex.EncodeToString(digest.Sum(nil))}
 	if unchanged, err := ServerSourcesUnchanged(configuration); err != nil || unchanged {
 		t.Fatalf("incorrect directory match: %v, %v", unchanged, err)
 	}

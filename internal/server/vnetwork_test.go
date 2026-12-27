@@ -39,7 +39,7 @@ func TestVNetOffersAreIssuedOnlyAfterClientReadiness(t *testing.T) {
 	configuration := config.DefaultServer().VirtualNetwork
 	configuration.Enabled = true
 	configuration.PacketChannels = 1
-	configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 22, End: 22}}
+	configuration.ServerPorts.TCP = []config.PortRange{{Start: 22, End: 22}}
 	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
 	device := newBlockingVNetDevice()
 	runtime := newServerVNetRuntime(context.Background(), logging.New("test"), configuration, device)
@@ -97,7 +97,7 @@ func TestVNetOffersAreIssuedOnlyAfterClientReadiness(t *testing.T) {
 func TestVNetInactiveAssignmentCannotIssueTickets(t *testing.T) {
 	configuration := config.DefaultServer().VirtualNetwork
 	configuration.Enabled = true
-	configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 22, End: 22}}
+	configuration.ServerPorts.TCP = []config.PortRange{{Start: 22, End: 22}}
 	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
 	runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, nil)
 	defer runtime.Close()
@@ -126,7 +126,7 @@ func TestVNetFailedPoolReceivesFreshAssignment(t *testing.T) {
 	configuration := config.DefaultServer().VirtualNetwork
 	configuration.Enabled = true
 	configuration.PacketChannels = 1
-	configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 22, End: 22}}
+	configuration.ServerPorts.TCP = []config.PortRange{{Start: 22, End: 22}}
 	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
 	runtime := newServerVNetRuntime(context.Background(), logging.New("test"), configuration, newBlockingVNetDevice())
 	defer runtime.Close()
@@ -181,7 +181,7 @@ func TestVNetReconcileDoesNotReplaceAssignmentWhileDeviceIsReady(t *testing.T) {
 		configuration := config.DefaultServer().VirtualNetwork
 		configuration.Enabled = true
 		configuration.PacketChannels = 1
-		configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 80, End: 80}}
+		configuration.ServerPorts.TCP = []config.PortRange{{Start: 80, End: 80}}
 		configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
 		runtime := newServerVNetRuntime(
 			context.Background(), logging.New("test"), configuration, newBlockingVNetDevice(),

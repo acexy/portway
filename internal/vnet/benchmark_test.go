@@ -62,7 +62,7 @@ func BenchmarkVNetRouterDispatch(b *testing.B) {
 	configuration.Nodes = []config.VNetNodeConfig{
 		{ClientID: "source", IP: "172.20.0.2"},
 		{ClientID: "target", IP: "172.20.0.3", Ports: config.VNetPortPermissions{
-			UDP: config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 53, End: 53}}},
+			UDP: config.PortList{{Start: 53, End: 53}},
 		}},
 	}
 	router := newOnlineRouter(b, configuration, 65536)

@@ -110,33 +110,26 @@ VNet 只在服务端配置。每个节点的 `ports` 是其他节点访问该节
 ```yaml
 virtual_network:
   enabled: true
-  network_mode: tun
+  delivery_mode: tun
   cidr: 172.20.0.0/16
   server_ip: 172.20.0.1
   packet_channels: 4
   server_ports:
     tcp:
-      port_ranges:
-        - start: 22
-          end: 22
-    udp:
-      port_ranges: []
+      - 22
+
   nodes:
     - client_id: managed-a
       ip: 172.20.0.2
       ports:
         tcp:
-          port_ranges:
-            - start: 8080
-              end: 8080
-        udp:
-          port_ranges: []
+          - 8080
 ```
 
-这里引用的 ClientID 必须存在于 `managed_clients_path`。TCP 和 QUIC Transport 均使用
+这里引用的 ClientID 必须存在于 `managed_clients_dir`。TCP 和 QUIC Transport 均使用
 `packet_channels`，默认值为 4，允许范围是 1 到 8。
 
-`network_mode` 默认为 `tun`，应用必须监听本机虚拟 IP 或能够覆盖它的通配地址。
+`delivery_mode` 默认为 `tun`，应用必须监听本机虚拟 IP 或能够覆盖它的通配地址。
 设为 `loopback` 后，Portway 用户态栈终止已授权的入站 TCP/UDP，并连接相同端口的
 `127.0.0.1`。此设置只由服务端控制，客户端跟随 Assignment，
 修改后必须重启服务端。

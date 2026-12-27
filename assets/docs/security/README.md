@@ -76,8 +76,7 @@ The policy covers client-server transport connections and public proxy
 listeners. Newly denied active sources are closed where the runtime owns a
 corresponding connection.
 
-HTTP and HTTPS can optionally obtain source addresses from one configured
-trusted header. When the setting is empty, HTTPS socket filtering occurs before
+Set `security.http_source_ip_header` to use a trusted header for HTTP and HTTPS. This requires `security.ip_deny_file` and at least one public HTTP or HTTPS listener. When the setting is empty, HTTPS socket filtering occurs before
 the TLS handshake. When configured, both listeners use the trusted header
 instead of the socket peer, and HTTPS checks it after TLS decryption. Enable
 this only when a trusted upstream removes client values, writes the verified

@@ -40,6 +40,7 @@ transport:
   server_address: 127.0.0.1:7000
 
 authentication:
+  # In Shared mode use this value for authentication.shared.token on the server.
   token: PORTWAY_TOKEN_REQUIRED
 
 proxies:
@@ -62,9 +63,11 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  # An empty value generates a Token at startup and reuses it during hot reload.
-  # Save the logged Token here before restarting the server.
-  shared_token: ""
+  shared:
+    enabled: true
+    # Use the same random token as authentication.token in client.yaml.
+    # Leaving it empty generates a new token at startup.
+    token: ""
 `
 
 // Generate writes one minimal or full configuration without replacing an

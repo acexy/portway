@@ -21,9 +21,9 @@ import (
 func newPublicHTTPServer(ctx context.Context, configuration config.HTTPConfig, handler http.Handler) *http.Server {
 	return &http.Server{
 		Handler:           handler,
-		ReadHeaderTimeout: configuration.ReadHeaderTimeout,
-		IdleTimeout:       configuration.PublicIdleTimeout,
-		MaxHeaderBytes:    configuration.MaxHeaderBytes,
+		ReadHeaderTimeout: configuration.Timeouts.ReadHeaderTimeout,
+		IdleTimeout:       configuration.Timeouts.PublicIdleTimeout,
+		MaxHeaderBytes:    configuration.Limits.MaxHeaderBytes,
 		ConnContext:       ipfilter.HTTPConnectionContext,
 		BaseContext:       httpBaseContext(ctx),
 	}
@@ -64,16 +64,16 @@ func (s *Service) listenPublicHTTP(
 	admission *httpAdmission, scheme protocol.HTTPPublicScheme,
 ) (*http.Server, net.Listener, error) {
 	secure := scheme == protocol.HTTPPublicSchemeHTTPS
-	address := configuration.Proxies.HTTP.ListenAddress
+	address := configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress
 	if secure {
-		address = configuration.Proxies.HTTPS.ListenAddress
+		address = configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress
 	}
 	if address == "" {
 		return nil, nil, nil
 	}
 	var tlsConfig *tls.Config
 	if secure {
-		certificates, err := newHTTPSCertificateManager(s.logger.WithComponent("https_certificate"), configuration.Proxies.HTTPS)
+		certificates, err := newHTTPSCertificateManager(s.logger.WithComponent("https_certificate"), configuration.Proxies.HTTP.Listeners.HTTPS)
 		if err != nil {
 			return nil, nil, fmt.Errorf("initialize HTTPS certificate: %w", err)
 		}
@@ -88,7 +88,7 @@ func (s *Service) listenPublicHTTP(
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen for %s proxy requests on %q: %w", strings.ToUpper(name), address, err)
 	}
-	header := configuration.Security.HTTPClientIPHeader
+	header := configuration.Security.HTTPSourceIPHeader
 	if header == "" {
 		listener = ipfilter.WrapListenerFor(listener, sourceFilter, name+"_socket")
 	}

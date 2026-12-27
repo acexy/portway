@@ -48,11 +48,11 @@ func startMirrorRecoveryServer(
 	}
 	serverConfiguration.Transport.ListenAddress = serverAddress
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Authentication.SharedToken = nil
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{}
 	serverConfiguration.GovernedClients = make(map[string]config.GovernedClientConfig)
 	clientIDs := []string{"recovery-primary", "recovery-mirror"}
 	for _, clientID := range clientIDs {
-		permission := &config.ProxyPermission{PortRanges: []config.PortRange{{Start: proxyPort, End: proxyPort}}}
+		permission := config.PortList{{Start: proxyPort, End: proxyPort}}
 		permissions := config.GovernedProxyPermissions{Limits: config.DefaultProxyPermissionLimits()}
 		if proxyType == protocol.ProxyTypeTCP {
 			permissions.TCP = permission

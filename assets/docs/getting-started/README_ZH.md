@@ -40,6 +40,8 @@ portwayd version
 完整注释模板。命令不会覆盖已有文件。省略 `run` 的配置路径时，客户端读取当前目录的
 `client.yaml`，服务端读取 `server.yaml`。
 
+生成的两端配置需要使用相同凭据。启动前将生成的客户端 `authentication.token` 写入服务端 `authentication.shared.token`。完整模板中，按需取消可选示例的注释。
+
 YAML 中的相对路径以各自主配置文件所在目录为基准，包括 QUIC 证书、私钥与 CA 文件、公网 HTTPS
 证书对、认证目录和 IP 拒绝列表。如果从其他目录启动 Portway，升级前请核对这些路径或使用绝对路径。
 `gen cert --output-dir DIR` 等命令行路径仍以调用命令时的工作目录为基准。
@@ -57,7 +59,9 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 ```
 
 客户端配置将本机 SSH 发布到服务端 TCP `22022` 端口：
@@ -102,16 +106,16 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 
 forwards:
   enabled: true
   rules:
-    - ip_range: 10.20.1.0/24
+    - cidr: 10.20.1.0/24
       tcp:
-        port_ranges:
-          - start: 5432
-            end: 5432
+        - 5432
 ```
 
 客户端在回环地址创建本地入口：
@@ -144,11 +148,11 @@ forwards:
 VNet 为服务端和 Managed 客户端分配稳定的私有 IPv4 地址，提供类似 VPN 的节点互访
 体验。它不是无边界网络：访问仍由每个目标节点的 TCP/UDP 入站端口策略控制。
 
-先在 `managed_clients_path` 中创建 Managed 客户端记录，再在服务端配置地址和策略：
+先在 `managed_clients_dir` 中创建 Managed 客户端记录，再在服务端配置地址和策略：
 
 ```yaml
 authentication:
-  managed_clients_path: ./managed
+  managed_clients_dir: ./managed
 
 virtual_network:
   enabled: true
@@ -156,17 +160,13 @@ virtual_network:
   server_ip: 172.20.0.1
   server_ports:
     tcp:
-      port_ranges:
-        - start: 22
-          end: 22
+      - 22
   nodes:
     - client_id: edge-a
       ip: 172.20.0.2
       ports:
         tcp:
-          port_ranges:
-            - start: 8080
-              end: 8080
+          - 8080
 ```
 
 Managed 客户端只需提供与服务端记录匹配的身份、Token 和 Transport 地址；VNet 参数由

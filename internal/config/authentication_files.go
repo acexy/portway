@@ -19,14 +19,11 @@ func BuildAuthenticationSnapshot(configuration ServerConfig) (*authentication.Sn
 		0,
 		1+len(configuration.GovernedClients)+len(configuration.ManagedClients),
 	)
-	sharedToken := ""
-	if configuration.Authentication.SharedToken != nil {
-		sharedToken = *configuration.Authentication.SharedToken
-	}
-	if sharedToken != "" {
+	shared := configuration.Authentication.Shared
+	if shared.Enabled && shared.Token != "" {
 		records = append(records, authentication.Record{
 			Context: authentication.Context{Mode: authentication.ModeShared},
-			Token:   sharedToken,
+			Token:   shared.Token,
 		})
 	}
 	for _, client := range configuration.GovernedClients {
@@ -51,11 +48,11 @@ func BuildAuthenticationSnapshot(configuration ServerConfig) (*authentication.Sn
 }
 
 func loadServerAuthenticationFiles(configuration *ServerConfig, manifest hash.Hash) error {
-	governedClients, err := loadGovernedClients(configuration.Authentication.GovernedClientsPath, manifest)
+	governedClients, err := loadGovernedClients(configuration.Authentication.GovernedClientsDir, manifest)
 	if err != nil {
 		return err
 	}
-	managedClients, err := loadManagedClients(configuration.Authentication.ManagedClientsPath, manifest)
+	managedClients, err := loadManagedClients(configuration.Authentication.ManagedClientsDir, manifest)
 	if err != nil {
 		return err
 	}
@@ -129,15 +126,15 @@ func loadManagedClients(path string, manifest hash.Hash) (map[string]ManagedClie
 			return fmt.Errorf("validate managed client %q: %w", clientID, err)
 		}
 		if err := validateForwardRules(
-			"permissions.forwards.rules",
-			client.Permissions.Forwards.Rules,
+			"restrictions.forwards.rules",
+			client.Restrictions.Forwards.Rules,
 		); err != nil {
 			return fmt.Errorf("validate managed client %q: %w", clientID, err)
 		}
 		if len(client.Configuration.Forwards) == 0 &&
-			len(client.Permissions.Forwards.Rules) != 0 {
+			len(client.Restrictions.Forwards.Rules) != 0 {
 			return fmt.Errorf(
-				"validate managed client %q: permissions.forwards.rules must be empty without configuration.forwards",
+				"validate managed client %q: restrictions.forwards.rules must be empty without configuration.forwards",
 				clientID,
 			)
 		}

@@ -1,7 +1,7 @@
 # Portway governed client authentication record.
 #
 # Place this file in the directory configured by
-# authentication.governed_clients_path in server.yaml.
+# authentication.governed_clients_dir in server.yaml.
 #
 # The file name is an operator-facing label and does not need to match
 # client_id. ClientIDs must still be unique across all authentication records.
@@ -15,69 +15,48 @@ authentication:
   # more than 32 UTF-8 characters and remain globally unique. Prefer an
   # automatically generated 256-bit value and never commit a production Token.
   # Hot-reloading this Token disconnects only this ClientID.
-  token: PORTWAY_TOKEN_REQUIRED
+  token: YOUR_GOVERNED_TOKEN
 
-# * Required. Limits the complete Proxy and Forward configuration declared by
-# this client. The server rejects a complete declaration set when any entry is
-# outside these permissions; it never silently removes individual entries.
-# Permission changes are hot-reloadable and revoke only this Governed ClientID;
-# after reconnecting, the client resubmits its complete desired sets.
+# Optional. Omit permissions to grant nothing. A violation rejects the entire declaration.
+# Changing grants or limits revokes only this client’s session.
 permissions:
   proxies:
-    # A protocol is allowed only when its rule node is present. Omit the entire
-    # proxies node when this client is allowed to declare Forwards only.
+    # Omit a protocol to deny it. Use nonempty sorted port lists, without overlap.
+    # Mirror members must be authorized for every public port in their group.
     tcp:
-      # Inclusive public-port ranges in 1-65535; sorted and non-overlapping.
-      # If this ClientID belongs to a Governed mirror group in server.yaml, these
-      # ranges must cover every public TCP port in that group. They may be
-      # broader, but cannot be a subset; mirror membership grants no permission.
-      port_ranges:
-        - start: 20000
-          end: 20999
-        - start: 22000
-          end: 22099
+      - "20000-20999"
+      - "22000-22099"
     udp:
-      # Inclusive public-port ranges in 1-65535; sorted and non-overlapping.
-      # Governed UDP mirror members follow the same full-coverage rule as TCP.
-      port_ranges:
-        - start: 30000
-          end: 30999
-    http:
-      public_schemes:
-        - https
-      domains:
-        - app.example.com
-        - "*.customer.example.com"
-    # Optional Proxy-specific ceilings. Omitted fields use production-safe
-    # defaults; explicit zero values are invalid. max_active_links counts only
-    # Proxy Links; a separate program hard limit still covers both directions.
-    limits:
-      max_total: 20
-      max_tcp: 10
-      max_udp: 5
-      max_http: 10
-      max_active_links: 100
+      - 5353
+    # Enable each listener on the server first. Omitted or empty schemes allow only HTTP.
+    # http:
+    #   schemes:
+    #     - https
+    #   domains:
+    #     - app.example.com
+    #     - "*.customer.example.com"
 
-  # Governed clients receive no Forward permission unless rules are present.
-  # Every rule must be a complete subset of one server-wide forwards.rules
-  # entry; ranges are never clipped or combined across global rules.
-  forwards:
-    rules:
-      - ip_range: 10.20.0.0/16
-        tcp:
-          port_ranges:
-            - start: 5432
-              end: 5432
-      - ip_range: 10.30.0.53/32
-        udp:
-          port_ranges:
-            - start: 53
-              end: 53
-    limits:
-      # Optional Forward-specific ceilings. Omitted fields use production-safe
-      # defaults; explicit zero values are invalid. max_active_links counts only
-      # Forward Links; a separate program hard limit still covers both directions.
-      max_total: 5
-      max_tcp: 4
-      max_udp: 1
-      max_active_links: 20
+    # Optional defaults. A lower max_total reduces omitted type limits. Explicit limits
+    # must be positive and within their parent. max_links counts pending and active Proxy links.
+    # limits:
+    #   max_total: 20
+    #   max_tcp: 10
+    #   max_udp: 5
+    #   max_http: 10
+    #   max_links: 100
+
+  # No Forward grants by default. Each rule must fit a single global rule in server.yaml.
+  # Forward quotas are independent. max_links includes pending and active Forward links.
+  # forwards:
+  #   rules:
+  #     - cidr: 10.20.1.15/32
+  #       tcp:
+  #         - 5432
+  #     - cidr: 10.30.0.53/32
+  #       udp:
+  #         - 53
+  #   limits:
+  #     max_total: 20
+  #     max_tcp: 10
+  #     max_udp: 5
+  #     max_links: 100

@@ -25,7 +25,7 @@ func TestVNetPolicyOnlyReloadKeepsAssignmentGenerationValid(t *testing.T) {
 	configuration := config.DefaultServer().VirtualNetwork
 	configuration.Enabled = true
 	configuration.PacketChannels = 1
-	configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 22, End: 22}}
+	configuration.ServerPorts.TCP = []config.PortRange{{Start: 22, End: 22}}
 	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
 	runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, newBlockingVNetDevice())
 	defer runtime.Close()
@@ -41,7 +41,7 @@ func TestVNetPolicyOnlyReloadKeepsAssignmentGenerationValid(t *testing.T) {
 	runtime.mutex.RUnlock()
 
 	candidate := configuration
-	candidate.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 80, End: 80}}
+	candidate.ServerPorts.TCP = []config.PortRange{{Start: 80, End: 80}}
 	runtime.applyConfiguration(candidate, assignmentGeneration+1)
 	if err := runtime.activate("managed-a", "session-a", protocol.VNetStatus{
 		State: protocol.VNetStateFailed, PoolGeneration: poolGeneration,
@@ -66,7 +66,7 @@ func TestVNetLargePolicyRetainsRelayAndRestoresDirectEligibility(t *testing.T) {
 		port := uint16(2*i + 1)
 		ranges[i] = config.PortRange{Start: port, End: port}
 	}
-	configuration.Nodes[1].Ports.UDP.PortRanges = ranges
+	configuration.Nodes[1].Ports.UDP = ranges
 	runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, newBlockingVNetDevice())
 	defer runtime.Close()
 	runtime.router.ActivateClient("a")
@@ -81,7 +81,7 @@ func TestVNetLargePolicyRetainsRelayAndRestoresDirectEligibility(t *testing.T) {
 	}
 	candidate := configuration
 	candidate.Nodes = append([]config.VNetNodeConfig(nil), configuration.Nodes...)
-	candidate.Nodes[1].Ports.UDP.PortRanges = ranges[:protocol.VNetMaximumPeerPortRanges]
+	candidate.Nodes[1].Ports.UDP = ranges[:protocol.VNetMaximumPeerPortRanges]
 	runtime.applyConfiguration(candidate, 2)
 	if len(runtime.peerPolicies["b"].udp) != protocol.VNetMaximumPeerPortRanges {
 		t.Fatal("reload failed to restore the full direct policy")
@@ -105,7 +105,7 @@ func TestValidateVNetConfigurationTransitionAllowsAddressMigration(t *testing.T)
 		{"connected node IP", func(value *config.VirtualNetworkConfig) { value.Nodes[0].IP = "172.20.0.3" }, ""},
 		{"network mode", func(value *config.VirtualNetworkConfig) {
 			value.NetworkMode = config.VNetNetworkModeLoopback
-		}, "virtual_network.network_mode"},
+		}, "virtual_network.delivery_mode"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {

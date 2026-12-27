@@ -42,12 +42,12 @@ func LoadServer(path string) (ServerConfig, error) {
 		return ServerConfig{}, err
 	}
 	resolveConfigurationPaths(path,
-		&configuration.Authentication.GovernedClientsPath, &configuration.Authentication.ManagedClientsPath,
+		&configuration.Authentication.GovernedClientsDir, &configuration.Authentication.ManagedClientsDir,
 		&configuration.Security.IPDenyFile,
 		&configuration.Transport.QUIC.CertFile, &configuration.Transport.QUIC.KeyFile,
 	)
-	for index := range configuration.Proxies.HTTPS.Certificates {
-		certificate := &configuration.Proxies.HTTPS.Certificates[index]
+	for index := range configuration.Proxies.HTTP.Listeners.HTTPS.Certificates {
+		certificate := &configuration.Proxies.HTTP.Listeners.HTTPS.Certificates[index]
 		resolveConfigurationPaths(path, &certificate.CertFile, &certificate.KeyFile)
 	}
 	if err := validateServer(configuration); err != nil {

@@ -35,8 +35,8 @@ func indexForwardPolicy(configuration config.ServerConfig) *forwardPolicyIndex {
 		policy.clients[forwardIdentity{authentication.ModeGoverned, id}] = config.IndexForwardRules(client.Permissions.Forwards.Rules)
 	}
 	for id, client := range configuration.ManagedClients {
-		if len(client.Permissions.Forwards.Rules) != 0 {
-			policy.clients[forwardIdentity{authentication.ModeManaged, id}] = config.IndexForwardRules(client.Permissions.Forwards.Rules)
+		if len(client.Restrictions.Forwards.Rules) != 0 {
+			policy.clients[forwardIdentity{authentication.ModeManaged, id}] = config.IndexForwardRules(client.Restrictions.Forwards.Rules)
 		} else {
 			policy.clients[forwardIdentity{authentication.ModeManaged, id}] = policy.global
 		}
@@ -137,7 +137,7 @@ func (s *Service) validateGovernedProxies(
 			// Authorize the same effective listeners as the router, including
 			// the implicit HTTP listener when public_schemes is empty.
 			for _, scheme := range []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS} {
-				if declaration.AllowsPublicScheme(scheme) && !publicSchemeAllowed(scheme, permissions.HTTP.PublicSchemes) {
+				if declaration.AllowsPublicScheme(scheme) && !publicSchemeAllowed(scheme, permissions.HTTP.Schemes) {
 					return governedRejection(
 						request.Revision,
 						proxyregistry.ErrorPublicSchemeNotAllowed,

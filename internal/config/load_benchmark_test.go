@@ -16,12 +16,12 @@ func BenchmarkLoadServerUnchangedSources(b *testing.B) {
 				b.Fatal(err)
 			}
 			serverPath := filepath.Join(directory, "server.yaml")
-			serverConfiguration := "authentication:\n  shared_token: benchmark-shared-token-with-more-than-32-characters\n  governed_clients_path: governed\n"
+			serverConfiguration := "authentication:\n  shared:\n    enabled: true\n    token: benchmark-shared-token-with-more-than-32-characters\n  governed_clients_dir: governed\n"
 			if err := os.WriteFile(serverPath, []byte(serverConfiguration), 0o600); err != nil {
 				b.Fatal(err)
 			}
 			for index := range clientCount {
-				clientConfiguration := fmt.Sprintf("authentication:\n  client_id: benchmark-%d\n  token: benchmark-governed-token-with-more-than-32-characters-%d\npermissions:\n  proxies:\n    tcp:\n      port_ranges:\n        - start: 20000\n          end: 20999\n", index, index)
+				clientConfiguration := fmt.Sprintf("authentication:\n  client_id: benchmark-%d\n  token: benchmark-governed-token-with-more-than-32-characters-%d\npermissions:\n  proxies:\n    tcp:\n      - 20000-20999\n", index, index)
 				path := filepath.Join(governedDirectory, fmt.Sprintf("client-%04d.yaml", index))
 				if err := os.WriteFile(path, []byte(clientConfiguration), 0o600); err != nil {
 					b.Fatal(err)

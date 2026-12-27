@@ -81,7 +81,7 @@ func testTransportConfigurations(
 		clientConfiguration.Transport.ServerAddress = address
 	}
 	token := rand.Text() + rand.Text()
-	serverConfiguration.Authentication.SharedToken = &token
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{Enabled: true, Token: token}
 	clientConfiguration.Authentication.Token = token
 	return serverConfiguration, clientConfiguration
 }

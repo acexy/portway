@@ -64,8 +64,8 @@ func validateServer(configuration ServerConfig) error {
 		udp     bool
 	}{
 		{"transport.listen_address", configuration.Transport.ListenAddress, configuration.Transport.Type == transport.TypeQUIC},
-		{"proxies.http.listen_address", configuration.Proxies.HTTP.ListenAddress, false},
-		{"proxies.https.listen_address", configuration.Proxies.HTTPS.ListenAddress, false},
+		{"proxies.http.listeners.http.listen_address", configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress, false},
+		{"proxies.http.listeners.https.listen_address", configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress, false},
 		{"operations.listen_address", configuration.Operations.ListenAddress, false},
 	}
 	for index, listener := range listenerAddresses {
@@ -78,13 +78,13 @@ func validateServer(configuration ServerConfig) error {
 			}
 		}
 	}
-	if err := ValidateHTTPSConfig(configuration.Proxies.HTTPS); err != nil {
+	if err := ValidateHTTPSConfig(configuration.Proxies.HTTP.Listeners.HTTPS); err != nil {
 		return err
 	}
-	if configuration.Proxies.HTTPS.ListenAddress != "" &&
-		len(configuration.Proxies.HTTPS.Certificates) == 0 {
+	if configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress != "" &&
+		len(configuration.Proxies.HTTP.Listeners.HTTPS.Certificates) == 0 {
 		return errors.New(
-			"proxies.https.certificates is required when proxies.https.listen_address is configured",
+			"proxies.http.listeners.https.certificates is required when proxies.http.listeners.https.listen_address is configured",
 		)
 	}
 	if err := validateHTTPConfig(configuration.Proxies.HTTP.HTTPConfig); err != nil {
@@ -99,29 +99,29 @@ func validateServer(configuration ServerConfig) error {
 	if err := validateVirtualNetworkConfig(configuration.VirtualNetwork); err != nil {
 		return err
 	}
-	if strings.TrimSpace(configuration.Security.HTTPClientIPHeader) !=
-		configuration.Security.HTTPClientIPHeader {
+	if strings.TrimSpace(configuration.Security.HTTPSourceIPHeader) !=
+		configuration.Security.HTTPSourceIPHeader {
 		return errors.New(
-			"security.http_client_ip_header must not contain surrounding whitespace",
+			"security.http_source_ip_header must not contain surrounding whitespace",
 		)
 	}
-	if configuration.Security.HTTPClientIPHeader != "" {
+	if configuration.Security.HTTPSourceIPHeader != "" {
 		if configuration.Security.IPDenyFile == "" {
 			return errors.New(
-				"security.http_client_ip_header requires security.ip_deny_file",
+				"security.http_source_ip_header requires security.ip_deny_file",
 			)
 		}
 		if !httpHeaderNamePattern.MatchString(
-			configuration.Security.HTTPClientIPHeader,
+			configuration.Security.HTTPSourceIPHeader,
 		) {
 			return errors.New(
-				"security.http_client_ip_header must be a valid HTTP header name",
+				"security.http_source_ip_header must be a valid HTTP header name",
 			)
 		}
-		if configuration.Proxies.HTTP.ListenAddress == "" &&
-			configuration.Proxies.HTTPS.ListenAddress == "" {
+		if configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress == "" &&
+			configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress == "" {
 			return errors.New(
-				"security.http_client_ip_header requires an HTTP or HTTPS listener",
+				"security.http_source_ip_header requires an HTTP or HTTPS listener",
 			)
 		}
 	}
@@ -195,11 +195,14 @@ func validateClientAuthentication(authentication ClientAuthenticationConfig) err
 }
 
 func validateServerAuthentication(authentication ServerAuthenticationConfig) error {
-	if authentication.SharedToken != nil &&
-		*authentication.SharedToken != "" {
-		if err := validateToken(*authentication.SharedToken); err != nil {
-			return fmt.Errorf("authentication.shared_token: %w", err)
-		}
+	if authentication.Shared.Token == "" {
+		return nil
+	}
+	if !authentication.Shared.Enabled {
+		return errors.New("authentication.shared.token requires authentication.shared.enabled")
+	}
+	if err := validateToken(authentication.Shared.Token); err != nil {
+		return fmt.Errorf("authentication.shared.token: %w", err)
 	}
 	return nil
 }
@@ -231,7 +234,7 @@ func validateConfiguredPublicSchemeAvailability(configuration ServerConfig) erro
 		if client.Permissions.Proxies.HTTP == nil {
 			continue
 		}
-		for _, scheme := range client.Permissions.Proxies.HTTP.PublicSchemes {
+		for _, scheme := range client.Permissions.Proxies.HTTP.Schemes {
 			if err := validatePublicSchemeListener(
 				configuration,
 				scheme,
@@ -267,11 +270,11 @@ func validatePublicSchemeListener(
 ) error {
 	switch scheme {
 	case protocol.HTTPPublicSchemeHTTP:
-		if configuration.Proxies.HTTP.ListenAddress == "" {
+		if configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress == "" {
 			return fmt.Errorf("%s requires the public HTTP listener", owner)
 		}
 	case protocol.HTTPPublicSchemeHTTPS:
-		if configuration.Proxies.HTTPS.ListenAddress == "" {
+		if configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress == "" {
 			return fmt.Errorf("%s requires the public HTTPS listener", owner)
 		}
 	}

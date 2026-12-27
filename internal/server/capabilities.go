@@ -22,10 +22,10 @@ func (s *Service) negotiateCapabilities(
 	configuration := s.configuration.snapshot()
 	forwardConfiguration := configuration.Forwards
 	for _, rule := range forwardConfiguration.Rules {
-		if len(rule.TCP.PortRanges) != 0 {
+		if len(rule.TCP) != 0 {
 			supported[protocol.CapabilityTCPForward] = struct{}{}
 		}
-		if len(rule.UDP.PortRanges) != 0 {
+		if len(rule.UDP) != 0 {
 			supported[protocol.CapabilityUDPForward] = struct{}{}
 		}
 	}

@@ -64,7 +64,7 @@ func (s *Service) synchronizeConfiguration(
 			return s.rejectConfigurationSync(session, envelope.RequestID, request.Revision, rejection)
 		}
 		governed, _ := s.configuration.governedClient(session.clientID)
-		maxActiveForwardLinks = governed.Permissions.Forwards.Limits.MaxActiveLinks
+		maxActiveForwardLinks = governed.Permissions.Forwards.Limits.MaxLinks
 	}
 	if s.forwardRegistry == nil {
 		return protocol.SyncConfigurationResult{}, errors.New("Forward Registry is unavailable")

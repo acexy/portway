@@ -321,7 +321,7 @@ func TestProxySyncRequiresNewRevisionBeforePublication(t *testing.T) {
 
 func TestHTTPClientCapacityUsesAggregateCounter(t *testing.T) {
 	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
-	configuration.MaxConcurrentRequestsPerClient = 1
+	configuration.Limits.MaxConcurrentRequestsPerClient = 1
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	broker := link.NewBroker(ctx)

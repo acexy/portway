@@ -202,7 +202,7 @@ func (s *Service) applyManagedGeneration(
 			sessionID,
 			exchange.controlWriter(),
 			authenticationContext,
-			config.DefaultForwardPermissionLimits().MaxActiveLinks,
+			config.DefaultForwardPermissionLimits().MaxLinks,
 			declarations.Forwards,
 		)
 		if forwardError != nil {

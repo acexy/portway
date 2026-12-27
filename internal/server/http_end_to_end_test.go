@@ -49,9 +49,9 @@ func TestHTTPProxyEndToEnd(t *testing.T) {
 	serverErrors := make(chan error, 1)
 	serverConfiguration := config.DefaultServer()
 	serverConfiguration.Transport.ListenAddress = serverAddress.String()
-	serverConfiguration.Proxies.HTTP.ListenAddress = httpAddress.String()
+	serverConfiguration.Proxies.HTTP.Listeners.HTTP.ListenAddress = httpAddress.String()
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Authentication.SharedToken = &token
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{Enabled: true, Token: token}
 	serverService := NewService(logging.New("test-http-server"), serverConfiguration)
 	go func() { serverErrors <- serverService.Run(serverContext) }()
 
@@ -148,14 +148,14 @@ func TestHTTPSProxyEndToEnd(t *testing.T) {
 	serverErrors := make(chan error, 1)
 	serverConfiguration := config.DefaultServer()
 	serverConfiguration.Transport.ListenAddress = serverAddress.String()
-	serverConfiguration.Proxies.HTTPS.ListenAddress = httpsAddress.String()
+	serverConfiguration.Proxies.HTTP.Listeners.HTTPS.ListenAddress = httpsAddress.String()
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Proxies.HTTPS.Certificates = []config.HTTPSCertificateConfig{{
+	serverConfiguration.Proxies.HTTP.Listeners.HTTPS.Certificates = []config.HTTPSCertificateConfig{{
 		Domains:  []string{"secure.example.com"},
 		CertFile: certificateFile,
 		KeyFile:  keyFile,
 	}}
-	serverConfiguration.Authentication.SharedToken = &token
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{Enabled: true, Token: token}
 	serverService := NewService(logging.New("test-https-server"), serverConfiguration)
 	go func() { serverErrors <- serverService.Run(serverContext) }()
 

@@ -53,7 +53,9 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 ```
 
 客户端发布本地 SSH 和 UDP DNS：
@@ -95,14 +97,16 @@ proxies:
 ```yaml
 proxies:
   http:
-    listen_address: 0.0.0.0:80
-  https:
-    listen_address: 0.0.0.0:443
-    certificates:
-      - domains:
-          - app.example.com
-        cert_file: /path/to/app.example.com.crt
-        key_file: /path/to/app.example.com.key
+    listeners:
+      http:
+        listen_address: 0.0.0.0:80
+      https:
+        listen_address: 0.0.0.0:443
+        certificates:
+          - domains:
+              - app.example.com
+            cert_file: /path/to/app.example.com.crt
+            key_file: /path/to/app.example.com.key
 ```
 
 客户端注册域名：
@@ -128,6 +132,22 @@ DNS 必须将域名指向 `portwayd`。使用 HTTPS 时，SNI 与 HTTP `Host` �
 请求会收到 400。压缩方式由访问者和源站协商。代理拒绝携带正文的 HTTP/1 请求时
 会在发送响应后关闭该连接，避免上传停滞导致错误响应无法及时送达。
 
+## 容量与超时
+
+一般可以省略 `proxies.http.timeouts`、`proxies.http.limits` 和 `proxies.udp`。需要调整时，只填要覆盖的字段。
+
+| 字段（相对于 `proxies`） | 默认值 | 作用 |
+|---|---:|---|
+| `http.timeouts.public_idle_timeout` | `60s` | 公网连接等待下一个请求的时间 |
+| `http.timeouts.backend_idle_timeout` | `90s` | 后端连接在连接池中保持空闲的时间，不影响正在处理的请求和已升级的连接 |
+| `udp.associations.max_per_source_ip` | `128` | 同一公网来源 IP 在本服务端所有 UDP Proxy 上合计可同时占用的关联数 |
+
+将 `backend_idle_timeout` 设为 `0s` 可关闭定时回收。容量不足时，服务端仍可回收空闲连接。
+
+HTTP 和 HTTPS 共享 `proxies.http.limits` 和 `proxies.http.timeouts`。其中 `max_backend_connections` 同时统计活动和空闲后端连接，`max_idle_connections_per_domain` 只限制每个域名的空闲池。每个域名的 HTTP/2 并发流上限 `max_concurrent_http2_streams_per_domain` 不得超过 `max_concurrent_requests_per_domain`，省略时取 128 与域名请求上限的较小值。
+
+`proxies.udp` 下的 `associations`、`pending_associations` 和 `new_associations_per_second` 分别限制关联数量、待建立数量和创建速率。每组用 `max_total` 指定总上限，用 `max_per_client` 和 `max_per_proxy` 限制客户端和单个代理。队列字节数和数据报数量在 `queue` 下配置。省略的子限额随更小的父限额收紧，显式值超过父限额会被拒绝。
+
 ## 镜像 Proxy
 
 镜像 Proxy 将相同的 TCP 字节或 UDP 数据报复制给多个 Governed 或 Managed 客户端。
@@ -152,9 +172,8 @@ proxies:
       - name: telemetry
         type: tcp
         public:
-          port_ranges:
-            - start: 2233
-              end: 2233
+          ports:
+            - 2233
         primary_client_id: governed-primary
         client_ids:
           - governed-primary

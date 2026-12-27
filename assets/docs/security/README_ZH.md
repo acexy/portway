@@ -61,7 +61,7 @@ Governed 和 Managed 客户端离线时仍保留各自的 ClientID。Shared 客�
 该策略覆盖客户端-服务端传输连接和公共代理监听器。对于运行时持有对应连接的已拒绝活跃来源，
 其连接会被关闭。
 
-HTTP 和 HTTPS 可以从同一个可信 Header 获取来源地址。字段为空时，HTTPS 在
+`security.http_source_ip_header` 指定 HTTP 和 HTTPS 共用的可信来源请求头。启用时须配置 `security.ip_deny_file` 和至少一个公网 HTTP 或 HTTPS 入口。字段为空时，HTTPS 在
 TLS 握手前检查 socket peer；配置后，两个入口都改用可信 Header，HTTPS 在
 TLS 解密后检查。仅当可信上游会删除客户端原值、写入已验证来源链且客户端
 无法绕过上游时才能启用。所有同名 Header 合计最多 32 个地址，重复项计入上限。

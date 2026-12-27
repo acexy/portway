@@ -47,7 +47,7 @@ func TestConfigurationErrorsDoNotEchoYAML(t *testing.T) {
 	}
 }
 
-func TestServerSecurityHTTPClientIPHeaderValidation(t *testing.T) {
+func TestServerSecurityHTTPSourceIPHeaderValidation(t *testing.T) {
 	testCases := []struct {
 		name         string
 		header       string
@@ -102,12 +102,12 @@ func TestServerSecurityHTTPClientIPHeaderValidation(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			configuration := DefaultServer()
-			configuration.Security.HTTPClientIPHeader = testCase.header
+			configuration.Security.HTTPSourceIPHeader = testCase.header
 			configuration.Security.IPDenyFile = testCase.denyFile
-			configuration.Proxies.HTTP.ListenAddress = testCase.httpAddress
-			configuration.Proxies.HTTPS.ListenAddress = testCase.httpsAddress
+			configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress = testCase.httpAddress
+			configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress = testCase.httpsAddress
 			if testCase.httpsAddress != "" {
-				configuration.Proxies.HTTPS.Certificates = []HTTPSCertificateConfig{{
+				configuration.Proxies.HTTP.Listeners.HTTPS.Certificates = []HTTPSCertificateConfig{{
 					Domains:  []string{"app.example.com"},
 					CertFile: "server.crt",
 					KeyFile:  "server.key",

@@ -94,7 +94,7 @@ and Forward entries cannot join a mirror group.
 Each group must have:
 
 - a unique `name`;
-- one or more sorted, non-overlapping public `port_ranges` whose concrete ports
+- one or more sorted, non-overlapping public `public.ports` whose concrete ports
   do not overlap another group of the same protocol;
 - `type` set to `tcp` or `udp`;
 - one `primary_client_id` that also appears in `client_ids`;
@@ -112,11 +112,9 @@ proxies:
       - name: telemetry
         type: tcp
         public:
-          port_ranges:
-            - start: 2233
-              end: 2233
-            - start: 2240
-              end: 2249
+          ports:
+            - 2233
+            - "2240-2249"
         primary_client_id: governed-primary
         client_ids:
           - governed-primary
@@ -125,9 +123,8 @@ proxies:
       - name: discovery
         type: udp
         public:
-          port_ranges:
-            - start: 5353
-              end: 5353
+          ports:
+            - 5353
         primary_client_id: managed-primary
         client_ids:
           - managed-primary

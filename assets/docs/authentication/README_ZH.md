@@ -22,6 +22,8 @@ Shared 和 Governed 至少声明一个 Proxy 或 [Forward](../forward/README_ZH.
 
 ## Shared Token
 
+Shared 默认关闭。未启用任何认证来源时，所有客户端均无法认证。服务端设置 `authentication.shared.enabled` 为 `true` 后才会接受 Shared 客户端。启用时若省略 `token` 或将其设为空字符串，服务端会在启动时生成随机值并且只输出一次。请在重启前把它保存到 `authentication.shared.token`。只使用独立认证目录时可省略整个 `shared` 节点。
+
 当一个可信操作者控制完整部署，或者少量地位相同的客户端可以安全共享凭据时，
 使用 Shared Token。
 
@@ -29,7 +31,9 @@ Shared 和 Governed 至少声明一个 Proxy 或 [Forward](../forward/README_ZH.
 
 ```yaml
 authentication:
-  shared_token: REPLACE_TOKEN
+  shared:
+    enabled: true
+    token: REPLACE_TOKEN
 ```
 
 客户端：
@@ -64,7 +68,17 @@ Managed 记录的 ClientID，即使对应客户端已离线。为在用 ID 新�
 
 ```yaml
 authentication:
-  governed_clients_path: ./governed
+  governed_clients_dir: ./governed
+proxies:
+  http:
+    listeners:
+      https:
+        listen_address: ":443"
+        certificates:
+          - domains:
+              - "*.customer-a.example.com"
+            cert_file: ./certs/customer-a.crt
+            key_file: ./certs/customer-a.key
 ```
 
 创建 `governed/customer-a.yaml`：
@@ -77,18 +91,16 @@ authentication:
 permissions:
   proxies:
     tcp:
-      port_ranges:
-        - start: 20000
-          end: 20999
+      - "20000-20999"
     http:
-      public_schemes: [https]
+      schemes: [https]
       domains: [app.customer-a.example.com, "*.customer-a.example.com"]
     limits:
       max_total: 20
       max_tcp: 10
       max_udp: 5
       max_http: 10
-      max_active_links: 100
+      max_links: 100
 ```
 
 文件名只是面向操作者的标签，不要求与 `client_id` 一致。客户端配置匹配的
@@ -118,19 +130,23 @@ Token Proof 通过后，服务端必须在注册 Session 前确认客户端声�
 服务端不会静默发布部分代理。
 
 `permissions.proxies` 中存在的每种协议节点都必须配置非空规则：TCP 和 UDP 至少包含
-一个 `port_ranges` 区间，HTTP 至少包含一个域名；`public_schemes` 留空或
+一个端口或区间，HTTP 至少包含一个域名；`schemes` 留空或
 省略时默认只授权 HTTP。省略协议节点即禁止该协议。配置多个区间可以
 分配互不连续的公网端口段，而不必授权这些区间之间原本不应开放的端口。
 
-Governed 配额字段缺省时使用生产安全默认值：代理总数 20、TCP 代理 10、UDP
+Governed 的代理总数默认为 20、TCP 代理 10、UDP
 代理 5、HTTP 代理 10，以及 Pending 与 Active Link 合计 100。显式配置值必须
-大于零。每客户端代理数量的程序硬上限为 128，Active Link 的程序硬上限为
-512；各类型代理上限不得超过 `max_total`。
+大于零。每客户端代理数量的程序硬上限为 128，Pending 和 Active Link 合计的程序硬上限为
+512；显式设置的各类型代理上限不得超过 `max_total`。省略的类型上限随较低的总上限自动收紧。
+
+`max_links` 按方向分别计算正在建立和已建立的 Link 总数。省略 `permissions` 时不授予任何权限。
 
 `permissions.proxies` 约束公网暴露范围，Forward 目标由独立权限控制。客户端代理声明不会发送 `local`，因此服务端
 不能限制客户端实际访问的私网目标。
 
 ## Managed 客户端
+
+Governed 通过 `permissions.forwards.rules` 授予 Forward 权限，省略时禁止 Forward。Managed 通过 `restrictions.forwards.rules` 收紧服务端声明的目标，省略时仍受全局 `forwards.rules` 约束。只修改限制无需增加 `configuration.revision`。
 
 对于必须由服务端提供完整 Proxy 和 Forward 配置的集中管理节点，使用 Managed 模式。
 
@@ -138,7 +154,7 @@ Governed 配额字段缺省时使用生产安全默认值：代理总数 20、TC
 
 ```yaml
 authentication:
-  managed_clients_path: ./managed
+  managed_clients_dir: ./managed
 ```
 
 创建 `managed/internal-node.yaml`：
@@ -157,7 +173,7 @@ configuration:
         ip: 127.0.0.1
         port: 22
       public:
-        port: 22022
+        port: 22222
 ```
 
 Managed 客户端配置匹配的 ClientID 和 Token，不配置本地声明：
@@ -185,9 +201,11 @@ Managed 模式约束的是 Portway 协议和官方客户端行为。它不是远
 
 ```yaml
 authentication:
-  shared_token: REPLACE_TOKEN
-  governed_clients_path: ./governed
-  managed_clients_path: ./managed
+  shared:
+    enabled: true
+    token: REPLACE_TOKEN
+  governed_clients_dir: ./governed
+  managed_clients_dir: ./managed
 ```
 
 服务端在启动和热加载时检查跨目录 ClientID 唯一性、Token 唯一性、权限、配额和资源冲突。认证通过后通过加密通道返回模式和 ClientID。轮换凭据、调整权限和更新 Managed 配置前，参阅[热加载与连接中断范围](../reload/README_ZH.md)。

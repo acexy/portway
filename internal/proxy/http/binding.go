@@ -127,20 +127,20 @@ func NewBinding(
 		broker:              broker,
 		connectionLimiter:   connectionLimiter,
 		resolve:             resolve,
-		requestBodyTimeout:  configuration.RequestBodyTimeout,
-		upgradeIdleTimeout:  configuration.UpgradeIdleTimeout,
-		maxRequestBodyBytes: configuration.MaxRequestBodyBytes,
+		requestBodyTimeout:  configuration.Timeouts.RequestBodyTimeout,
+		upgradeIdleTimeout:  configuration.Timeouts.UpgradeIdleTimeout,
+		maxRequestBodyBytes: configuration.Limits.MaxRequestBodyBytes,
 	}
 	protocols := new(stdhttp.Protocols)
 	protocols.SetHTTP1(true)
 	binding.transport = &stdhttp.Transport{
 		Protocols:              protocols,
 		DisableCompression:     true,
-		MaxIdleConns:           configuration.MaxIdleConnections,
-		MaxIdleConnsPerHost:    configuration.MaxIdleConnectionsPerDomain,
-		MaxResponseHeaderBytes: int64(configuration.MaxHeaderBytes),
-		IdleConnTimeout:        configuration.IdleConnectionTimeout,
-		ResponseHeaderTimeout:  configuration.ResponseHeaderTimeout,
+		MaxIdleConns:           configuration.Limits.MaxBackendConnections,
+		MaxIdleConnsPerHost:    configuration.Limits.MaxIdleConnectionsPerDomain,
+		MaxResponseHeaderBytes: int64(configuration.Limits.MaxHeaderBytes),
+		IdleConnTimeout:        configuration.Timeouts.BackendIdleTimeout,
+		ResponseHeaderTimeout:  configuration.Timeouts.ResponseHeaderTimeout,
 		DialContext:            binding.dialContext,
 	}
 	binding.unregisterPool = connectionLimiter.register(binding.transport)
@@ -246,9 +246,9 @@ func (binding *Binding) Acquire(
 ) (context.Context, bool) {
 	binding.mutex.Lock()
 	defer binding.mutex.Unlock()
-	if binding.activeRequests >= configuration.MaxConcurrentRequestsPerDomain ||
-		(http2 && binding.activeHTTP2 >= configuration.MaxConcurrentHTTP2Streams) ||
-		(upgrade && binding.activeUpgrades >= configuration.MaxUpgradeConnectionsPerDomain) {
+	if binding.activeRequests >= configuration.Limits.MaxConcurrentRequestsPerDomain ||
+		(http2 && binding.activeHTTP2 >= configuration.Limits.MaxConcurrentHTTP2StreamsPerDomain) ||
+		(upgrade && binding.activeUpgrades >= configuration.Limits.MaxUpgradeConnectionsPerDomain) {
 		return nil, false
 	}
 	binding.activeRequests++

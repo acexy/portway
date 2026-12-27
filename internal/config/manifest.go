@@ -49,8 +49,8 @@ func serverSourceManifest(configuration ServerConfig) (sourceManifest, error) {
 	}
 	hasher := newSourceDigest(configuration.SourcePath, data)
 	paths := []string{
-		configuration.Authentication.GovernedClientsPath,
-		configuration.Authentication.ManagedClientsPath,
+		configuration.Authentication.GovernedClientsDir,
+		configuration.Authentication.ManagedClientsDir,
 	}
 	for _, directory := range paths {
 		if err := scanAuthenticationFiles(directory, hasher, nil); err != nil {

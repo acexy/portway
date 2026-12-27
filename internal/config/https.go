@@ -15,13 +15,13 @@ const (
 func ValidateHTTPSConfig(configuration HTTPSConfig) error {
 	if len(configuration.Certificates) > maximumHTTPSCertificates {
 		return fmt.Errorf(
-			"https.certificates must contain at most %d entries",
+			"proxies.http.listeners.https.certificates must contain at most %d entries",
 			maximumHTTPSCertificates,
 		)
 	}
 	configuredDomains := make(map[string]struct{})
 	for certificateIndex, certificate := range configuration.Certificates {
-		field := fmt.Sprintf("https.certificates[%d]", certificateIndex)
+		field := fmt.Sprintf("proxies.http.listeners.https.certificates[%d]", certificateIndex)
 		if len(certificate.Domains) == 0 {
 			return fmt.Errorf("%s.domains must not be empty", field)
 		}

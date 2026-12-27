@@ -133,8 +133,8 @@ func (s *Service) Run(ctx context.Context) error {
 		s.logger.WithComponent("proxy_registry"),
 		configuration.Proxies.BindIP,
 		s.linkBroker,
-		configuration.Proxies.HTTP.ListenAddress != "",
-		configuration.Proxies.HTTPS.ListenAddress != "",
+		configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress != "",
+		configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress != "",
 		configuration.Proxies.HTTP.HTTPConfig,
 		configuration.Proxies.UDP,
 		sourceFilter,
@@ -173,7 +173,7 @@ func (s *Service) Run(ctx context.Context) error {
 			continue
 		}
 		sessions.Go(func() { s.serveHTTP(server, listener, listenerErrors) })
-		servers = append(servers, httpShutdown{server, configuration.Proxies.HTTP.GracefulShutdownTimeout})
+		servers = append(servers, httpShutdown{server, configuration.Proxies.HTTP.Timeouts.GracefulShutdownTimeout})
 		if scheme == protocol.HTTPPublicSchemeHTTPS {
 			sessions.Go(func() { s.watchHTTPSCertificate(sessionContext) })
 		}
@@ -220,11 +220,11 @@ func (s *Service) logServerStarted(configuration config.ServerConfig) {
 		"event":          "server_started",
 		"listen_address": configuration.Transport.ListenAddress,
 	}
-	if configuration.Proxies.HTTP.ListenAddress != "" {
-		fields["http_listen_address"] = configuration.Proxies.HTTP.ListenAddress
+	if configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress != "" {
+		fields["http_listen_address"] = configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress
 	}
-	if configuration.Proxies.HTTPS.ListenAddress != "" {
-		fields["https_listen_address"] = configuration.Proxies.HTTPS.ListenAddress
+	if configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress != "" {
+		fields["https_listen_address"] = configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress
 	}
 	s.logger.InfoWithFields("server started", fields)
 }

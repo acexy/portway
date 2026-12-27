@@ -69,7 +69,7 @@ func TestPerformanceSoak(t *testing.T) {
 	udpProxyAddress := reserveUDPAddress(t)
 	httpProxyAddress := reserveTCPAddress(t)
 	serverConfiguration, clientConfiguration := testTransportConfigurations(t, transportType)
-	serverConfiguration.Proxies.HTTP.ListenAddress = httpProxyAddress.String()
+	serverConfiguration.Proxies.HTTP.Listeners.HTTP.ListenAddress = httpProxyAddress.String()
 	clientConfiguration.Authentication.ClientID = "soak-" + string(transportType)
 	clientConfiguration.Proxies = []config.ProxyConfig{
 		{

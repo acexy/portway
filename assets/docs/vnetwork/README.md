@@ -128,33 +128,26 @@ TCP/UDP allowlist for that endpoint:
 ```yaml
 virtual_network:
   enabled: true
-  network_mode: tun
+  delivery_mode: tun
   cidr: 172.20.0.0/16
   server_ip: 172.20.0.1
   packet_channels: 4
   server_ports:
     tcp:
-      port_ranges:
-        - start: 22
-          end: 22
-    udp:
-      port_ranges: []
+      - 22
+
   nodes:
     - client_id: managed-a
       ip: 172.20.0.2
       ports:
         tcp:
-          port_ranges:
-            - start: 8080
-              end: 8080
-        udp:
-          port_ranges: []
+          - 8080
 ```
 
-The referenced ClientID must exist in `managed_clients_path`. `packet_channels`
+The referenced ClientID must exist in `managed_clients_dir`. `packet_channels`
 defaults to 4 and accepts 1 through 8 for both TCP and QUIC transport.
 
-`network_mode` defaults to `tun`. In this mode an application must listen on the
+`delivery_mode` defaults to `tun`. In this mode an application must listen on the
 machine's virtual IP or a wildcard address that covers it. With `loopback`,
 Portway terminates authorized inbound TCP/UDP in its userspace stack and connects
 to the same port on `127.0.0.1`. The server owns

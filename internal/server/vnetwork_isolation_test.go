@@ -28,7 +28,7 @@ func TestVNetDestinationFailureDoesNotFailSource(t *testing.T) {
 		configuration.Nodes = []config.VNetNodeConfig{
 			{ClientID: "source", IP: "172.20.0.2"},
 			{ClientID: "target", IP: "172.20.0.3", Ports: config.VNetPortPermissions{
-				TCP: config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 80, End: 80}}},
+				TCP: config.PortList{{Start: 80, End: 80}},
 			}},
 		}
 		runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, newBlockingVNetDevice())

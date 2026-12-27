@@ -486,8 +486,8 @@ func newEndpointPolicy(clientID string, ports config.VNetPortPermissions) endpoi
 	return endpointPolicy{
 		clientID:   clientID,
 		generation: &nodeGeneration{online: clientID == ""},
-		tcp:        append([]config.PortRange(nil), ports.TCP.PortRanges...),
-		udp:        append([]config.PortRange(nil), ports.UDP.PortRanges...),
+		tcp:        append([]config.PortRange(nil), ports.TCP...),
+		udp:        append([]config.PortRange(nil), ports.UDP...),
 	}
 }
 

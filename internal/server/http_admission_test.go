@@ -157,7 +157,7 @@ func TestPublicHTTPHeaderDeadlineReleasesAdmissionSlot(t *testing.T) {
 		listener := &queuedHTTPListener{make(chan net.Conn, 1), make(chan struct{})}
 		configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
 		var handled atomic.Bool
-		server := &http.Server{ReadHeaderTimeout: configuration.ReadHeaderTimeout, Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { handled.Store(true) })}
+		server := &http.Server{ReadHeaderTimeout: configuration.Timeouts.ReadHeaderTimeout, Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { handled.Store(true) })}
 		done := make(chan error, 1)
 		go func() { done <- server.Serve(admission.wrap(listener, nil)) }()
 		serverSide, visitor := net.Pipe()
@@ -166,7 +166,7 @@ func TestPublicHTTPHeaderDeadlineReleasesAdmissionSlot(t *testing.T) {
 		if _, err := visitor.Write([]byte("GET / HTTP/1.1\r\nHost: incomplete")); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(configuration.ReadHeaderTimeout + time.Second)
+		time.Sleep(configuration.Timeouts.ReadHeaderTimeout + time.Second)
 		synctest.Wait()
 		admission.mutex.Lock()
 		remaining := len(admission.connections)

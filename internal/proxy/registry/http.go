@@ -126,10 +126,10 @@ func (manager *Registry) ServeHTTP(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	var requests context.Context
-	allowed := manager.httpActiveRequests < manager.httpConfiguration.MaxConcurrentRequests &&
-		state.httpActiveRequests < manager.httpConfiguration.MaxConcurrentRequestsPerClient &&
-		(!upgrade || (manager.httpActiveUpgrades < manager.httpConfiguration.MaxUpgradeConnections &&
-			state.httpActiveUpgrades < manager.httpConfiguration.MaxUpgradeConnectionsPerClient))
+	allowed := manager.httpActiveRequests < manager.httpConfiguration.Limits.MaxConcurrentRequests &&
+		state.httpActiveRequests < manager.httpConfiguration.Limits.MaxConcurrentRequestsPerClient &&
+		(!upgrade || (manager.httpActiveUpgrades < manager.httpConfiguration.Limits.MaxUpgradeConnections &&
+			state.httpActiveUpgrades < manager.httpConfiguration.Limits.MaxUpgradeConnectionsPerClient))
 	if allowed {
 		requests, allowed = binding.runtime.Acquire(upgrade, http2, manager.httpConfiguration)
 	}

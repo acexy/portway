@@ -1,7 +1,7 @@
 # Portway managed client authentication record.
 #
 # Place this file in the directory configured by
-# authentication.managed_clients_path in server.yaml.
+# authentication.managed_clients_dir in server.yaml.
 #
 # The file name is an operator-facing label and does not need to match
 # client_id. ClientIDs must still be unique across all authentication records.
@@ -15,110 +15,60 @@ authentication:
   # more than 32 UTF-8 characters and remain globally unique. Prefer an
   # automatically generated 256-bit value and never commit a production Token.
   # Hot-reloading this Token disconnects only this ClientID.
-  token: PORTWAY_TOKEN_REQUIRED
+  token: YOUR_MANAGED_TOKEN
 
-# Optional Managed Forward permission boundary.
-# Managed Forward targets always remain inside server.yaml forwards.rules. This
-# optional rule set may narrow that global boundary further, but never expand
-# it. Omit it to use only the global boundary. Rules are allowed only when this
-# record contains at least one configuration.forwards entry. Permission-only
-# changes are part of the atomic server snapshot and do not require a revision
-# increase. If a tighter rule no longer authorizes any configured target, the
-# complete reload candidate is rejected rather than silently removing it.
-permissions:
-  forwards:
-    rules:
-      - ip_range: 10.40.0.0/16
-        tcp:
-          port_ranges:
-            - start: 5432
-              end: 5432
+# Optional. Use only with configuration.forwards. Each restriction must fit one global rule.
+# Omission uses the global rules. A restriction that excludes a declared target rejects the snapshot.
+# restrictions:
+#   forwards:
+#     rules:
+#       - cidr: 10.20.1.15/32
+#         tcp:
+#           - 5432
 
-# * Required. Complete server-owned client configuration.
-# A managed client must not define local proxies or forwards in client.yaml; it
-# receives both complete sets after authentication and cannot override them.
+# The server supplies the full declarations. Omit proxies and forwards in client.yaml.
 configuration:
-  # * Required. Monotonically increasing configuration revision.
-  # Allowed values: positive integers greater than zero. Increment it whenever
-  # configuration.proxies or configuration.forwards changes. Reusing a revision
-  # with different content or decreasing it rejects the complete reload
-  # candidate. Permission-only changes do not require an increment.
+  # Required positive revision. Increment when proxies or forwards change, including rollbacks.
+  # Changing only restrictions does not require a new revision. Names must be unique across both lists.
   revision: 1
 
-  # Optional. Complete desired proxy set. Defaults to empty, which means that
-  # this client exposes no proxies. Hard maximum: 128 entries across TCP, UDP,
-  # and HTTP. HTTPS uses the same type=http entries and is not a fourth proxy
-  # type. Names must be unique within this record. Exceeding the hard
-  # maximum prevents server startup or rejects the hot-reload candidate.
-  # Across all Managed records, TCP remote ports, UDP remote ports, and HTTP
-  # domains must each be globally unique. TCP and UDP may use the same numeric
-  # port because they are different network protocols. These resources remain
-  # reserved for this Managed ClientID even while the client is offline. If this
-  # ClientID belongs to a Managed mirror group in server.yaml, this set must
-  # contain exactly one Proxy with the matching type and public port for every
-  # public port in that group; mirror membership does not create those entries.
+  # Optional. Up to 128 proxies. Public resources stay reserved while offline. Only members
+  # of a mirror group can share ports. Every member must declare each port in its group.
   proxies:
-    # TCP example.
     - name: ssh
-      # * Required. Selects end-to-end proxy semantics carried between
-      # portwayd and portway, not a public listener scheme. Allowed values:
-      # tcp, udp, http. Public TLS terminates at portwayd, so there is no https
-      # proxy type.
       type: tcp
-      # Optional. Defaults to 127.0.0.1. It may be another canonical IP address
-      # reachable by the client; hostnames are not accepted.
       local:
         ip: 127.0.0.1
         port: 22
       public:
-        port: 22022
+        port: 22222
 
-    # UDP example.
-    - name: dns
-      type: udp
-      # Optional. Defaults to 127.0.0.1. Must be a canonical IP address.
-      local:
-        ip: 127.0.0.1
-        port: 53
-      public:
-        port: 5353
+    # - name: dns
+    #   type: udp
+    #   local:
+    #     port: 53
+    #   public:
+    #     port: 5354
 
-    # HTTP/HTTPS public entry example. This one domain binding is served by
-    # every enabled public HTTP or HTTPS listener. HTTPS additionally requires
-    # the server SNI certificate set to cover this domain. TLS terminates at
-    # portwayd, which always forwards plain HTTP to the managed local target.
-    - name: web
-      type: http
-      # Optional. Defaults to 127.0.0.1. Must be a canonical IP address.
-      local:
-        ip: 127.0.0.1
-        port: 8080
-      public:
-        # Optional for http. Empty or omitted defaults to [http]. Explicit values
-        # must be unique and may be http or https. Every requested listener must
-        # be enabled globally. Not allowed for tcp or udp.
-        schemes:
-          - https
-        domain: app.example.com
+    # HTTP defaults to public.schemes [http]. HTTPS requires the listener and certificate for this name.
+    # TLS terminates on the server. The local target speaks HTTP. local.ip defaults to 127.0.0.1.
+    # - name: web
+    #   type: http
+    #   local:
+    #     port: 8080
+    #   public:
+    #     schemes:
+    #       - https
+    #     domain: managed.apps.example.com
 
-# Optional. Complete desired Managed Forward set. Defaults to empty. The client
-# must not define local forwards.
-  # Names are unique across this record's proxies and forwards. listen remains
-  # client-side; target is checked
-  # against the server-wide and optional Managed rule sets. Changing or removing
-  # an entry uses Prepare/Activate and automatically closes affected connections.
-  forwards:
-    - name: database
-      # * Required. Allowed values: tcp, udp.
-      type: tcp
-      # * Required. Canonical client-side listening IP; no hostname.
-      listen:
-        ip: 127.0.0.1
-        # * Required. Range 1-65535.
-        port: 15432
-      # * Required. Use a canonical unicast IP reachable from portwayd.
-      # Hostnames, IPv4-mapped IPv6 addresses and IPv6 zones are invalid.
-      target:
-        ip: 10.40.1.20
-        # * Required. Range 1-65535.
-        port: 5432
+  # Optional. Up to 128 TCP/UDP forwards. The client binds listen.ip and listen.port.
+  # The server dials target.ip and target.port. Use a canonical unicast IP and an allowed port.
+  # forwards:
+  #   - name: database
+  #     type: tcp
+  #     listen:
+  #       ip: 127.0.0.1
+  #       port: 15432
+  #     target:
+  #       ip: 10.20.1.15
+  #       port: 5432

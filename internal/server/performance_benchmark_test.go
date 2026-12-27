@@ -225,7 +225,7 @@ func BenchmarkHTTPProxyEndToEnd(b *testing.B) {
 			backendAddress := backend.Listener.Addr().(*net.TCPAddr)
 			httpAddress := reserveTCPAddress(b)
 			serverConfiguration, clientConfiguration := testTransportConfigurations(b, transportType)
-			serverConfiguration.Proxies.HTTP.ListenAddress = httpAddress.String()
+			serverConfiguration.Proxies.HTTP.Listeners.HTTP.ListenAddress = httpAddress.String()
 			clientConfiguration.Authentication.ClientID = "benchmark-http-" + string(transportType)
 			clientConfiguration.Proxies = []config.ProxyConfig{{
 				Name: "web", Type: "http",
@@ -249,8 +249,8 @@ func BenchmarkHTTPSProxyEndToEnd(b *testing.B) {
 	httpsAddress := reserveTCPAddress(b)
 	certificateFile, keyFile := writeServerCertificateForDNSNames(b, "benchmark.example.com")
 	serverConfiguration, clientConfiguration := testTransportConfigurations(b, transport.TypeTCP)
-	serverConfiguration.Proxies.HTTPS.ListenAddress = httpsAddress.String()
-	serverConfiguration.Proxies.HTTPS.Certificates = []config.HTTPSCertificateConfig{{
+	serverConfiguration.Proxies.HTTP.Listeners.HTTPS.ListenAddress = httpsAddress.String()
+	serverConfiguration.Proxies.HTTP.Listeners.HTTPS.Certificates = []config.HTTPSCertificateConfig{{
 		Domains: []string{"benchmark.example.com"}, CertFile: certificateFile, KeyFile: keyFile,
 	}}
 	clientConfiguration.Authentication.ClientID = "benchmark-https"

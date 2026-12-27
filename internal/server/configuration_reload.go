@@ -175,7 +175,7 @@ func (s *Service) applyConfigurationCandidate(
 
 	if changes.httpsCertificates {
 		s.httpsCertificates.publish(
-			candidate.Proxies.HTTPS,
+			candidate.Proxies.HTTP.Listeners.HTTPS,
 			prepared.httpsCertificates,
 			prepared.httpsDigest,
 		)
@@ -246,30 +246,27 @@ func (s *Service) applyConfigurationCandidate(
 	s.logger.WithComponent("config_reload").InfoWithFields(
 		"configuration reload applied",
 		map[string]any{
-			"event":                     "config_reload_applied",
-			"config_file":               candidate.SourcePath,
-			"governed_clients_path":     candidate.Authentication.GovernedClientsPath,
-			"managed_clients_path":      candidate.Authentication.ManagedClientsPath,
-			"old_generation":            current.Generation,
-			"new_generation":            candidate.Generation,
-			"log_level_changed":         changes.logLevel,
-			"https_certificate_changed": changes.httpsCertificates,
-			"shared_authentication_changed": !reflect.DeepEqual(
-				candidate.Authentication.SharedToken,
-				current.Authentication.SharedToken,
-			),
-			"governed_added":          governedAdded,
-			"governed_changed":        governedChanged,
-			"governed_removed":        governedRemoved,
-			"managed_added":           managedAdded,
-			"managed_changed":         managedChanged,
-			"managed_removed":         managedRemoved,
-			"managed_rollouts":        rolloutCount,
-			"tokens_changed":          tokensChanged,
-			"virtual_network_changed": changes.virtualNetwork,
-			"all_credentials_revoked": allCredentialsRevoked,
-			"revoked_authentications": len(revokedContexts),
-			"revoked_sessions":        len(revokedSessions),
+			"event":                         "config_reload_applied",
+			"config_file":                   candidate.SourcePath,
+			"governed_clients_dir":          candidate.Authentication.GovernedClientsDir,
+			"managed_clients_dir":           candidate.Authentication.ManagedClientsDir,
+			"old_generation":                current.Generation,
+			"new_generation":                candidate.Generation,
+			"log_level_changed":             changes.logLevel,
+			"https_certificate_changed":     changes.httpsCertificates,
+			"shared_authentication_changed": candidate.Authentication.Shared != current.Authentication.Shared,
+			"governed_added":                governedAdded,
+			"governed_changed":              governedChanged,
+			"governed_removed":              governedRemoved,
+			"managed_added":                 managedAdded,
+			"managed_changed":               managedChanged,
+			"managed_removed":               managedRemoved,
+			"managed_rollouts":              rolloutCount,
+			"tokens_changed":                tokensChanged,
+			"virtual_network_changed":       changes.virtualNetwork,
+			"all_credentials_revoked":       allCredentialsRevoked,
+			"revoked_authentications":       len(revokedContexts),
+			"revoked_sessions":              len(revokedSessions),
 		},
 	)
 	return nil
@@ -280,7 +277,7 @@ func authenticationTokensChanged(
 	candidate config.ServerConfig,
 ) bool {
 	// Compare identities in place without building a second map of credentials.
-	return !reflect.DeepEqual(current.Authentication.SharedToken, candidate.Authentication.SharedToken) ||
+	return current.Authentication.Shared != candidate.Authentication.Shared ||
 		!maps.EqualFunc(current.GovernedClients, candidate.GovernedClients, func(a, b config.GovernedClientConfig) bool {
 			return a.Authentication == b.Authentication
 		}) ||
@@ -401,7 +398,11 @@ func changedYAMLValue(prefix string, current reflect.Value, candidate reflect.Va
 		if reflect.DeepEqual(current.Field(index).Interface(), candidate.Field(index).Interface()) {
 			continue
 		}
-		name := strings.Split(valueType.Field(index).Tag.Get("yaml"), ",")[0]
+		tag := valueType.Field(index).Tag.Get("yaml")
+		if tag == ",inline" {
+			return changedYAMLValue(prefix, current.Field(index), candidate.Field(index))
+		}
+		name := strings.Split(tag, ",")[0]
 		if name == "" || name == "-" {
 			name = valueType.Field(index).Name
 		}

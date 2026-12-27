@@ -53,12 +53,12 @@ func runUDPMirrorProxyEndToEnd(t *testing.T, serverConfiguration config.ServerCo
 	primaryToken := "udp-primary-token-with-at-least-32-random-bytes"
 	mirrorToken := "udp-mirror-token-with-at-least-32-random-bytes"
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Authentication.SharedToken = nil
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{}
 	permission := func(clientID string, token string) config.GovernedClientConfig {
 		return config.GovernedClientConfig{
 			Authentication: config.ClientAuthenticationConfig{ClientID: clientID, Token: token},
 			Permissions: config.GovernedPermissions{Proxies: config.GovernedProxyPermissions{
-				UDP:    &config.ProxyPermission{PortRanges: []config.PortRange{{Start: proxyPort, End: proxyPort}}},
+				UDP:    config.PortList{{Start: proxyPort, End: proxyPort}},
 				Limits: config.DefaultProxyPermissionLimits(),
 			}},
 		}

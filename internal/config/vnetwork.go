@@ -18,7 +18,7 @@ const (
 func validateVirtualNetworkConfig(configuration VirtualNetworkConfig) error {
 	if configuration.NetworkMode != "" && configuration.NetworkMode != VNetNetworkModeTUN &&
 		configuration.NetworkMode != VNetNetworkModeLoopback {
-		return errors.New("virtual_network.network_mode must be tun or loopback")
+		return errors.New("virtual_network.delivery_mode must be tun or loopback")
 	}
 	network, err := packet.ParseNetwork(configuration.CIDR)
 	if err != nil {
@@ -105,12 +105,12 @@ func VNetNode(configuration VirtualNetworkConfig, clientID string) (VNetNodeConf
 }
 
 func validateVNetPorts(field string, ports VNetPortPermissions) error {
-	if err := validateSortedPortRanges(field+".tcp.port_ranges", ports.TCP.PortRanges); err != nil {
+	if err := validateSortedPortRanges(field+".tcp", ports.TCP); err != nil {
 		return err
 	}
-	return validateSortedPortRanges(field+".udp.port_ranges", ports.UDP.PortRanges)
+	return validateSortedPortRanges(field+".udp", ports.UDP)
 }
 
 func vnetPortsConfigured(ports VNetPortPermissions) bool {
-	return len(ports.TCP.PortRanges) != 0 || len(ports.UDP.PortRanges) != 0
+	return len(ports.TCP) != 0 || len(ports.UDP) != 0
 }

@@ -86,7 +86,7 @@ func (s *Service) handleAdmittedConnection(
 	maxActiveLinks := 0
 	if inbound.Authentication.Mode == authentication.ModeGoverned {
 		governed, _ := s.configuration.governedClient(clientHello.ClientID)
-		maxActiveLinks = governed.Permissions.Proxies.Limits.MaxActiveLinks
+		maxActiveLinks = governed.Permissions.Proxies.Limits.MaxLinks
 	}
 	retirePrevious := s.proxyRegistry.TransferSession(
 		clientHello.ClientID, sessionID, writer, inbound.Authentication, maxActiveLinks,

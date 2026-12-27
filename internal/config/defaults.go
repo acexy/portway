@@ -46,26 +46,30 @@ func DefaultServer() ServerConfig {
 		Proxies: ServerProxyConfig{
 			BindIP: "0.0.0.0",
 			HTTP: HTTPProxyConfig{HTTPConfig: HTTPConfig{
-				ReadHeaderTimeout:              httpDefaultReadHeaderTimeout,
-				RequestBodyTimeout:             0,
-				PublicIdleTimeout:              time.Minute,
-				GracefulShutdownTimeout:        httpDefaultGracefulShutdownTimeout,
-				MaxHeaderBytes:                 httpDefaultMaxHeaderBytes,
-				MaxRequestBodyBytes:            0,
-				MaxConcurrentRequests:          httpDefaultMaxConcurrentRequests,
-				MaxConcurrentRequestsPerClient: httpDefaultMaxConcurrentRequestsPerClient,
-				MaxConcurrentRequestsPerDomain: httpDefaultMaxConcurrentRequestsPerDomain,
-				MaxIdleConnections:             httpDefaultMaxIdleConnections,
-				MaxIdleConnectionsPerDomain:    httpDefaultMaxIdleConnectionsPerDomain,
-				MaxUpgradeConnections:          httpDefaultMaxUpgradeConnections,
-				MaxUpgradeConnectionsPerClient: httpDefaultMaxUpgradeConnectionsPerClient,
-				MaxUpgradeConnectionsPerDomain: httpDefaultMaxUpgradeConnectionsPerDomain,
-				MaxConcurrentHTTP2Streams:      httpDefaultMaxConcurrentHTTP2Streams,
-				UpgradeIdleTimeout:             0,
+				Timeouts: HTTPTimeouts{
+					ReadHeaderTimeout:       httpDefaultReadHeaderTimeout,
+					RequestBodyTimeout:      0,
+					PublicIdleTimeout:       time.Minute,
+					BackendIdleTimeout:      httpDefaultBackendIdleTimeout,
+					GracefulShutdownTimeout: httpDefaultGracefulShutdownTimeout,
+				},
+				Limits: HTTPLimits{
+					MaxHeaderBytes:                     httpDefaultMaxHeaderBytes,
+					MaxRequestBodyBytes:                0,
+					MaxConcurrentRequests:              httpDefaultMaxConcurrentRequests,
+					MaxConcurrentRequestsPerClient:     httpDefaultMaxConcurrentRequestsPerClient,
+					MaxConcurrentRequestsPerDomain:     httpDefaultMaxConcurrentRequestsPerDomain,
+					MaxBackendConnections:              httpDefaultMaxBackendConnections,
+					MaxIdleConnectionsPerDomain:        httpDefaultMaxIdleConnectionsPerDomain,
+					MaxUpgradeConnections:              httpDefaultMaxUpgradeConnections,
+					MaxUpgradeConnectionsPerClient:     httpDefaultMaxUpgradeConnectionsPerClient,
+					MaxUpgradeConnectionsPerDomain:     httpDefaultMaxUpgradeConnectionsPerDomain,
+					MaxConcurrentHTTP2StreamsPerDomain: httpDefaultMaxConcurrentHTTP2StreamsPerDomain,
+				},
 			}},
 			UDP: DefaultUDPConfig(),
 		},
-		Forwards: ForwardServerConfig{UDP: DefaultUDPConfig()},
+		Forwards: ForwardServerConfig{UDP: ForwardUDPConfig(DefaultUDPConfig())},
 		VirtualNetwork: VirtualNetworkConfig{
 			NetworkMode:    VNetNetworkModeTUN,
 			CIDR:           "172.20.0.0/16",
@@ -78,26 +82,20 @@ func DefaultServer() ServerConfig {
 
 // NeedsGeneratedSharedToken distinguishes an empty entry from disabled Shared authentication.
 func (authentication ServerAuthenticationConfig) NeedsGeneratedSharedToken() bool {
-	if authentication.SharedToken != nil {
-		return *authentication.SharedToken == ""
-	}
-	return authentication.GovernedClientsPath == "" && authentication.ManagedClientsPath == ""
+	return authentication.Shared.Enabled && authentication.Shared.Token == ""
 }
 
 // EnsureServerToken resolves the effective Shared credential once at startup.
 func EnsureServerToken(configuration *ServerConfig) (string, bool, error) {
 	if !configuration.Authentication.NeedsGeneratedSharedToken() {
-		if configuration.Authentication.SharedToken == nil {
-			return "", false, nil
-		}
-		return *configuration.Authentication.SharedToken, false, nil
+		return configuration.Authentication.Shared.Token, false, nil
 	}
 
 	token, err := GenerateToken()
 	if err != nil {
 		return "", false, err
 	}
-	configuration.Authentication.SharedToken = &token
+	configuration.Authentication.Shared.Token = token
 	configuration.SharedTokenGenerated = true
 	return token, true, nil
 }

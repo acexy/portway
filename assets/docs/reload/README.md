@@ -11,8 +11,8 @@ When `portwayd` starts from an explicit configuration file, it scans every
 three seconds:
 
 - the active server YAML file;
-- `authentication.governed_clients_path`;
-- `authentication.managed_clients_path`;
+- `authentication.governed_clients_dir`;
+- `authentication.managed_clients_dir`;
 - ordinary `*.yaml` files directly inside those directories.
 
 Portway scans only the first level of authentication directories and rejects symbolic links.
@@ -36,20 +36,15 @@ The candidate is all-or-nothing. If one newly added client file is valid and a
 second file is invalid, neither file is published. The previous generation,
 sessions, listeners, bindings, and proxy behavior remain active.
 
-If startup generated the Shared Token because `shared_token` was empty or was
-omitted without independent authentication directories, later scans reuse that
-same effective Token. To switch from disabled Shared authentication or an
-explicit Token to automatic generation, restart the server. This also applies
-when removing the last authentication directory while omitting `shared_token`.
-To enable Shared access during reload, supply an explicit Token.
+Shared access requires `authentication.shared.enabled` to be `true`. Reload reuses a token generated at startup. Switching from disabled access or an explicit token to automatic generation requires a restart. To enable Shared during reload, set `authentication.shared.token` as well. Removing an authentication directory never enables Shared access.
 
 ## Which changes require a restart?
 
 | When changes take effect | Server settings |
 |---|---|
 | Online | `log_level`, explicit Shared Token, authentication directories and records, client permissions and quotas, Managed declarations, [mirror groups](../proxy-mirroring/README.md), [Forward](../forward/README.md) rules, switch and UDP parameters |
-| Conditional | [VNet](../vnetwork/README.md) reloads online except for changes to the effective `virtual_network.network_mode`. With HTTPS running, `proxies.https.certificates` entries, paths and contents can change together. Invalid certificates leave the previous set in use. |
-| Restart | `transport.*` (including QUIC certificates), `proxies.bind_ip`, `proxies.http.*`, `proxies.https.listen_address`, `proxies.udp.*`, `security.*` and `operations.*`. |
+| Conditional | [VNet](../vnetwork/README.md) reloads online except for changes to the effective `virtual_network.delivery_mode`. With HTTPS running, `proxies.http.listeners.https.certificates` entries, paths and contents can change together. Invalid certificates leave the previous set in use. |
+| Restart | `transport.*` (including QUIC certificates), `proxies.bind_ip`, `proxies.http.timeouts.*`, `proxies.http.limits.*`, `proxies.http.listeners.http.listen_address`, `proxies.http.listeners.https.listen_address`, `proxies.udp.*`, `security.*` and `operations.*`. |
 
 A `restart_required` error rejects the entire update. Deny-list contents [refresh separately](../security/README.md).
 Restart `portway` after editing its local YAML. Reconnecting does not reread the file.

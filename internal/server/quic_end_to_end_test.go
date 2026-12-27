@@ -43,7 +43,7 @@ func TestHTTPProxyOverQUICEndToEnd(t *testing.T) {
 
 	serverConfiguration, clientConfiguration := testTransportConfigurations(t, transport.TypeQUIC)
 	httpAddress := reserveTCPAddress(t)
-	serverConfiguration.Proxies.HTTP.ListenAddress = httpAddress.String()
+	serverConfiguration.Proxies.HTTP.Listeners.HTTP.ListenAddress = httpAddress.String()
 	clientConfiguration.Authentication.ClientID = "http-quic-end-to-end-client"
 	clientConfiguration.Proxies = []config.ProxyConfig{{
 		Name: "web", Type: "http",

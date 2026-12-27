@@ -70,9 +70,9 @@ func validateProxyMirrorGroups(
 			return fmt.Errorf("%s.type must be tcp or udp", field)
 		}
 		if len(group.Public.PortRanges) == 0 {
-			return fmt.Errorf("%s.public.port_ranges must not be empty", field)
+			return fmt.Errorf("%s.public.ports must not be empty", field)
 		}
-		if err := validateSortedPortRanges(field+".public.port_ranges", group.Public.PortRanges); err != nil {
+		if err := validateSortedPortRanges(field+".public.ports", group.Public.PortRanges); err != nil {
 			return err
 		}
 		// Enforce the global endpoint bound before expanding any ranges.
@@ -134,7 +134,7 @@ func validateProxyMirrorMember(
 		if !exists {
 			return fmt.Errorf("governed client_id %q does not exist", clientID)
 		}
-		var permission *ProxyPermission
+		var permission PortList
 		if group.Type == protocol.ProxyTypeTCP {
 			permission = client.Permissions.Proxies.TCP
 		} else {

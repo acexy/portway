@@ -1,140 +1,72 @@
-# Portway client configuration.
-# Latest templates: https://github.com/acexy/portway/tree/main/config
-#
-# Field markers:
-#   * Required: the field must be configured explicitly.
-#   * Required when ...: the field is mandatory only under that condition.
-#   Optional: the field may be omitted and uses the documented default.
+# Portway client configuration. Restart the client to apply local changes.
+# Full reference https://github.com/acexy/portway/tree/main/config
 
-# Optional. Minimum log severity. Defaults to info.
-# Allowed values: trace, debug, info, warn, error.
-# Use trace for detailed protocol and lifecycle diagnostics, including heartbeats.
+# Optional minimum severity. Choose trace, debug, info, warn or error.
 log_level: info
 
-# Optional. Underlying client-server transport settings.
 transport:
-  # Optional. TCP or QUIC endpoint, independent of the QUIC certificate name.
-  # Use a DNS name or IP with a numeric port (1..65535). Enclose IPv6 addresses
-  # in brackets, e.g. [::1]:7000. Defaults to 127.0.0.1:7000.
+  # Choose tcp (default) or quic. Use a hostname or IP and a decimal port from 1 to 65535.
+  # Enclose IPv6 addresses in brackets, for example [::1]:7000.
+  type: tcp
   server_address: 127.0.0.1:7000
 
-  # Optional. Underlying transport type. Defaults to tcp.
-  # Allowed values: tcp, quic.
-  type: tcp
+  # For quic, server_name must match a DNS or IP SAN on the server certificate.
+  # It may differ from the connection address. Use portwayd gen cert with --server-name or --ip.
+  # Omit ca_file to use the system trust store. When set, only this CA file is trusted.
+  # Relative paths start in the main configuration file’s directory.
+  # quic:
+  #   server_name: localhost
+  #   ca_file: ./certs/root-ca.crt
 
-  # Optional when type=tcp. QUIC-specific TLS transport settings.
-  quic:
-    # * Required when transport.type=quic.
-    # Certificate identity verified by TLS. It must exactly match a DNS SAN or
-    # IP SAN in the server certificate. When using "portwayd gen cert", use
-    # --server-name for a DNS identity or --ip for an IP identity. This value
-    # may differ from the host in server_address when connecting to an IP while
-    # verifying a DNS identity.
-    server_name: localhost
-
-    # Optional when transport.type=quic.
-    # CA bundle used exclusively to verify the server certificate.
-    # Leave empty to use the operating system trust store instead.
-    # Copy the root CA from "portwayd gen cert" to this path relative to the client YAML file.
-    ca_file: ./certs/root-ca.crt
-
-# * Required. Portway application identity settings.
 authentication:
-  # Required for Governed and Managed authentication; must match the ClientID
-  # bound to this Token. Optional in Shared mode; empty generates a process ID.
-  # Length: 1-64 using ASCII letters, digits, dots, underscores, and hyphens.
+  # Required for Governed and Managed. Shared generates a random ID per process if empty.
   client_id: ""
-
-  # * Required. Shared by TCP and QUIC. The server associates a globally unique
-  # Token with shared, governed, or managed behavior automatically; the client
-  # does not declare a management mode.
-  # Must contain more than 32 UTF-8 characters. Prefer an automatically
-  # generated 256-bit value rather than a human-created string.
-  # Never commit a real Token to version control.
+  # Required. Use a random token longer than 32 UTF-8 characters. Never commit a real token.
+  # The server selects the mode by token. For Shared, use the same value as authentication.shared.token.
   token: PORTWAY_TOKEN_REQUIRED
 
-# Shared and Governed clients own this complete desired Proxy set. At least one
-# Proxy or Forward is required across both collections. Managed clients must
-# leave both collections empty because the server supplies and locks them.
-# Names must be unique across all Proxies and Forwards for this ClientID.
+# Shared and Governed require at least one proxy or forward. Managed clients must omit both lists.
+# Names must be unique across both lists. Use 1–64 lowercase letters, digits, underscores or hyphens,
+# starting with a letter or digit. Use canonical IPs without hostnames for all ip fields.
 proxies:
-  # * Required for every proxy. Unique name using lowercase letters, digits,
-  # underscores, or hyphens; length 1-64. The first character must be a
-  # lowercase letter or digit.
+  # Choose tcp, udp or http. For tcp and udp the public port is required.
+  # local.port is required. local.ip defaults to 127.0.0.1 and may be another IP the client can reach.
   - name: ssh
-
-    # * Required for every proxy. Selects the end-to-end proxy semantics
-    # carried between portwayd and portway, not the public listener scheme.
-    # Allowed values: tcp (byte stream), udp (datagram), http (HTTP request).
-    # There is no https proxy type because public TLS terminates at portwayd.
     type: tcp
-
-    # Optional. Defaults to 127.0.0.1. It may be another canonical IP address
-    # reachable from the Portway client; hostnames are not accepted.
     local:
       ip: 127.0.0.1
-      # * Required for every proxy. Local target port, range 1-65535.
       port: 22
-
     public:
-      # * Required when type=tcp or type=udp. Public server port, range 1-65535.
       port: 22022
 
-  # HTTP/HTTPS public entry example. public_schemes explicitly selects the
-  # allowed public listeners; every requested listener must be enabled on
-  # portwayd or the complete proxy registration is rejected. For HTTPS, portwayd
-  # terminates TLS, selects a configured SNI certificate, and forwards plain
-  # HTTP to local_ip:local_port; the local service must therefore speak HTTP.
-  # The server must enable at least one HTTP/HTTPS listener, and HTTPS access
-  # additionally requires a certificate mapping that covers this exact domain.
-  - name: web
-    type: http
-    # Optional. Defaults to 127.0.0.1. Must be a canonical IP address.
-    local:
-      ip: 127.0.0.1
-      port: 8080
-    public:
-      # Optional when type=http. Defaults to [http] when empty or omitted.
-      # Explicit values must be unique and may be http or https.
-      # Not allowed for tcp or udp.
-      schemes:
-        - https
-      # * Required when type=http. Canonical lowercase DNS name.
-      domain: app.example.com
+  # For http, set a lowercase domain. public.schemes defaults to HTTP alone. Select http, https or both.
+  # Every selected listener must be enabled or the server rejects the entire registration.
+  # For HTTPS, portwayd terminates TLS with a matching SNI certificate. The local service speaks HTTP.
+  # - name: web
+  #   type: http
+  #   local:
+  #     port: 8080
+  #   public:
+  #     domain: app.example.com
+  #     schemes:
+  #       - https
 
-  # UDP example:
-  - name: dns
-    type: udp
-    # Optional. Defaults to 127.0.0.1. Must be a canonical IP address.
-    local:
-      ip: 127.0.0.1
-      port: 53
-    public:
-      port: 5353
+  # - name: dns
+  #   type: udp
+  #   local:
+  #     port: 53
+  #   public:
+  #     port: 5353
 
-# Shared and Governed clients own this complete desired Forward set. At least
-# one Proxy or Forward is required across both collections. Managed clients
-# must leave both collections empty because the server supplies and locks them.
-# A Forward accepts traffic on portway and carries it through the authenticated
-# tunnel to an IP:port reachable from portwayd. Shared and Governed clients own
-# this complete set. Managed clients must not configure it locally because the
-# server supplies it. The client reads its YAML only at process startup; local
-# configuration changes, including Forward changes, require a client restart.
-# Names are unique across Proxies and Forwards for the same client.
-forwards:
-  - name: database
-    # * Required. Allowed values: tcp, udp.
-    type: tcp
-    # * Required. Canonical client-side listening IP; hostnames are not
-    # accepted. Bind loopback unless other machines must use this entry.
-    listen:
-      ip: 127.0.0.1
-      # * Required. Client-side listening port, range 1-65535.
-      port: 15432
-    # * Required. Use a canonical unicast IP reachable from portwayd.
-    # Hostnames, IPv4-mapped IPv6 addresses and IPv6 zones are invalid.
-    # The target must pass the global and any Governed allowlists.
-    target:
-      ip: 10.20.1.15
-      # * Required. Server-side target port, range 1-65535.
-      port: 5432
+# Optional TCP or UDP Forward. Set both IPs and ports. Bind loopback unless other machines need access.
+# The server must authorize the target and have a route to its unicast IP. IPv4-mapped IPv6 and
+# IPv6 zones are not supported for targets. Governed clients also need an explicit grant.
+# forwards:
+#   - name: database
+#     type: tcp
+#     listen:
+#       ip: 127.0.0.1
+#       port: 15432
+#     target:
+#       ip: 10.20.1.15
+#       port: 5432

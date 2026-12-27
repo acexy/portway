@@ -49,7 +49,7 @@ func TestVNetReloadPublishesPolicyBeforePeerNotices(t *testing.T) {
 	configuration.Nodes = []config.VNetNodeConfig{
 		{ClientID: "client-a", IP: "172.20.0.2"},
 		{ClientID: "client-b", IP: "172.20.0.3", Ports: config.VNetPortPermissions{
-			TCP: config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 8080, End: 8080}}},
+			TCP: config.PortList{{Start: 8080, End: 8080}},
 		}},
 	}
 	runtime := newServerVNetRuntime(context.Background(), logging.New("test"), configuration, newBlockingVNetDevice())
