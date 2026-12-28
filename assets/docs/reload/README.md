@@ -7,21 +7,23 @@ changes.
 
 ## What is watched
 
-When `portwayd` starts from an explicit configuration file, it scans every
-three seconds:
+`portwayd run` watches `server.yaml` in the directory where you started the server.
+`portwayd run FILE` watches the specified file. In both cases, the server scans
+the main file and any configured authentication directories every three seconds.
 
-- the active server YAML file;
-- `authentication.governed_clients_dir`;
-- `authentication.managed_clients_dir`;
-- ordinary `*.yaml` files directly inside those directories.
-
-Portway scans only the first level of authentication directories and rejects symbolic links.
+The server scans only regular `*.yaml` files directly inside `authentication.governed_clients_dir`
+and `authentication.managed_clients_dir`. It rejects symbolic links.
 Resolve these directories using the [configuration file path rules](../getting-started/README.md#commands-and-configuration-files).
 
 ## Atomic candidate behavior
 
-Every scan builds one candidate from the main file and every Governed and
-Managed record:
+The server normally compares the SHA-256 digest of the configuration sources
+with the digest recorded when it loaded the active configuration. If they match,
+the server skips parsing YAML and building a candidate.
+
+If the digests differ or the comparison fails, the server attempts to load the
+main file and all Governed and Managed records as a single candidate. If a reload
+fails, the next scan retries the full load without this preliminary comparison.
 
 ```text
 read all sources

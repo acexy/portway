@@ -6,18 +6,19 @@ Portway 可以在不重启 `portwayd` 的情况下更新认证、授权和服务
 
 ## 监听范围
 
-使用显式配置文件启动 `portwayd` 后，服务端每 3 秒扫描：
+`portwayd run` 默认监视启动时工作目录中的 `server.yaml`。`portwayd run FILE` 监视指定的文件。
+无论是否指定文件，服务端每 3 秒扫描一次主配置文件和已配置的认证目录。
 
-- 当前服务端 YAML 文件；
-- `authentication.governed_clients_dir`；
-- `authentication.managed_clients_dir`；
-- 上述目录第一层的普通 `*.yaml` 文件。
-
-认证目录只扫描第一层，拒绝符号链接。相对目录遵循[配置文件路径规则](../getting-started/README_ZH.md#命令与配置文件)。
+服务端只扫描 `authentication.governed_clients_dir` 和 `authentication.managed_clients_dir`
+目录第一层的普通 `*.yaml` 文件，拒绝符号链接。相对目录遵循[配置文件路径规则](../getting-started/README_ZH.md#命令与配置文件)。
 
 ## 完整候选与原子发布
 
-每次扫描将主配置和全部 Governed/Managed 记录构建成一个候选：
+服务端通常先计算配置来源的 SHA-256 摘要。如果与加载当前生效配置时记录的摘要一致，
+服务端就跳过 YAML 解析和候选配置构建。
+
+摘要不同或无法完成比较时，服务端会尝试完整加载主配置和全部 Governed、Managed
+记录，构建一个候选配置。如果热加载失败，下一次扫描会跳过上述比较，直接重试完整加载。
 
 ```text
 读取全部来源
