@@ -12,27 +12,33 @@ import (
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
 )
 
-// MarkRelay pins a flow to the center path before a direct path is ready.
-func (endpoint *PeerEndpoint) MarkRelay(flow packetdata.Flow, now time.Time) {
+// MarkRelay reports whether an incoming relay packet may be delivered locally.
+// A new flow needs a path record before its first packet can reach either side.
+func (endpoint *PeerEndpoint) MarkRelay(flow packetdata.Flow, now time.Time) bool {
 	key, ok := peerFlowKey(flow)
 	if !ok {
-		return
+		return false
 	}
 	endpoint.mutex.Lock()
+	defer endpoint.mutex.Unlock()
 	route, exists := endpoint.flowLocked(key, now)
-	endpoint.markRelayLocked(key, flow, route, exists, now)
-	endpoint.mutex.Unlock()
+	return endpoint.markRelayLocked(key, flow, route, exists, now)
 }
 
-func (endpoint *PeerEndpoint) markRelayLocked(key packetdata.Key, flow packetdata.Flow, route peerFlowRoute, exists bool, now time.Time) {
-	if endpoint.closed || (!exists && flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart()) {
-		return
+func (endpoint *PeerEndpoint) markRelayLocked(key packetdata.Key, flow packetdata.Flow, route peerFlowRoute, exists bool, now time.Time) bool {
+	if endpoint.closed {
+		return false
+	}
+	if !exists && flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart() {
+		// The center may still own a TCP flow after local state expired.
+		return true
 	}
 	if !exists && endpoint.flows.Len() >= peerMaximumTrackedFlows {
 		endpoint.capacityRejected++
-		return
+		return false
 	}
 	endpoint.recordActivityLocked(key, route, flow, now)
+	return true
 }
 
 // Send pins the first relay packet before unlocking. A true result means
@@ -46,9 +52,9 @@ func (endpoint *PeerEndpoint) Send(flow packetdata.Flow, packet []byte, now time
 	route, exists := endpoint.flowLocked(key, now)
 	state := endpoint.activeByIP[flow.DestinationIP]
 	if (exists && !route.direct) || state == nil || !state.active || state.connection == nil {
-		endpoint.markRelayLocked(key, flow, route, exists, now)
+		allowed := endpoint.markRelayLocked(key, flow, route, exists, now)
 		endpoint.mutex.Unlock()
-		return false, nil
+		return !allowed, nil
 	}
 	if !exists {
 		if flow.Protocol == packetdata.ProtocolTCP && !flow.IsTCPStart() {

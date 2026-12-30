@@ -295,6 +295,62 @@ func TestPeerSendPinsRelayAndPreservesNewerActivity(t *testing.T) {
 	}
 }
 
+func TestPeerFullTableRejectsUntrackedRelayFlows(t *testing.T) {
+	now := time.Unix(100, 0)
+	endpoint := &PeerEndpoint{mtu: 1150}
+	flow := packetdata.Flow{Protocol: packetdata.ProtocolUDP, SourceIP: netip.MustParseAddr("172.20.0.2"),
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 8080}
+	endpoint.MarkRelay(flow, now)
+	for i := range peerMaximumTrackedFlows - 1 {
+		endpoint.flows.Set(packetdata.Key{FirstPort: uint16(i)}, peerFlowRoute{expiresAt: now.Add(time.Minute)})
+	}
+	if handled, err := endpoint.Send(flow, []byte{1}, now); handled || err != nil {
+		t.Fatalf("full table blocked an established relay flow: %v", err)
+	}
+	if !endpoint.MarkRelay(flow, now) {
+		t.Fatal("full table blocked delivery of an established relay flow")
+	}
+	next := flow
+	next.SourcePort++
+	syn := next
+	syn.Protocol, syn.TCPFlags = packetdata.ProtocolTCP, 2
+	for _, opener := range []packetdata.Flow{next, syn} {
+		if handled, err := endpoint.Send(opener, []byte{1}, now); !handled || err != nil {
+			t.Errorf("untracked protocol %d packet escaped to relay: %v", opener.Protocol, err)
+		}
+		if endpoint.MarkRelay(opener, now) {
+			t.Errorf("untracked protocol %d packet admitted for local delivery", opener.Protocol)
+		}
+		if _, ok := endpoint.flows.Get(packetdata.MakeKey(opener)); ok {
+			t.Fatal("new flow displaced a live entry")
+		}
+	}
+	if endpoint.capacityRejected != 4 || endpoint.flows.Len() != peerMaximumTrackedFlows {
+		t.Fatalf("capacity rejections = %d, entries = %d", endpoint.capacityRejected, endpoint.flows.Len())
+	}
+
+	// Once a slot opens, accept the retried datagram and pin both directions.
+	endpoint.flows.Delete(packetdata.Key{})
+	if handled, err := endpoint.Send(next, []byte{1}, now); handled || err != nil {
+		t.Fatalf("relay admission did not recover: %v", err)
+	}
+	state := &peerOfferState{active: true, offer: protocol.VNetPeerOffer{
+		PeerGeneration: 1, InboundUDP: []protocol.VNetPeerPortRange{{Start: 50000, End: 50002}},
+	}}
+	endpoint.offers = map[uint64]*peerOfferState{1: state}
+	endpoint.flows.Delete(packetdata.Key{FirstPort: 1})
+	reply := next
+	reply.SourceIP, reply.DestinationIP = next.DestinationIP, next.SourceIP
+	reply.SourcePort, reply.DestinationPort = next.DestinationPort, next.SourcePort
+	if endpoint.authorizeInbound(state, reply, now) {
+		t.Fatal("direct activation migrated an established relay flow")
+	}
+	reply.DestinationPort++
+	if !endpoint.authorizeInbound(state, reply, now) {
+		t.Fatal("a new flow could not use the newly active direct path")
+	}
+}
+
 func TestPeerFlowExpiryIsCheckedBetweenCleanupTicks(t *testing.T) {
 	now := time.Unix(100, 0)
 	key := packetdata.Key{Protocol: packetdata.ProtocolUDP}

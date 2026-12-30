@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -118,6 +119,113 @@ func TestManagedRolloutReusesContentAcrossRevisions(t *testing.T) {
 			status.Digest != preparation.Digest || !registry.Active(auth.ClientID, "session") {
 			t.Fatalf("revision %d did not commit on the current session", revision)
 		}
+	}
+}
+
+func TestManagedInitializationCommitsAfterRestrictionOnlyReload(t *testing.T) {
+	ctx := t.Context()
+	token, err := config.GenerateToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const clientID, sessionID = "managed-client", "session"
+	managed := config.ManagedClientConfig{
+		Authentication: config.ClientAuthenticationConfig{ClientID: clientID, Token: token},
+		Configuration: config.ManagedConfiguration{
+			Revision: 1,
+			Forwards: []config.ForwardConfig{{
+				Name: "database", Type: protocol.ForwardTypeTCP,
+				Listen: config.EndpointConfig{IP: "127.0.0.1", Port: 15432},
+				Target: config.EndpointConfig{IP: "127.0.0.1", Port: 5432},
+			}},
+		},
+	}
+	configuration := config.DefaultServer()
+	configuration.Forwards = loopbackForwardPolicy()
+	configuration.ManagedClients = map[string]config.ManagedClientConfig{clientID: managed}
+	snapshot, err := config.BuildAuthenticationSnapshot(configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NewService(logging.New("test"), configuration)
+	service.authenticationStore = authentication.NewStore(snapshot)
+	identity := service.authenticationStore.Load().Contexts()[0]
+	broker := link.NewBroker(ctx)
+	defer broker.Close()
+	service.proxyRegistry = proxyregistry.New(ctx, service.logger, "127.0.0.1", broker, false, configuration.Proxies.HTTP.HTTPConfig)
+	defer service.proxyRegistry.Close()
+	service.forwardRegistry = forwardregistry.New(broker, service.forwardPolicy, config.DefaultUDPConfig, service.clientRegistry.Active)
+	defer service.forwardRegistry.Close()
+
+	server, client := net.Pipe()
+	defer server.Close()
+	var initialization sync.WaitGroup
+	defer service.unregisterManagedSession(clientID, sessionID)
+	defer initialization.Wait()
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	current := &controlSession{
+		clientID: clientID, sessionID: sessionID, authentication: identity,
+		writer:       control.NewInitializingWriter(server, service.logger),
+		capabilities: []protocol.Capability{protocol.CapabilityJSONControl, protocol.CapabilityTCPForward},
+	}
+	_, _, _, rejection := service.clientRegistry.RegisterAuthenticated(clientID, "", sessionID, server, time.Now(), identity)
+	if rejection != nil {
+		t.Fatal(rejection)
+	}
+	service.proxyRegistry.AttachAuthenticated(clientID, sessionID, current.writer, identity, 0)
+	var initializeError error
+	initialization.Go(func() {
+		initializeError = service.initializeManagedSession(ctx, server, current)
+	})
+
+	read := func(kind protocol.MessageType, payload any) {
+		t.Helper()
+		envelope, err := protocol.ReadControl(client)
+		if err != nil || envelope.Type != kind {
+			t.Fatalf("expected %s, got %s: %v", kind, envelope.Type, err)
+		}
+		if err := protocol.DecodePayload(envelope, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var preparation protocol.ManagedConfigPrepare
+	read(protocol.MessageManagedConfigPrepare, &preparation)
+	status := protocol.ManagedConfigStatus{Revision: preparation.Revision, Digest: preparation.Digest}
+	if err := protocol.WriteControl(client, protocol.MessageManagedConfigPrepared, status); err != nil {
+		t.Fatal(err)
+	}
+	var activation protocol.ManagedConfigActivate
+	read(protocol.MessageManagedConfigActivate, &activation)
+	if len(activation.Forwards) != 1 || !activation.Forwards[0].Active {
+		t.Fatal("expected one active Forward")
+	}
+
+	// Hold Applied until the new policy has been published. The target remains allowed.
+	managed.Restrictions.Forwards.Rules = []config.ForwardIPRule{{
+		CIDR: "127.0.0.1/32", TCP: config.PortList{{Start: 5432, End: 5432}},
+	}}
+	candidate := configuration
+	candidate.ManagedClients = map[string]config.ManagedClientConfig{clientID: managed}
+	if err := service.applyConfigurationCandidate(ctx, candidate); err != nil {
+		t.Fatal(err)
+	}
+	if err := protocol.WriteControl(client, protocol.MessageManagedConfigApplied, status); err != nil {
+		t.Fatal(err)
+	}
+	if err := expectManagedStatus(client, protocol.MessageManagedConfigCommitted, status); err != nil {
+		t.Fatal(err)
+	}
+	initialization.Wait()
+	if initializeError != nil || !service.clientRegistry.Active(clientID, sessionID) ||
+		service.forwardRegistry.SnapshotStats().ActiveBindings != 1 {
+		t.Fatalf("initialization did not activate the original Forward: %v", initializeError)
+	}
+	other := protocol.ForwardDeclaration{Type: protocol.ForwardTypeTCP, TargetIP: "127.0.0.1", TargetPort: 5433}
+	if configured, _ := service.forwardPolicy(identity, other); configured {
+		t.Fatal("initialization lost the reloaded restriction")
 	}
 }
 

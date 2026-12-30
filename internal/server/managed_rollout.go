@@ -118,7 +118,9 @@ func (s *Service) initializeManagedSession(ctx context.Context, connection net.C
 			s.authenticationBarrier.RUnlock()
 			return transport.ErrAuthentication
 		}
-		if !exists || !reflect.DeepEqual(latest, clientConfiguration) {
+		// Forward commit revalidates server-only restrictions. Repeating Prepare
+		// for the same applied declaration would violate the client's revision check.
+		if !exists || !reflect.DeepEqual(latest.Configuration, clientConfiguration.Configuration) {
 			s.authenticationBarrier.RUnlock()
 			continue
 		}

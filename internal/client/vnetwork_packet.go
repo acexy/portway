@@ -93,8 +93,8 @@ func (manager *clientVNetManager) readChannel(
 		userspaceTCP := manager.userspaceTCP
 		peerEndpoint := manager.peerEndpoint
 		manager.mutex.Unlock()
-		if peerEndpoint != nil {
-			peerEndpoint.MarkRelay(flow, time.Now())
+		if peerEndpoint != nil && !peerEndpoint.MarkRelay(flow, time.Now()) {
+			continue
 		}
 		if userspaceTCP != nil && userspaceTCP.Handle(packet) {
 			continue
@@ -130,7 +130,7 @@ func (manager *clientVNetManager) sendPacket(flow packetdata.Flow, packet []byte
 	channels := manager.channels
 	manager.mutex.Unlock()
 	if peerEndpoint != nil {
-		if sent, sendError := peerEndpoint.Send(flow, packet, time.Now()); sent {
+		if handled, sendError := peerEndpoint.Send(flow, packet, time.Now()); handled {
 			return sendError
 		}
 	}
