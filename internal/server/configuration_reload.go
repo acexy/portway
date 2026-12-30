@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/acexy/golang-toolkit/util/coll"
@@ -22,6 +22,7 @@ import (
 )
 
 func (s *Service) watchConfiguration(ctx context.Context) {
+	defer s.rollouts.Wait()
 	sourcePath := s.configuration.snapshot().SourcePath
 	if sourcePath == "" {
 		return
@@ -41,9 +42,9 @@ func (s *Service) watchConfiguration(ctx context.Context) {
 				continue
 			}
 		}
-		candidate, err := config.LoadServer(sourcePath, false)
+		candidate, err := config.LoadServer(sourcePath)
 		if err == nil {
-			err = s.applyConfigurationCandidateContext(ctx, candidate)
+			err = s.applyConfigurationCandidate(ctx, candidate)
 		}
 		if err != nil {
 			if err.Error() != lastError {
@@ -91,24 +92,15 @@ func (s *Service) watchHTTPSCertificate(ctx context.Context) {
 	}
 }
 
-func (s *Service) applyConfigurationCandidate(candidate config.ServerConfig) error {
-	return s.applyConfigurationCandidateContext(context.Background(), candidate)
-}
-
-func (s *Service) applyConfigurationCandidateContext(
+func (s *Service) applyConfigurationCandidate(
 	ctx context.Context,
 	candidate config.ServerConfig,
 ) error {
-	s.authenticationBarrier.Lock()
-	barrierHeld := true
-	defer func() {
-		if barrierHeld {
-			s.authenticationBarrier.Unlock()
-		}
-	}()
-
+	// Only the configuration watcher publishes generations. Serialize direct
+	// callers too, without blocking registration during validation and file I/O.
+	s.reloadMutex.Lock()
+	defer s.reloadMutex.Unlock()
 	current := s.configuration.snapshot()
-	// Preparation stays inside the authentication barrier; it does not publish state.
 	prepared, err := s.prepareConfigurationCandidate(current, candidate)
 	if err != nil {
 		return err
@@ -119,28 +111,41 @@ func (s *Service) applyConfigurationCandidateContext(
 		s.configuration.updateSourceDigest(candidate.SourceDigest)
 		return nil
 	}
-	snapshot, err := config.BuildAuthenticationSnapshot(candidate)
-	if err != nil {
-		return err
+	var snapshot *authentication.Snapshot
+	var revokedContexts []authentication.Context
+	var tokensChanged, allCredentialsRevoked bool
+	if changes.authenticationChanged() {
+		snapshot, err = config.BuildAuthenticationSnapshot(candidate)
+		if err != nil {
+			return err
+		}
+		currentContexts := s.authenticationStore.Load().Contexts()
+		revokedContexts = revokedAuthenticationContexts(currentContexts, snapshot, current, candidate)
+		tokensChanged = authenticationTokensChanged(current, candidate)
+		allCredentialsRevoked = len(revokedContexts) != 0 && len(revokedContexts) == len(currentContexts)
 	}
-	tokensChanged := authenticationTokensChanged(current, candidate)
-
-	currentAuthenticationSnapshot := s.authenticationStore.Load()
-	revokedContexts := revokedAuthenticationContexts(
-		currentAuthenticationSnapshot,
-		snapshot,
-		current,
-		candidate,
-	)
-	managedChanges := changedManagedClients(current, candidate)
-	governedAdded, governedChanged, governedRemoved := mapChangeCounts(
-		current.GovernedClients,
-		candidate.GovernedClients,
-	)
-	managedAdded, managedChanged, managedRemoved := mapChangeCounts(
-		current.ManagedClients,
-		candidate.ManagedClients,
-	)
+	var governedAdded, governedChanged, governedRemoved int
+	if changes.governedClients {
+		governedAdded, governedChanged, governedRemoved = mapChangeCounts(current.GovernedClients, candidate.GovernedClients)
+	}
+	var managedChanges []string
+	var managedAdded, managedChanged, managedRemoved int
+	if changes.managedClients {
+		managedAdded, managedChanged, managedRemoved = mapChangeCounts(current.ManagedClients, candidate.ManagedClients)
+		managedChanges = changedManagedClients(current, candidate)
+	}
+	currentPolicy := s.configuration.forwardIndex()
+	candidatePolicy := currentPolicy
+	if changes.forwardPolicyChanged() {
+		candidatePolicy = indexForwardPolicy(candidate)
+	}
+	s.authenticationBarrier.Lock()
+	barrierHeld := true
+	defer func() {
+		if barrierHeld {
+			s.authenticationBarrier.Unlock()
+		}
+	}()
 	var reservationTransaction *proxyregistry.ManagedReservationTransaction
 	if s.proxyRegistry != nil {
 		reservationTransaction, err = s.proxyRegistry.BeginManagedReservationUpdate(
@@ -170,21 +175,23 @@ func (s *Service) applyConfigurationCandidateContext(
 
 	if changes.httpsCertificates {
 		s.httpsCertificates.publish(
-			candidate.Proxies.HTTPS,
+			candidate.Proxies.HTTP.Listeners.HTTPS,
 			prepared.httpsCertificates,
 			prepared.httpsDigest,
 		)
 	}
-	s.configuration.publish(candidate)
-	s.authenticationStore.ReplaceRevoking(snapshot, revokedContexts)
+	s.configuration.publish(candidate, candidatePolicy)
+	if snapshot != nil {
+		s.authenticationStore.ReplaceRevoking(snapshot, revokedContexts)
+	}
 	if reservationTransaction != nil {
 		reservationTransaction.Commit()
 	}
 
 	var revokedSessions []session.ExpiredClient
 	cleanupCallbacks := make([]func(), 0)
-	if changes.authenticationChanged() {
-		revokedSessions = s.clientRegistry.RevokeAuthentication(revokedContexts)
+	if snapshot != nil {
+		revokedSessions = s.clientRegistry.RevokeStale(s.authenticationStore.Load())
 		if s.proxyRegistry != nil {
 			for _, revoked := range revokedSessions {
 				cleanupCallbacks = append(
@@ -194,11 +201,24 @@ func (s *Service) applyConfigurationCandidateContext(
 			}
 		}
 	}
+	var forwardNotifications *forwardregistry.PolicyNotifications
+	var retireForward func()
+	if s.forwardRegistry != nil && changes.forwardPolicyChanged() {
+		forwardNotifications, retireForward = s.forwardRegistry.PublishPolicy(
+			candidate.Generation,
+			func(context authentication.Context, declaration protocol.ForwardDeclaration) bool {
+				return forwardPolicyChanged(currentPolicy, candidatePolicy, context, declaration)
+			},
+		)
+	}
 	s.authenticationBarrier.Unlock()
 	barrierHeld = false
+	if retireForward != nil {
+		retireForward()
+	}
 
 	// Retire resources and notify clients only after releasing the barrier.
-	if s.transportServer != nil {
+	if s.transportServer != nil && len(revokedContexts) > 0 {
 		s.transportServer.RevokeAuthentication(revokedContexts)
 	}
 	for _, cleanup := range cleanupCallbacks {
@@ -212,47 +232,41 @@ func (s *Service) applyConfigurationCandidateContext(
 			_ = revoked.Connection.Close()
 		}
 	}
-	var forwardNotifications *forwardregistry.PolicyNotifications
-	if s.forwardRegistry != nil && changes.forwardPolicyChanged() {
-		forwardNotifications = s.forwardRegistry.ApplyPolicy(
-			candidate.Generation,
-			func(context authentication.Context, declaration protocol.ForwardDeclaration) bool {
-				return forwardPolicyChanged(current, candidate, context, declaration)
-			},
-		)
-	}
 	if changes.virtualNetwork && s.vnetRuntime != nil {
 		s.vnetRuntime.applyConfiguration(candidate.VirtualNetwork, candidate.Generation)
+		for _, node := range candidate.VirtualNetwork.Nodes {
+			current := s.managed.get(node.ClientID)
+			if current != nil && s.needsVNetNegotiation(current.authentication, current.advertised, current.capabilities) {
+				_ = current.connection.Close()
+			}
+		}
 	}
 	forwardNotifications.Deliver(ctx)
-	s.rolloutManagedConfigurations(ctx, managedChanges, candidate)
+	rolloutCount := s.rolloutManagedConfigurations(ctx, managedChanges, candidate)
 	s.logger.WithComponent("config_reload").InfoWithFields(
 		"configuration reload applied",
 		map[string]any{
-			"event":                     "config_reload_applied",
-			"config_file":               candidate.SourcePath,
-			"governed_clients_path":     candidate.Authentication.GovernedClientsPath,
-			"managed_clients_path":      candidate.Authentication.ManagedClientsPath,
-			"old_generation":            current.Generation,
-			"new_generation":            candidate.Generation,
-			"log_level_changed":         changes.logLevel,
-			"https_certificate_changed": changes.httpsCertificates,
-			"shared_authentication_changed": !reflect.DeepEqual(
-				candidate.Authentication.SharedToken,
-				current.Authentication.SharedToken,
-			),
-			"governed_added":           governedAdded,
-			"governed_changed":         governedChanged,
-			"governed_removed":         governedRemoved,
-			"managed_added":            managedAdded,
-			"managed_changed":          managedChanged,
-			"managed_removed":          managedRemoved,
-			"managed_rollouts":         len(managedChanges),
-			"tokens_changed":           tokensChanged,
-			"virtual_network_changed":  changes.virtualNetwork,
-			"all_clients_disconnected": len(revokedContexts) == len(currentAuthenticationSnapshot.Contexts()) && len(revokedContexts) != 0,
-			"revoked_authentications":  len(revokedContexts),
-			"revoked_sessions":         len(revokedSessions),
+			"event":                         "config_reload_applied",
+			"config_file":                   candidate.SourcePath,
+			"governed_clients_dir":          candidate.Authentication.GovernedClientsDir,
+			"managed_clients_dir":           candidate.Authentication.ManagedClientsDir,
+			"old_generation":                current.Generation,
+			"new_generation":                candidate.Generation,
+			"log_level_changed":             changes.logLevel,
+			"https_certificate_changed":     changes.httpsCertificates,
+			"shared_authentication_changed": candidate.Authentication.Shared != current.Authentication.Shared,
+			"governed_added":                governedAdded,
+			"governed_changed":              governedChanged,
+			"governed_removed":              governedRemoved,
+			"managed_added":                 managedAdded,
+			"managed_changed":               managedChanged,
+			"managed_removed":               managedRemoved,
+			"managed_rollouts":              rolloutCount,
+			"tokens_changed":                tokensChanged,
+			"virtual_network_changed":       changes.virtualNetwork,
+			"all_credentials_revoked":       allCredentialsRevoked,
+			"revoked_authentications":       len(revokedContexts),
+			"revoked_sessions":              len(revokedSessions),
 		},
 	)
 	return nil
@@ -262,66 +276,60 @@ func authenticationTokensChanged(
 	current config.ServerConfig,
 	candidate config.ServerConfig,
 ) bool {
-	return !reflect.DeepEqual(
-		authenticationTokenRecords(current),
-		authenticationTokenRecords(candidate),
-	)
-}
-
-func serverTokenRequiresGeneration(configuration config.ServerConfig) bool {
-	if configuration.Authentication.SharedToken != nil {
-		return *configuration.Authentication.SharedToken == ""
-	}
-	return configuration.Authentication.GovernedClientsPath == "" &&
-		configuration.Authentication.ManagedClientsPath == ""
-}
-
-func authenticationTokenRecords(configuration config.ServerConfig) map[string]string {
-	records := make(map[string]string,
-		1+len(configuration.GovernedClients)+len(configuration.ManagedClients),
-	)
-	if configuration.Authentication.SharedToken != nil {
-		records[string(authentication.ModeShared)] = *configuration.Authentication.SharedToken
-	}
-	for _, client := range configuration.GovernedClients {
-		records[string(authentication.ModeGoverned)+":"+client.Authentication.ClientID] = client.Authentication.Token
-	}
-	for _, client := range configuration.ManagedClients {
-		records[string(authentication.ModeManaged)+":"+client.Authentication.ClientID] = client.Authentication.Token
-	}
-	return records
+	// Compare identities in place without building a second map of credentials.
+	return current.Authentication.Shared != candidate.Authentication.Shared ||
+		!maps.EqualFunc(current.GovernedClients, candidate.GovernedClients, func(a, b config.GovernedClientConfig) bool {
+			return a.Authentication == b.Authentication
+		}) ||
+		!maps.EqualFunc(current.ManagedClients, candidate.ManagedClients, func(a, b config.ManagedClientConfig) bool {
+			return a.Authentication == b.Authentication
+		})
 }
 
 func (s *Service) rolloutManagedConfigurations(
 	ctx context.Context,
 	clientIDs []string,
 	candidate config.ServerConfig,
-) {
-	rolloutContext, cancel := context.WithTimeout(ctx, managedRolloutTimeout)
-	defer cancel()
-	var waitGroup sync.WaitGroup
+) int {
+	count := 0
 	for _, clientID := range clientIDs {
 		managed := s.managed.get(clientID)
 		if managed == nil {
 			continue
 		}
-		waitGroup.Go(func() {
+		desired := candidate.ManagedClients[clientID]
+		if managed.effectiveRevision.Load() == desired.Configuration.Revision {
+			continue
+		}
+		if !managed.rolling.CompareAndSwap(false, true) {
+			// A newer desired generation supersedes an incomplete exchange.
+			s.unregisterManagedSession(clientID, managed.sessionID)
+			_ = managed.connection.Close()
+			continue
+		}
+		count++
+		generation := candidate.Generation
+		s.rollouts.Go(func() {
+			defer managed.rolling.Store(false)
 			if err := s.rolloutManagedConfiguration(
-				rolloutContext,
+				ctx,
 				clientID,
 				managed,
-				candidate.ManagedClients[clientID],
+				desired,
 			); err != nil {
 				_ = managed.connection.Close()
 				s.logger.WithComponent("config_reload").WithFields(map[string]any{
-					"event":      "managed_config_rollout_failed",
-					"client_id":  clientID,
-					"generation": candidate.Generation,
+					"event":              "managed_config_rollout_failed",
+					"client_id":          clientID,
+					"generation":         generation,
+					"error_code":         "managed_config_rollout_failed",
+					"desired_revision":   desired.Configuration.Revision,
+					"effective_revision": managed.effectiveRevision.Load(),
 				}).Error("managed configuration rollout failed", err)
 			}
 		})
 	}
-	waitGroup.Wait()
+	return count
 }
 
 func validateManagedRevisionTransitions(
@@ -390,7 +398,11 @@ func changedYAMLValue(prefix string, current reflect.Value, candidate reflect.Va
 		if reflect.DeepEqual(current.Field(index).Interface(), candidate.Field(index).Interface()) {
 			continue
 		}
-		name := strings.Split(valueType.Field(index).Tag.Get("yaml"), ",")[0]
+		tag := valueType.Field(index).Tag.Get("yaml")
+		if tag == ",inline" {
+			return changedYAMLValue(prefix, current.Field(index), candidate.Field(index))
+		}
+		name := strings.Split(tag, ",")[0]
 		if name == "" || name == "-" {
 			name = valueType.Field(index).Name
 		}
@@ -404,35 +416,21 @@ func changedYAMLValue(prefix string, current reflect.Value, candidate reflect.Va
 }
 
 func revokedAuthenticationContexts(
-	currentSnapshot *authentication.Snapshot,
+	contexts []authentication.Context,
 	candidateSnapshot *authentication.Snapshot,
 	current config.ServerConfig,
 	candidate config.ServerConfig,
 ) []authentication.Context {
-	contexts := currentSnapshot.Contexts()
-	revoked := coll.SliceFilter(contexts, func(context authentication.Context) bool {
+	return coll.SliceFilter(contexts, func(context authentication.Context) bool {
 		if !candidateSnapshot.ContainsRecord(context) {
 			return true
 		}
-		switch context.Mode {
-		case authentication.ModeGoverned:
-			if !reflect.DeepEqual(
-				current.GovernedClients[context.ClientID],
-				candidate.GovernedClients[context.ClientID],
-			) {
-				return true
-			}
-		case authentication.ModeManaged:
-			// Managed configuration changes use the online rollout state
-			// machine. Token, identity, or mode changes are handled above by
-			// ContainsRecord and still revoke the old authentication record.
-		}
-		return false
+		// Managed configuration changes use the online rollout state machine.
+		return context.Mode == authentication.ModeGoverned && !reflect.DeepEqual(
+			current.GovernedClients[context.ClientID],
+			candidate.GovernedClients[context.ClientID],
+		)
 	})
-	if revoked == nil {
-		return []authentication.Context{}
-	}
-	return revoked
 }
 
 func changedManagedClients(

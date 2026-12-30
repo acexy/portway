@@ -136,9 +136,9 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 	defer clientControl.Close()
 	manager.AttachAuthenticated("client-a", "session-a", control.NewWriter(serverControl),
 		authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-a"}, 10)
-	if result := manager.Sync("client-a", "session-a", "request-a", SyncRequest{
+	if result := manager.Sync("client-a", "session-a", SyncRequest{
 		Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("proxy-a", port)},
-	}); result.Status != SyncStatusApplied {
+	}, nil); result.Status != SyncStatusApplied {
 		t.Fatalf("register mirror member: %+v", result)
 	}
 	manager.Activate("client-a", "session-a")
@@ -165,7 +165,8 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 				stream, local := net.Pipe()
 				go func() {
 					_ = manager.linkBroker.Bind(manager.context, stream, protocol.BindLink{
-						ClientID: "client-a", SessionID: "session-a", LinkID: request.LinkID,
+						Direction: protocol.LinkDirectionProxy,
+						ClientID:  "client-a", SessionID: "session-a", LinkID: request.LinkID,
 						ProxyType: protocol.ProxyTypeTCP, BindingID: request.BindingID, Ticket: request.Ticket,
 					}, authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-a"})
 					bindingDone <- struct{}{}
@@ -177,7 +178,7 @@ func TestMirrorTCPAllLocalDialsFailThenRecover(t *testing.T) {
 				localConnections <- local
 				continue
 			}
-			manager.linkBroker.ReportFailure("client-a", "session-a", protocol.LinkFailed{
+			manager.linkBroker.ReportFailure("client-a", "session-a", protocol.LinkDirectionProxy, protocol.LinkFailed{
 				LinkID: request.LinkID, Code: protocol.LinkErrorLocalDialFailed,
 			})
 			attempts <- struct{}{}

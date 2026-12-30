@@ -138,7 +138,7 @@ func runVNetworkConfigure(arguments []string, stdout io.Writer, stderr io.Writer
 		_, _ = fmt.Fprintf(stderr, "portwayd vnetwork %s: at most one configuration file is allowed\n", operation)
 		return 2
 	}
-	configuration, err := config.LoadServer(path, false)
+	configuration, err := config.LoadServer(path)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "portwayd vnetwork %s: %v\n", operation, err)
 		return 1
@@ -148,7 +148,7 @@ func runVNetworkConfigure(arguments []string, stdout io.Writer, stderr io.Writer
 		return 1
 	}
 	spec := system.NetworkSpec{Role: system.NetworkRoleServer, CIDR: configuration.VirtualNetwork.CIDR,
-		LocalIP: configuration.VirtualNetwork.ServerIP, ServerIP: configuration.VirtualNetwork.ServerIP, MTU: 1280, OwnerUID: -1}
+		LocalIP: configuration.VirtualNetwork.ServerIP, ServerIP: configuration.VirtualNetwork.ServerIP, MTU: system.MTU, OwnerUID: -1}
 	var device system.Device
 	if repair {
 		device, err = system.RepairNetwork(spec)
@@ -240,7 +240,7 @@ func runServerCommand(
 
 	log := logging.New("server")
 
-	configuration, err := config.LoadServer(configPath, false)
+	configuration, err := config.LoadServer(configPath)
 	if err != nil {
 		log.Error("failed to load server configuration", err)
 		return 1
@@ -262,8 +262,8 @@ func runServerCommand(
 		"config_file":           configPath,
 		"log_level":             configuration.LogLevel,
 		"transport":             configuration.Transport.Type,
-		"governed_clients_path": configuration.Authentication.GovernedClientsPath,
-		"managed_clients_path":  configuration.Authentication.ManagedClientsPath,
+		"governed_clients_dir":  configuration.Authentication.GovernedClientsDir,
+		"managed_clients_dir":   configuration.Authentication.ManagedClientsDir,
 		"governed_client_count": len(configuration.GovernedClients),
 		"managed_client_count":  len(configuration.ManagedClients),
 	})

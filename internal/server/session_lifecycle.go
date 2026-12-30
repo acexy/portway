@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/session"
 	"github.com/acexy/portway/internal/transport"
@@ -101,11 +102,26 @@ func (s *Service) monitorClients(ctx context.Context) {
 
 func (s *Service) suspendClient(client session.Client) bool {
 	s.proxyRegistry.Suspend(client.ClientID, client.SessionID)
+	if s.vnetRuntime != nil {
+		s.vnetRuntime.suspend(client.ClientID, client.SessionID, s.clientRegistry.Active)
+	}
 	if s.clientRegistry.Active(client.ClientID, client.SessionID) {
 		s.proxyRegistry.Activate(client.ClientID, client.SessionID)
 		return false
 	}
 	return true
+}
+
+func (s *Service) dataBindingGuard(inbound transport.Inbound, clientID, sessionID string) authentication.BindingGuard {
+	return func() (func(), error) {
+		s.authenticationBarrier.RLock()
+		if !s.authenticationStore.IsCurrent(inbound.Authentication) ||
+			!s.clientRegistry.ActiveForStream(clientID, sessionID, inbound.ParentControl) {
+			s.authenticationBarrier.RUnlock()
+			return nil, transport.ErrAuthentication
+		}
+		return s.authenticationBarrier.RUnlock, nil
+	}
 }
 
 func (s *Service) handleDataConnection(
@@ -121,12 +137,6 @@ func (s *Service) handleDataConnection(
 	if err != nil {
 		return err
 	}
-	s.authenticationBarrier.RLock()
-	if !s.authenticationStore.IsCurrent(inbound.Authentication) {
-		s.authenticationBarrier.RUnlock()
-		return transport.ErrAuthentication
-	}
-	s.authenticationBarrier.RUnlock()
 	if envelope.Type == protocol.MessageBindVNetChannel {
 		if inbound.Authentication.Mode != authentication.ModeManaged || s.vnetRuntime == nil {
 			return transport.ErrAuthentication
@@ -135,11 +145,11 @@ func (s *Service) handleDataConnection(
 		if err := protocol.DecodePayload(envelope, &binding); err != nil {
 			return err
 		}
-		if binding.ClientID != inbound.Authentication.ClientID {
+		if binding.ClientID != inbound.Authentication.ClientID || protocol.ValidateControlID(binding.SessionID) != nil {
 			return transport.ErrAuthentication
 		}
 		return withClientConnectionContext(
-			s.vnetRuntime.bind(ctx, inbound, binding, releaseAdmission),
+			s.vnetRuntime.bind(ctx, inbound, binding, releaseAdmission, s.dataBindingGuard(inbound, binding.ClientID, binding.SessionID)),
 			map[string]any{
 				"client_id":       binding.ClientID,
 				"session_id":      binding.SessionID,
@@ -161,17 +171,22 @@ func (s *Service) handleDataConnection(
 	if err := protocol.DecodePayload(envelope, &binding); err != nil {
 		return err
 	}
+	if config.ValidateClientID(binding.ClientID) != nil || protocol.ValidateControlID(binding.SessionID) != nil ||
+		protocol.ValidateControlID(binding.LinkID) != nil || protocol.ValidateControlID(binding.BindingID) != nil ||
+		!binding.ProxyType.Valid() || (binding.Direction != protocol.LinkDirectionProxy && binding.Direction != protocol.LinkDirectionForward) {
+		return fmt.Errorf("%w: invalid data link identity", protocol.ErrInvalidControlMessage)
+	}
 	if inbound.Authentication.Mode != authentication.ModeShared &&
 		binding.ClientID != inbound.Authentication.ClientID {
 		return transport.ErrAuthentication
 	}
 	return withClientConnectionContext(
-		s.linkBroker.BindWithActivation(
+		s.linkBroker.BindGuarded(
 			ctx,
 			connection,
 			binding,
 			inbound.Authentication,
-			releaseAdmission,
+			releaseAdmission, s.dataBindingGuard(inbound, binding.ClientID, binding.SessionID),
 		),
 		map[string]any{
 			"client_id":  binding.ClientID,

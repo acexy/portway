@@ -83,17 +83,11 @@ func (s *Service) Run(ctx context.Context) error {
 
 		var sessionError *remoteSessionError
 		if errors.As(err, &sessionError) {
-			switch sessionError.code {
-			case protocol.SessionErrorSessionExpired:
+			if sessionError.code == protocol.SessionErrorSessionExpired {
 				sessionID = ""
 				disconnectedAt = time.Time{}
 				backoff.delay = max(backoff.delay, initialRegistrationReconnectDelay)
 				continue
-			case protocol.SessionErrorClientIDRecoveryPending:
-			case protocol.SessionErrorResumeSessionMismatch,
-				protocol.SessionErrorInvalidClientID,
-				protocol.SessionErrorClientIDAlreadyOnline:
-				return err
 			}
 			if !sessionError.retryable {
 				return err

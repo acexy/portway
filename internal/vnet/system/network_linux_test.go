@@ -2,9 +2,7 @@
 
 package system
 
-import (
-	"testing"
-)
+import "testing"
 
 func TestLinuxOwnershipRequiresInterfaceBinding(t *testing.T) {
 	manifest := ownershipManifest{PlatformInterface: LogicalInterfaceName, InstallationID: "installation"}
@@ -25,7 +23,7 @@ func TestLinuxOwnershipRequiresInterfaceBinding(t *testing.T) {
 }
 
 func TestLinuxRoutesIncludeHostAndNonMainTables(t *testing.T) {
-	routes, err := parseLinuxNetworkRoutes([]byte(`[{"dst":"default"},{"dst":"172.20.1.2","table":"local","dev":"docker0","protocol":"kernel"},{"dst":"172.16.0.0/12","table":100}]`))
+	routes, err := parseLinuxNetworkRoutes([]byte(`[{"dst":"default"},{"dst":"172.20.1.2","table":"local","dev":"docker0","protocol":"kernel"},{"dst":"172.16.0.0/12","table":100}]`), "")
 	if err != nil || len(routes) != 2 || routes[0].Bits() != 32 || routes[1].Bits() != 12 {
 		t.Fatalf("routes = %v, error = %v", routes, err)
 	}
@@ -33,30 +31,26 @@ func TestLinuxRoutesIncludeHostAndNonMainTables(t *testing.T) {
 		routes[0].routeTable != "local" || routes[1].routeTable != "100" {
 		t.Fatalf("missing route diagnostics: %+v, %+v", routes[0], routes[1])
 	}
-	if _, err := parseLinuxNetworkRoutes([]byte(`[{"dst":"invalid"}]`)); err == nil {
+	if _, err := parseLinuxNetworkRoutes([]byte(`[{"dst":"invalid"}]`), ""); err == nil {
 		t.Fatal("invalid route snapshot accepted")
 	}
 }
 
-func TestLinuxLegacyIdentityCanBeInstalledWithoutAcceptingForeignAlias(t *testing.T) {
-	manifest := ownershipManifest{PlatformInterface: LogicalInterfaceName, InstallationID: "installation"}
-	legacy := []byte(`[{"ifname":"portway0","linkinfo":{"info_kind":"tun","info_data":{"type":"tun"}}}]`)
-	if !linuxIdentityCanBeInstalled(legacy, manifest) || linuxIdentityMatches(legacy, manifest) {
-		t.Fatal("legacy installation must be eligible for automatic binding before opening")
-	}
-	foreign := []byte(`[{"ifname":"portway0","ifalias":"another-owner","linkinfo":{"info_kind":"tun","info_data":{"type":"tun"}}}]`)
-	if linuxIdentityCanBeInstalled(foreign, manifest) {
-		t.Fatal("foreign alias was eligible for automatic replacement")
+func TestLinuxIdentityRequiresInstallationID(t *testing.T) {
+	manifest := ownershipManifest{PlatformInterface: LogicalInterfaceName}
+	data := []byte(`[{"ifname":"portway0","ifalias":"portway:","linkinfo":{"info_kind":"tun","info_data":{"type":"tun"}}}]`)
+	if linuxIdentityMatches(data, manifest) {
+		t.Fatal("accepted an empty installation ID")
 	}
 }
 
 func TestLinuxMigrationExcludesAllRoutesOnReplacedInterface(t *testing.T) {
 	data := []byte(`[{"dst":"172.20.0.0/16","dev":"portway0","protocol":"kernel"},{"dst":"172.21.0.0/16","dev":"other0","protocol":"kernel"}]`)
-	routes, err := parseLinuxNetworkRoutesExcluding(data, LogicalInterfaceName)
+	routes, err := parseLinuxNetworkRoutes(data, LogicalInterfaceName)
 	if err != nil || len(routes) != 1 || routes[0].String() != "172.21.0.0/16" {
 		t.Fatalf("migration routes = %v, error = %v", routes, err)
 	}
-	routes, err = parseLinuxNetworkRoutesExcluding(
+	routes, err = parseLinuxNetworkRoutes(
 		[]byte(`[{"dst":"172.20.0.0/16","dev":"portway0","protocol":"static"}]`),
 		LogicalInterfaceName,
 	)

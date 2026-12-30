@@ -43,42 +43,62 @@ func TestClientTLSConfigUsesExplicitCAAsExclusiveTrustStore(t *testing.T) {
 	}
 }
 
-func testCredentials(t testing.TB, token string) *authentication.Store {
+func newTestServer(t testing.TB, ctx context.Context, filter *ipfilter.Filter) (*Server, ClientConfig) {
 	t.Helper()
+	certificateFile, keyFile := writeTestCertificate(t)
 	snapshot, err := authentication.NewSnapshot([]authentication.Record{{
 		Context: authentication.Context{Mode: authentication.ModeShared},
-		Token:   token,
+		Token:   testToken,
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return authentication.NewStore(snapshot)
-}
-
-func TestQUICServerRevokesAuthenticatedConnection(t *testing.T) {
-	certificateFile, keyFile := writeTestCertificate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	credentials := testCredentials(t, testToken)
 	server, err := NewServer(ctx, ServerConfig{
 		Address:     "127.0.0.1:0",
 		CertFile:    certificateFile,
 		KeyFile:     keyFile,
-		Credentials: credentials,
-	}, 8)
+		Credentials: authentication.NewStore(snapshot),
+	}, 8, filter)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer server.Close()
-	client, err := NewClient(ClientConfig{
+	t.Cleanup(func() { server.Close() })
+	return server, ClientConfig{
 		Address:    server.listener.Addr().String(),
 		ServerName: "localhost",
 		CAFile:     certificateFile,
 		Token:      testToken,
-	})
+	}
+}
+
+func newTestClient(t testing.TB, configuration ClientConfig) *Client {
+	t.Helper()
+	client, err := NewClient(configuration)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return client
+}
+
+func TestResolveServerAddress(t *testing.T) {
+	for _, address := range []string{"127.0.0.1:1", "[::1]:65535", "[fe80::1%en0]:7000"} {
+		got, err := resolveServerAddress(t.Context(), address)
+		if err != nil || got.String() != address {
+			t.Fatalf("resolve %q = %v, %v", address, got, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := resolveServerAddress(ctx, "gateway.invalid:7000"); !errors.Is(err, context.Canceled) || transport.IsPermanent(err) {
+		t.Fatalf("canceled lookup = %v", err)
+	}
+}
+
+func TestQUICServerRevokesAuthenticatedConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, configuration := newTestServer(t, ctx, nil)
+	client := newTestClient(t, configuration)
 	clientSession, err := client.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -103,36 +123,7 @@ func TestQUICServerRevokesAuthenticatedConnection(t *testing.T) {
 	}
 }
 
-func TestQUICServerRejectsUnknownSelectorWithDummyToken(t *testing.T) {
-	certificateFile, keyFile := writeTestCertificate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	server, err := NewServer(ctx, ServerConfig{
-		Address:     "127.0.0.1:0",
-		CertFile:    certificateFile,
-		KeyFile:     keyFile,
-		Credentials: testCredentials(t, testToken),
-	}, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	client, err := NewClient(ClientConfig{
-		Address:    server.listener.Addr().String(),
-		ServerName: "localhost",
-		CAFile:     certificateFile,
-		Token:      string(make([]byte, 32)),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.Connect(ctx); err == nil {
-		t.Fatal("unknown selector authenticated with the dummy Token")
-	}
-}
-
 func TestQUICServerRejectsDeniedSource(t *testing.T) {
-	certificateFile, keyFile := writeTestCertificate(t)
 	rulesPath := filepath.Join(t.TempDir(), "deny.txt")
 	if err := os.WriteFile(rulesPath, []byte("127.0.0.1\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -147,56 +138,19 @@ func TestQUICServerRejectsDeniedSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sourceFilter.Close()
-	server, err := NewServer(ctx, ServerConfig{
-		Address:     "127.0.0.1:0",
-		CertFile:    certificateFile,
-		KeyFile:     keyFile,
-		Credentials: testCredentials(t, testToken),
-	}, 8, sourceFilter)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	client, err := NewClient(ClientConfig{
-		Address:    server.listener.Addr().String(),
-		ServerName: "localhost",
-		CAFile:     certificateFile,
-		Token:      testToken,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(sourceFilter.Close)
+	_, configuration := newTestServer(t, ctx, sourceFilter)
+	client := newTestClient(t, configuration)
 	if _, err := client.Connect(ctx); err == nil {
 		t.Fatal("Connect() succeeded for a denied source")
 	}
 }
 
 func TestQUICControlAndDataStreams(t *testing.T) {
-	certificateFile, keyFile := writeTestCertificate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-
-	server, err := NewServer(ctx, ServerConfig{
-		Address:     "127.0.0.1:0",
-		CertFile:    certificateFile,
-		KeyFile:     keyFile,
-		Credentials: testCredentials(t, testToken),
-	}, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-
-	client, err := NewClient(ClientConfig{
-		Address:    server.listener.Addr().String(),
-		ServerName: "localhost",
-		CAFile:     certificateFile,
-		Token:      testToken,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	server, configuration := newTestServer(t, ctx, nil)
+	client := newTestClient(t, configuration)
 	session, err := client.Connect(ctx)
 	if err != nil {
 		t.Fatalf("connect QUIC client: %v", err)
@@ -209,6 +163,11 @@ func TestQUICControlAndDataStreams(t *testing.T) {
 	}
 	if controlInbound.Role != protocol.RoleControl {
 		t.Fatalf("unexpected control role %d", controlInbound.Role)
+	}
+
+	var limit *quicgo.StreamLimitReachedError
+	if _, err := controlInbound.Stream.(*stream).connection.OpenStream(); !errors.As(err, &limit) {
+		t.Fatalf("server could initiate a stream or hit an unexpected error: %v", err)
 	}
 
 	clientDataStream, err := session.OpenDataStream(ctx)
@@ -231,7 +190,8 @@ func TestQUICControlAndDataStreams(t *testing.T) {
 	if dataInbound.Role != protocol.RoleData {
 		t.Fatalf("unexpected data role %d", dataInbound.Role)
 	}
-	if dataInbound.ConnectionID != controlInbound.ConnectionID ||
+	if dataInbound.ParentControl != controlInbound.Stream ||
+		dataInbound.ConnectionID != controlInbound.ConnectionID ||
 		dataInbound.Generation != controlInbound.Generation {
 		t.Fatal("QUIC streams from one connection did not share identity")
 	}
@@ -260,58 +220,27 @@ func TestQUICControlAndDataStreams(t *testing.T) {
 	}
 }
 
-func TestQUICRejectsMismatchedToken(t *testing.T) {
-	certificateFile, keyFile := writeTestCertificate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func TestQUICRejectsUnknownSelector(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	server, err := NewServer(ctx, ServerConfig{
-		Address:     "127.0.0.1:0",
-		CertFile:    certificateFile,
-		KeyFile:     keyFile,
-		Credentials: testCredentials(t, testToken),
-	}, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	client, err := NewClient(ClientConfig{
-		Address:    server.listener.Addr().String(),
-		ServerName: "localhost",
-		CAFile:     certificateFile,
-		Token:      "different-token-with-at-least-32-random-bytes",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = client.Connect(ctx)
-	if !errors.Is(err, transport.ErrAuthentication) {
+	server, configuration := newTestServer(t, ctx, nil)
+	selector := authentication.Selector("unregistered")
+	substitute, _ := server.credentials.ResolveForHandshake(selector[:])
+	configuration.Token = "different-token-with-at-least-32-random-bytes"
+	if _, err := newTestClient(t, configuration).Connect(ctx); !errors.Is(err, transport.ErrAuthentication) {
 		t.Fatalf("expected authentication error, got %v", err)
+	}
+	configuration.Token = substitute.Token
+	if _, err := newTestClient(t, configuration).Connect(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("expected server rejection even with a valid proof, got %v", err)
 	}
 }
 
 func TestQUICConcurrentDataStreamsShareGeneration(t *testing.T) {
-	certificateFile, keyFile := writeTestCertificate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	server, err := NewServer(ctx, ServerConfig{
-		Address:     "127.0.0.1:0",
-		CertFile:    certificateFile,
-		KeyFile:     keyFile,
-		Credentials: testCredentials(t, testToken),
-	}, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	client, err := NewClient(ClientConfig{
-		Address:    server.listener.Addr().String(),
-		ServerName: "localhost",
-		CAFile:     certificateFile,
-		Token:      testToken,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	server, configuration := newTestServer(t, ctx, nil)
+	client := newTestClient(t, configuration)
 	session, err := client.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -371,29 +300,10 @@ func TestQUICConcurrentDataStreamsShareGeneration(t *testing.T) {
 }
 
 func TestQUICReconnectUsesNewGeneration(t *testing.T) {
-	certificateFile, keyFile := writeTestCertificate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	server, err := NewServer(ctx, ServerConfig{
-		Address:     "127.0.0.1:0",
-		CertFile:    certificateFile,
-		KeyFile:     keyFile,
-		Credentials: testCredentials(t, testToken),
-	}, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	client, err := NewClient(ClientConfig{
-		Address:    server.listener.Addr().String(),
-		ServerName: "localhost",
-		CAFile:     certificateFile,
-		Token:      testToken,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	server, configuration := newTestServer(t, ctx, nil)
+	client := newTestClient(t, configuration)
 	firstSession, err := client.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -403,6 +313,9 @@ func TestQUICReconnectUsesNewGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstSession.Close()
+	if _, err := firstSession.OpenDataStream(ctx); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed generation: expected a closed connection, got %v", err)
+	}
 
 	secondSession, err := client.Connect(ctx)
 	if err != nil {
@@ -418,31 +331,39 @@ func TestQUICReconnectUsesNewGeneration(t *testing.T) {
 		secondInbound.ConnectionID == firstInbound.ConnectionID {
 		t.Fatal("QUIC reconnect reused an old connection generation")
 	}
+
+	// Leave a real data stream in the adapter's delivery queue at shutdown.
+	data, err := secondSession.OpenDataStream(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if _, err := data.Write([]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case queued := <-server.results:
+		if queued.inbound.ParentControl != secondInbound.Stream {
+			t.Fatal("reconnected stream has the wrong control owner")
+		}
+		server.results <- queued
+	case <-ctx.Done():
+		t.Fatal("data stream was not queued")
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.Accept(t.Context()); !errors.Is(err, net.ErrClosed) || len(server.results) != 0 {
+		t.Fatalf("closed adapter retained an inbound stream: %v", err)
+	}
 }
 
 func TestQUICRejectsUnexpectedServerName(t *testing.T) {
-	certificateFile, keyFile := writeTestCertificate(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	server, err := NewServer(ctx, ServerConfig{
-		Address:     "127.0.0.1:0",
-		CertFile:    certificateFile,
-		KeyFile:     keyFile,
-		Credentials: testCredentials(t, testToken),
-	}, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	client, err := NewClient(ClientConfig{
-		Address:    server.listener.Addr().String(),
-		ServerName: "unexpected.example.com",
-		CAFile:     certificateFile,
-		Token:      testToken,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, configuration := newTestServer(t, ctx, nil)
+	configuration.ServerName = "unexpected.example.com"
+	client := newTestClient(t, configuration)
 	if _, err := client.Connect(ctx); err == nil {
 		t.Fatal("QUIC client accepted a certificate for a different server name")
 	} else if !transport.IsPermanent(err) {
@@ -451,57 +372,20 @@ func TestQUICRejectsUnexpectedServerName(t *testing.T) {
 }
 
 func TestClassifyDialError(t *testing.T) {
-	t.Parallel()
-
-	testCases := []struct {
-		name      string
+	for _, test := range []struct {
 		err       error
 		permanent bool
 	}{
-		{
-			name:      "version negotiation",
-			err:       &quicgo.VersionNegotiationError{},
-			permanent: true,
-		},
-		{
-			name: "TLS alert",
-			err: &quicgo.TransportError{
-				ErrorCode: 0x178,
-			},
-			permanent: true,
-		},
-		{
-			name: "transport protocol violation",
-			err: &quicgo.TransportError{
-				ErrorCode: quicgo.ProtocolViolation,
-			},
-			permanent: true,
-		},
-		{
-			name:      "handshake timeout",
-			err:       &quicgo.HandshakeTimeoutError{},
-			permanent: false,
-		},
-		{
-			name:      "network failure",
-			err:       errors.New("network unavailable"),
-			permanent: false,
-		},
-	}
-	for _, testCase := range testCases {
-		testCase := testCase
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-			classified := classifyDialError(testCase.err)
-			if actual := transport.IsPermanent(classified); actual != testCase.permanent {
-				t.Fatalf(
-					"IsPermanent(classifyDialError(%v)) = %t, want %t",
-					testCase.err,
-					actual,
-					testCase.permanent,
-				)
-			}
-		})
+		{&quicgo.VersionNegotiationError{}, true},
+		{&quicgo.TransportError{ErrorCode: 0x178}, true},
+		{&quicgo.TransportError{ErrorCode: 0x200}, false},
+		{&quicgo.TransportError{ErrorCode: quicgo.ProtocolViolation}, true},
+		{&quicgo.HandshakeTimeoutError{}, false},
+		{errors.New("network unavailable"), false},
+	} {
+		if transport.IsPermanent(classifyDialError(test.err)) != test.permanent {
+			t.Errorf("dial error %v: want permanent=%t", test.err, test.permanent)
+		}
 	}
 }
 

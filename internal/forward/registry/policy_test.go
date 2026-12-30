@@ -195,7 +195,7 @@ func TestSyncTransactionDoesNotBlockAndRejectsStaleCommit(t *testing.T) {
 	if forwardError != nil {
 		t.Fatal(forwardError)
 	}
-	synchronized := make(chan *protocol.ForwardError, 1)
+	synchronized := make(chan *SyncError, 1)
 	go func() {
 		_, syncError := registry.Sync(
 			"client", "session", nil, authentication.Context{}, 10,

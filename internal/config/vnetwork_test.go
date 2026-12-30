@@ -9,7 +9,7 @@ func TestVNetAcceptsTransportWithoutDerivablePeerPort(t *testing.T) {
 	configuration := DefaultServer()
 	configuration.Transport.ListenAddress = "127.0.0.1:65535"
 	configuration.VirtualNetwork.Enabled = true
-	configuration.VirtualNetwork.ServerPorts.TCP.PortRanges = []PortRange{{Start: 22, End: 22}}
+	configuration.VirtualNetwork.ServerPorts.TCP = []PortRange{{Start: 22, End: 22}}
 	if err := validateServer(configuration); err != nil {
 		t.Fatalf("P2P port derivation prevented relay configuration: %v", err)
 	}
@@ -21,15 +21,11 @@ func TestValidateVirtualNetworkConfig(t *testing.T) {
 		CIDR:           "172.20.0.0/16",
 		ServerIP:       "172.20.0.1",
 		PacketChannels: defaultVNetPacketChannels,
-		ServerPorts: VNetPortPermissions{TCP: ForwardPortPermission{
-			PortRanges: []PortRange{{Start: 22, End: 22}},
-		}},
+		ServerPorts:    VNetPortPermissions{TCP: PortList{{Start: 22, End: 22}}},
 		Nodes: []VNetNodeConfig{{
 			ClientID: "client-a",
 			IP:       "172.20.0.2",
-			Ports: VNetPortPermissions{UDP: ForwardPortPermission{
-				PortRanges: []PortRange{{Start: 9000, End: 9100}},
-			}},
+			Ports:    VNetPortPermissions{UDP: PortList{{Start: 9000, End: 9100}}},
 		}},
 	}
 	if err := validateVirtualNetworkConfig(configuration); err != nil {
@@ -43,9 +39,7 @@ func TestValidateVirtualNetworkConfigRejectsUnsafeValues(t *testing.T) {
 		CIDR:           "172.20.0.0/16",
 		ServerIP:       "172.20.0.1",
 		PacketChannels: defaultVNetPacketChannels,
-		ServerPorts: VNetPortPermissions{TCP: ForwardPortPermission{
-			PortRanges: []PortRange{{Start: 22, End: 22}},
-		}},
+		ServerPorts:    VNetPortPermissions{TCP: PortList{{Start: 22, End: 22}}},
 	}
 	tests := []struct {
 		name    string
@@ -53,6 +47,9 @@ func TestValidateVirtualNetworkConfigRejectsUnsafeValues(t *testing.T) {
 		message string
 	}{
 		{"public CIDR", func(value *VirtualNetworkConfig) { value.CIDR = "8.8.8.0/24" }, "private IPv4 CIDR"},
+		{"partly public CIDR", func(value *VirtualNetworkConfig) {
+			value.CIDR, value.ServerIP = "10.0.0.0/7", "10.0.0.1"
+		}, "private IPv4 CIDR"},
 		{"network server IP", func(value *VirtualNetworkConfig) { value.ServerIP = "172.20.0.0" }, "usable host"},
 		{"channel limit", func(value *VirtualNetworkConfig) { value.PacketChannels = 9 }, "packet_channels"},
 		{"duplicate node IP", func(value *VirtualNetworkConfig) {
@@ -89,7 +86,7 @@ func TestValidateVirtualNetworkLoopbackAllowsUDP(t *testing.T) {
 	configuration := DefaultServer().VirtualNetwork
 	configuration.Enabled = true
 	configuration.NetworkMode = VNetNetworkModeLoopback
-	configuration.ServerPorts.UDP.PortRanges = []PortRange{{Start: 53, End: 53}}
+	configuration.ServerPorts.UDP = []PortRange{{Start: 53, End: 53}}
 	if err := validateVirtualNetworkConfig(configuration); err != nil {
 		t.Fatalf("validate loopback UDP configuration: %v", err)
 	}

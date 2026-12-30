@@ -20,7 +20,7 @@ func TestLoadClientRejectsOversizedConfigurationFile(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	_, err = LoadClient(path, false)
+	_, err = LoadClient(path)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("oversized configuration error = %v", err)
 	}

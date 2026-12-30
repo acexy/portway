@@ -102,12 +102,7 @@ func authenticateServer(
 	}
 	selectorStart := len(authenticationMagic)
 	selectorEnd := selectorStart + authenticationSelectorSize
-	record, exists := credentials.Resolve(clientHello[selectorStart:selectorEnd])
-	if !exists {
-		// Continue with a fixed dummy key so unknown selectors and wrong Tokens
-		// have the same externally observable proof exchange.
-		record.Token = string(make([]byte, 32))
-	}
+	record, exists := credentials.ResolveForHandshake(clientHello[selectorStart:selectorEnd])
 	token := record.Token
 	clientNonce := clientHello[selectorEnd:]
 	serverNonce := make([]byte, authenticationNonceSize)

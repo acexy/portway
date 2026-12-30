@@ -20,6 +20,15 @@ func TestValidateProxyMirrorConfigurationAllowsGovernedGroup(t *testing.T) {
 	if err := ValidateProxyMirrorConfiguration(configuration); err != nil {
 		t.Fatal(err)
 	}
+	outsider := managedMirrorClient("other", 22000)
+	configuration.ManagedClients = map[string]ManagedClientConfig{"other": outsider}
+	if err := ValidateProxyMirrorConfiguration(configuration); err != nil {
+		t.Fatalf("same port on the other protocol should be allowed: %v", err)
+	}
+	outsider.Configuration.Proxies[0].Type = protocol.ProxyTypeTCP
+	if err := ValidateProxyMirrorConfiguration(configuration); err == nil {
+		t.Fatal("Managed reservation collided with a Governed mirror endpoint")
+	}
 }
 
 func TestValidateProxyMirrorConfigurationRejectsPrimaryOutsideMembers(t *testing.T) {
@@ -61,7 +70,7 @@ func TestValidateProxyMirrorConfigurationAllowsMultiplePorts(t *testing.T) {
 	configuration.GovernedClients["client-a"] = GovernedClientConfig{
 		Authentication: ClientAuthenticationConfig{ClientID: "client-a"},
 		Permissions: GovernedPermissions{Proxies: GovernedProxyPermissions{
-			TCP: &ProxyPermission{PortRanges: []PortRange{{Start: 22000, End: 22002}}},
+			TCP: PortList{{Start: 22000, End: 22002}},
 		}},
 	}
 	configuration.Proxies.Mirror.Governed = []ProxyMirrorGroupConfig{{
@@ -82,7 +91,7 @@ func governedMirrorClient(clientID string, port uint16) GovernedClientConfig {
 	return GovernedClientConfig{
 		Authentication: ClientAuthenticationConfig{ClientID: clientID},
 		Permissions: GovernedPermissions{Proxies: GovernedProxyPermissions{
-			TCP: &ProxyPermission{PortRanges: []PortRange{{Start: port, End: port}}},
+			TCP: PortList{{Start: port, End: port}},
 		}},
 	}
 }

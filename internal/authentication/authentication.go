@@ -2,8 +2,8 @@
 package authentication
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"sync/atomic"
 
@@ -47,21 +47,47 @@ func Selector(token string) [sha256.Size]byte {
 
 // Snapshot is one fully validated authentication generation.
 type Snapshot struct {
-	records map[[sha256.Size]byte]Record
+	records           map[[sha256.Size]byte]Record
+	reservedClientIDs map[string]struct{}
 }
 
 // NewSnapshot creates an immutable snapshot from globally unique records.
 func NewSnapshot(records []Record) (*Snapshot, error) {
 	index := make(map[[sha256.Size]byte]Record, len(records))
+	reserved := make(map[string]struct{}, len(records))
 	for _, record := range records {
 		selector := Selector(record.Token)
 		if _, exists := index[selector]; exists {
 			return nil, errors.New("authentication token must be globally unique")
 		}
+		if record.Context.Mode == ModeGoverned || record.Context.Mode == ModeManaged {
+			clientID := record.Context.ClientID
+			if _, exists := reserved[clientID]; exists {
+				return nil, errors.New("duplicate independent client_id")
+			}
+			reserved[clientID] = struct{}{}
+		}
 		record.Context.CredentialID = selector
 		index[selector] = record
 	}
-	return &Snapshot{records: index}, nil
+	return &Snapshot{records: index, reservedClientIDs: reserved}, nil
+}
+
+// AuthorizesClient checks credential freshness and ClientID ownership against
+// one snapshot. A dedicated identity stays reserved while its owner is offline.
+func (snapshot *Snapshot) AuthorizesClient(context Context, clientID string) bool {
+	if clientID == "" || !snapshot.IsCurrent(context) {
+		return false
+	}
+	switch context.Mode {
+	case ModeShared:
+		_, reserved := snapshot.reservedClientIDs[clientID]
+		return !reserved
+	case ModeGoverned, ModeManaged:
+		return context.ClientID == clientID
+	default:
+		return false
+	}
 }
 
 // IsCurrent reports whether a previously authenticated context still resolves
@@ -99,26 +125,16 @@ func (snapshot *Snapshot) Resolve(selector []byte) (Record, bool) {
 	return record, exists
 }
 
-// ContainsToken reports whether a Token is present without exposing it.
-func (snapshot *Snapshot) ContainsToken(token string) bool {
-	if snapshot == nil {
-		return false
-	}
-	selector := Selector(token)
-	record, exists := snapshot.records[selector]
-	return exists &&
-		subtle.ConstantTimeCompare([]byte(record.Token), []byte(token)) == 1
-}
-
 // Store atomically publishes immutable authentication snapshots.
 type Store struct {
-	current        atomic.Pointer[Snapshot]
-	nextGeneration atomic.Uint64
+	current            atomic.Pointer[Snapshot]
+	nextGeneration     atomic.Uint64
+	unknownSelectorKey string
 }
 
 // NewStore creates a store with an initial validated snapshot.
 func NewStore(snapshot *Snapshot) *Store {
-	store := &Store{}
+	store := &Store{unknownSelectorKey: rand.Text()}
 	store.current.Store(snapshot.withGeneration(store.nextGeneration.Add(1)))
 	return store
 }
@@ -126,11 +142,6 @@ func NewStore(snapshot *Snapshot) *Store {
 // Load returns the current immutable snapshot.
 func (store *Store) Load() *Snapshot {
 	return store.current.Load()
-}
-
-// Replace atomically publishes a new immutable snapshot.
-func (store *Store) Replace(snapshot *Snapshot) {
-	store.ReplaceRevoking(snapshot, nil)
 }
 
 // ReplaceRevoking publishes a snapshot while assigning a new generation to
@@ -155,7 +166,7 @@ func (store *Store) ReplaceRevoking(snapshot *Snapshot, revoked []Context) {
 		record.Context.Generation = store.nextGeneration.Add(1)
 		records[selector] = record
 	}
-	store.current.Store(&Snapshot{records: records})
+	store.current.Store(&Snapshot{records: records, reservedClientIDs: snapshot.reservedClientIDs})
 }
 
 // Contexts returns the non-secret authentication contexts in this snapshot.
@@ -183,12 +194,33 @@ func (snapshot *Snapshot) withGeneration(generation uint64) *Snapshot {
 	if records == nil {
 		records = map[[sha256.Size]byte]Record{}
 	}
-	return &Snapshot{records: records}
+	return &Snapshot{records: records, reservedClientIDs: snapshot.reservedClientIDs}
 }
 
 // Resolve resolves a selector against the current snapshot.
 func (store *Store) Resolve(selector []byte) (Record, bool) {
 	return store.Load().Resolve(selector)
+}
+
+// ResolveForHandshake keeps the proof exchange uniform on a miss. The
+// substitute key has no identity and must never authorize a connection.
+func (store *Store) ResolveForHandshake(selector []byte) (Record, bool) {
+	record, exists := store.Resolve(selector)
+	if !exists {
+		record.Token = store.unknownSelectorKey
+	}
+	return record, exists
+}
+
+// BindingGuard enters the server publication barrier before a broker mutates
+// its in-memory ownership. Standalone brokers without a store use a nil guard.
+type BindingGuard func() (release func(), err error)
+
+func (guard BindingGuard) Enter() (func(), error) {
+	if guard == nil {
+		return func() {}, nil
+	}
+	return guard()
 }
 
 // IsCurrent reports whether an authenticated context belongs to the current snapshot.

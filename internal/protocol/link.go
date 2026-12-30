@@ -30,6 +30,16 @@ const (
 	LinkErrorTargetDialFailed LinkErrorCode = "target_dial_failed"
 )
 
+// Valid reports whether the peer supplied a defined setup failure.
+func (code LinkErrorCode) Valid() bool {
+	switch code {
+	case LinkErrorLocalDialFailed, LinkErrorTransportFailed, LinkErrorInvalidBinding,
+		LinkErrorExpired, LinkErrorCancelled, LinkErrorTargetDialFailed:
+		return true
+	}
+	return false
+}
+
 // OpenLink asks a client to create one RoleData stream and local connection.
 type OpenLink struct {
 	LinkID          string    `json:"link_id"`
@@ -62,7 +72,7 @@ type BindLink struct {
 	ProxyType ProxyType     `json:"proxy_type"`
 	BindingID string        `json:"binding_id"`
 	Ticket    string        `json:"ticket"`
-	Direction LinkDirection `json:"direction,omitempty"`
+	Direction LinkDirection `json:"direction"`
 }
 
 // BindResult confirms or rejects a RoleData binding.

@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/acexy/golang-toolkit/util/coll"
@@ -21,19 +20,19 @@ type TargetResolver func() (link.Target, error)
 
 // Binding owns all associations for one registered UDP proxy.
 type Binding struct {
-	context         context.Context
-	cancel          context.CancelFunc
-	configuration   config.UDPConfig
-	endpoint        *Endpoint
-	broker          *link.Broker
-	limiter         *Limiter
-	filter          *ipfilter.Filter
-	resolveTarget   TargetResolver
-	mutex           sync.Mutex
-	associations    map[netip.AddrPort]*association
-	closeOnce       sync.Once
-	waitGroup       sync.WaitGroup
-	responseEnabled atomic.Bool
+	context       context.Context
+	cancel        context.CancelFunc
+	configuration config.UDPConfig
+	endpoint      *Endpoint
+	broker        *link.Broker
+	limiter       *Limiter
+	filter        *ipfilter.Filter
+	resolveTarget TargetResolver
+	mutex         sync.Mutex
+	associations  map[netip.AddrPort]*association
+	sweeping      bool
+	closeOnce     sync.Once
+	waitGroup     sync.WaitGroup
 }
 
 // NewBinding creates a UDP runtime without changing the endpoint handler.
@@ -47,7 +46,7 @@ func NewBinding(
 	resolveTarget TargetResolver,
 ) *Binding {
 	ctx, cancel := context.WithCancel(parent)
-	binding := &Binding{
+	return &Binding{
 		context:       ctx,
 		cancel:        cancel,
 		configuration: configuration,
@@ -58,18 +57,19 @@ func NewBinding(
 		resolveTarget: resolveTarget,
 		associations:  make(map[netip.AddrPort]*association),
 	}
-	binding.responseEnabled.Store(true)
-	binding.waitGroup.Go(binding.sweep)
-	return binding
-}
-
-// SetResponseEnabled controls whether association responses reach the visitor.
-func (binding *Binding) SetResponseEnabled(enabled bool) {
-	binding.responseEnabled.Store(enabled)
 }
 
 // HandleDatagram routes one public datagram to its association.
 func (binding *Binding) HandleDatagram(source netip.AddrPort, payload []byte) {
+	binding.handleDatagram(source, payload, mirrorVisitor{})
+}
+
+// HandleMirrorDatagram shares only the visitor source charge across members.
+func (binding *Binding) HandleMirrorDatagram(source netip.AddrPort, payload []byte) {
+	binding.handleDatagram(source, payload, mirrorVisitor{binding.endpoint, source})
+}
+
+func (binding *Binding) handleDatagram(source netip.AddrPort, payload []byte, visitor mirrorVisitor) {
 	binding.mutex.Lock()
 	if binding.context.Err() != nil {
 		binding.mutex.Unlock()
@@ -77,8 +77,22 @@ func (binding *Binding) HandleDatagram(source netip.AddrPort, payload []byte) {
 	}
 	if existing := binding.associations[source]; existing != nil {
 		binding.mutex.Unlock()
-		existing.enqueue(payload)
-		return
+		if existing.enqueue(payload) != enqueueExpired {
+			return
+		}
+		// Complete idle retirement, then recheck ownership once. The old
+		// lease stays charged until its forwarding tasks have exited.
+		existing.Close()
+		binding.mutex.Lock()
+		if binding.context.Err() != nil {
+			binding.mutex.Unlock()
+			return
+		}
+		if replacement := binding.associations[source]; replacement != nil {
+			binding.mutex.Unlock()
+			replacement.enqueue(payload)
+			return
+		}
 	}
 	target, err := binding.resolveTarget()
 	if err != nil {
@@ -88,10 +102,10 @@ func (binding *Binding) HandleDatagram(source netip.AddrPort, payload []byte) {
 	}
 	target.MaxDatagramSize = binding.configuration.MaxDatagramSize
 	target.WriteTimeout = binding.configuration.LinkWriteTimeout
-	lease, allowed := binding.limiter.Acquire(
+	lease, allowed := binding.limiter.acquire(
 		target.ClientID,
 		target.BindingName,
-		source.Addr(),
+		source.Addr(), visitor,
 		time.Now(),
 	)
 	if !allowed {
@@ -116,12 +130,16 @@ func (binding *Binding) HandleDatagram(source netip.AddrPort, payload []byte) {
 	association.releaseSource = releaseSource
 	binding.waitGroup.Add(1)
 	binding.associations[source] = association
+	if !binding.sweeping {
+		binding.sweeping = true
+		binding.waitGroup.Go(binding.sweep)
+	}
 	if association.traffic != nil {
 		association.traffic.created.Add(1)
 	}
 	binding.mutex.Unlock()
 
-	if !association.enqueue(payload) {
+	if association.enqueue(payload) != enqueueAccepted {
 		association.Close()
 		association.complete(true)
 		association.finish()
@@ -149,6 +167,7 @@ func (binding *Binding) sweep() {
 	if interval > time.Second {
 		interval = time.Second
 	}
+	var candidates []*association
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -156,15 +175,31 @@ func (binding *Binding) sweep() {
 		case <-binding.context.Done():
 			return
 		case now := <-ticker.C:
-			cutoff := now.Add(-binding.configuration.AssociationIdleTimeout)
-			binding.mutex.Lock()
-			candidates := coll.MapValues(binding.associations)
-			binding.mutex.Unlock()
-			for _, candidate := range candidates {
-				candidate.closeIfIdle(cutoff)
+			candidates = binding.sweepIdle(now.Add(-binding.configuration.AssociationIdleTimeout), candidates)
+			if candidates == nil {
+				return
 			}
 		}
 	}
+}
+
+func (binding *Binding) sweepIdle(cutoff time.Time, candidates []*association) []*association {
+	binding.mutex.Lock()
+	// Hand ownership back to the next admission under the publication lock.
+	if len(binding.associations) == 0 {
+		binding.sweeping = false
+		binding.mutex.Unlock()
+		return nil
+	}
+	for _, current := range binding.associations {
+		candidates = append(candidates, current)
+	}
+	binding.mutex.Unlock()
+	for _, candidate := range candidates {
+		candidate.closeIfIdle(cutoff)
+	}
+	clear(candidates)
+	return candidates[:0]
 }
 
 // Suspend closes the current association generation while preserving the
@@ -199,10 +234,11 @@ type association struct {
 	lease           *AssociationLease
 	context         context.Context
 	cancel          context.CancelFunc
-	queue           chan []byte
+	queue           *DatagramQueue
 	activityMutex   sync.Mutex
 	lastActivity    time.Time
 	closing         bool
+	expired         bool
 	releaseSource   func()
 	closeOnce       sync.Once
 	finishOnce      sync.Once
@@ -226,7 +262,7 @@ func newAssociation(
 		lease:         lease,
 		context:       ctx,
 		cancel:        cancel,
-		queue:         make(chan []byte, binding.configuration.MaxQueuedDatagramsPerAssociation),
+		queue:         NewDatagramQueue(binding.configuration.MaxQueuedDatagramsPerAssociation, lease),
 		releaseSource: func() {},
 		done:          make(chan struct{}),
 	}
@@ -237,25 +273,31 @@ func newAssociation(
 	return candidate
 }
 
-func (association *association) enqueue(payload []byte) bool {
-	if len(association.queue) == cap(association.queue) || !association.lease.ReserveQueue(len(payload)) {
+type enqueueResult uint8
+
+const (
+	enqueueAccepted enqueueResult = iota
+	enqueueRejected
+	enqueueExpired
+)
+
+func (association *association) enqueue(payload []byte) enqueueResult {
+	association.activityMutex.Lock()
+	defer association.activityMutex.Unlock()
+	if association.expired {
+		return enqueueExpired
+	}
+	if association.closing {
+		return enqueueRejected
+	}
+	if !association.queue.Enqueue(payload) {
 		if association.traffic != nil {
 			association.traffic.queueDropped.Add(1)
 		}
-		return false
+		return enqueueRejected
 	}
-	payload = append([]byte(nil), payload...)
-	select {
-	case association.queue <- payload:
-		association.touch()
-		return true
-	default:
-		association.lease.ReleaseQueue(len(payload))
-		if association.traffic != nil {
-			association.traffic.queueDropped.Add(1)
-		}
-		return false
-	}
+	association.lastActivity = time.Now()
+	return enqueueAccepted
 }
 
 func (association *association) start() {
@@ -303,7 +345,6 @@ func (association *association) forward(
 	}()
 	go func() {
 		defer close(writerDone)
-		frameBuffer := make([]byte, frameHeaderSize+association.binding.configuration.MaxDatagramSize)
 		fail := func(err error) {
 			association.recordWriteTimeout(err)
 			writeErrors <- err
@@ -314,39 +355,31 @@ func (association *association) forward(
 			case <-association.context.Done():
 				fail(association.context.Err())
 				return
-			case payload := <-association.queue:
-				association.lease.ReleaseQueue(len(payload))
+			case packet := <-association.queue.Packets():
+				size := len(packet.Payload())
+				association.lease.ReleaseQueue(size)
 				if err := stream.SetWriteDeadline(
 					time.Now().Add(association.binding.configuration.LinkWriteTimeout),
 				); err != nil {
 					fail(err)
 					return
 				}
-				if err := writeDatagramBuffer(
-					stream,
-					payload,
-					association.binding.configuration.MaxDatagramSize,
-					frameBuffer,
-				); err != nil {
+				if err := packet.Write(stream, association.binding.configuration.MaxDatagramSize); err != nil {
 					fail(err)
 					return
 				}
 				association.touch()
 				if association.traffic != nil {
 					association.traffic.uplinkDatagrams.Add(1)
-					association.traffic.uplinkBytes.Add(uint64(len(payload)))
+					association.traffic.uplinkBytes.Add(uint64(size))
 				}
 			}
 		}
 	}()
 
-	responseBuffer := make([]byte, association.binding.configuration.MaxDatagramSize)
+	reader := NewDatagramReader(stream, association.binding.configuration.MaxDatagramSize)
 	for {
-		payload, err := ReadDatagramInto(
-			stream,
-			responseBuffer,
-			association.binding.configuration.MaxDatagramSize,
-		)
+		payload, err := reader.Read()
 		if err != nil {
 			return errors.Join(err, receiveWriteError(writeErrors))
 		}
@@ -354,8 +387,8 @@ func (association *association) forward(
 			association.traffic.downlinkDatagrams.Add(1)
 			association.traffic.downlinkBytes.Add(uint64(len(payload)))
 		}
-		if association.binding.responseEnabled.Load() {
-			if err := association.binding.endpoint.WriteTo(association.context, payload, association.source, association.binding.configuration.LinkWriteTimeout); err != nil {
+		if endpoint := association.binding.endpoint; endpoint.responder.Load() == association.binding {
+			if err := endpoint.responses.Write(association.context, payload, association.source, association.binding.configuration.LinkWriteTimeout); err != nil {
 				association.recordWriteTimeout(err)
 				return err
 			}
@@ -412,9 +445,14 @@ func (association *association) touch() {
 }
 
 func (association *association) recordWriteTimeout(err error) {
+	// Interrupting a shared socket write sets an immediate deadline. Its
+	// timeout is a cancellation side effect, not a slow response.
+	if association.traffic == nil || errors.Is(err, context.Canceled) {
+		return
+	}
 	var networkError net.Error
-	if association.traffic != nil && (errors.Is(err, context.DeadlineExceeded) ||
-		(errors.As(err, &networkError) && networkError.Timeout())) {
+	if errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &networkError) && networkError.Timeout()) {
 		association.traffic.writeTimeouts.Add(1)
 	}
 }
@@ -426,6 +464,7 @@ func (association *association) closeIfIdle(cutoff time.Time) {
 		return
 	}
 	association.closing = true
+	association.expired = true
 	association.activityMutex.Unlock()
 	if association.traffic != nil {
 		association.traffic.expired.Add(1)

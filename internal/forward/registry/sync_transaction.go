@@ -11,12 +11,13 @@ import (
 // observed generation under the Registry publication barrier; Rollback only
 // discards the unpublished candidate. Both operations are idempotent.
 type SyncTransaction struct {
-	registry *Registry
-	session  sessionKey
-	next     *bindingSet
-	previous *bindingSet
-	results  []protocol.ForwardResult
-	retire   func()
+	registry  *Registry
+	session   sessionKey
+	next      *bindingSet
+	previous  *bindingSet
+	results   []protocol.ForwardResult
+	retire    func()
+	udpConfig *config.UDPConfig
 }
 
 // BeginSync validates and prepares a complete Forward generation without
@@ -28,7 +29,7 @@ func (registry *Registry) BeginSync(
 	authenticationContext authentication.Context,
 	maxActiveLinks int,
 	declarations []protocol.ForwardDeclaration,
-) (*SyncTransaction, *protocol.ForwardError) {
+) (*SyncTransaction, *SyncError) {
 	if validationError := registry.Validate(authenticationContext, declarations); validationError != nil {
 		return nil, validationError
 	}
@@ -36,7 +37,7 @@ func (registry *Registry) BeginSync(
 	registry.mutex.Lock()
 	if registry.closed {
 		registry.mutex.Unlock()
-		return nil, forwardError(protocol.ForwardErrorSessionInactive, "", "Forward Registry is closed")
+		return nil, newSyncError(protocol.ForwardErrorSessionInactive, "", "Forward Registry is closed")
 	}
 
 	key := sessionKey{clientID: clientID, sessionID: sessionID}
@@ -58,7 +59,7 @@ func (registry *Registry) BeginSync(
 		if err != nil {
 			registry.mutex.Unlock()
 			transaction.registry = nil
-			return nil, forwardError(
+			return nil, newSyncError(
 				protocol.ForwardErrorInvalidRequest,
 				declaration.Name,
 				"generate Forward Binding",
@@ -75,7 +76,11 @@ func (registry *Registry) BeginSync(
 			Name: declaration.Name, Type: declaration.Type, BindingID: bindingID, Active: active,
 		}
 		if declaration.Type == protocol.ForwardTypeUDP {
-			result.UDP = config.ForwardUDPProtocolConfig(registry.udpConfig())
+			if transaction.udpConfig == nil {
+				configuration := registry.udpConfig()
+				transaction.udpConfig = &configuration
+			}
+			result.UDP = config.ForwardUDPProtocolConfig(*transaction.udpConfig)
 		}
 		transaction.results = append(transaction.results, result)
 	}
@@ -83,10 +88,10 @@ func (registry *Registry) BeginSync(
 	return transaction, nil
 }
 
-// Results returns the prepared wire results. The caller must not mutate them.
+// Results returns an immutable wire array, including when there are no Forwards.
 func (transaction *SyncTransaction) Results() []protocol.ForwardResult {
 	if transaction == nil {
-		return nil
+		return []protocol.ForwardResult{}
 	}
 	return transaction.results
 }
@@ -110,7 +115,8 @@ func (transaction *SyncTransaction) CommitWith(companion func() bool) bool {
 	}
 	registry := transaction.registry
 	registry.mutex.Lock()
-	if registry.closed || !transaction.matchesPreviousLocked() {
+	if registry.closed || !transaction.matchesPreviousLocked() ||
+		(transaction.udpConfig != nil && *transaction.udpConfig != registry.udpConfig()) {
 		transaction.registry = nil
 		registry.mutex.Unlock()
 		return false
@@ -130,9 +136,7 @@ func (transaction *SyncTransaction) CommitWith(companion func() bool) bool {
 	registry.sessions[transaction.session] = transaction.next
 	transaction.registry = nil
 	transaction.retire = func() {
-		for _, previous := range transaction.previous.bindings {
-			registry.broker.CancelBinding(previous.bindingID)
-		}
+		registry.broker.CancelBindings(transaction.previous.appendIDs(nil))
 	}
 	registry.mutex.Unlock()
 	return true

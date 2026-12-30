@@ -2,10 +2,6 @@ package vnet
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -16,8 +12,6 @@ import (
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/protocol"
 )
-
-const vnetChannelTicketBytes = 32
 
 // PoolSpec binds a complete channel pool to one authenticated transport generation.
 type PoolSpec struct {
@@ -33,7 +27,7 @@ type PoolSpec struct {
 }
 
 type pendingChannel struct {
-	ticketDigest [sha256.Size]byte
+	ticketDigest authentication.TicketDigest
 	connection   net.Conn
 	ready        bool
 }
@@ -98,17 +92,17 @@ func (broker *PoolBroker) Prepare(spec PoolSpec, lifetime time.Duration) ([]prot
 	}
 	offers := make([]protocol.OpenVNetChannel, int(spec.ChannelCount))
 	for index := range pending.channels {
-		ticket := make([]byte, vnetChannelTicketBytes)
-		if _, err := rand.Read(ticket); err != nil {
+		ticket, digest, err := authentication.NewTicket()
+		if err != nil {
 			closePendingPool(pending)
 			return nil, fmt.Errorf("generate VNet channel ticket: %w", err)
 		}
-		pending.channels[index].ticketDigest = sha256.Sum256(ticket)
+		pending.channels[index].ticketDigest = digest
 		offers[index] = protocol.OpenVNetChannel{
 			PoolGeneration:  spec.PoolGeneration,
 			ChannelIndex:    uint8(index),
 			ChannelCount:    spec.ChannelCount,
-			Ticket:          base64.RawURLEncoding.EncodeToString(ticket),
+			Ticket:          ticket,
 			ExpiresAtUnixMS: expiresAt.UnixMilli(),
 		}
 	}
@@ -135,14 +129,32 @@ func (broker *PoolBroker) Bind(
 	onBound func() error,
 	onActive func(*Pool),
 ) error {
-	ticket, err := base64.RawURLEncoding.DecodeString(binding.Ticket)
-	if err != nil || len(ticket) != vnetChannelTicketBytes {
+	return broker.BindGuarded(ctx, connection, binding, authenticationContext, nil, onBound, onActive)
+}
+
+// BindGuarded validates both the provisional claim and the final publication.
+// A revocation may have completed while the acknowledgement was in flight.
+func (broker *PoolBroker) BindGuarded(
+	ctx context.Context,
+	connection net.Conn,
+	binding protocol.BindVNetChannel,
+	authenticationContext authentication.Context,
+	guard authentication.BindingGuard,
+	onBound func() error,
+	onActive func(*Pool),
+) error {
+	digest, valid := authentication.DigestTicket(binding.Ticket)
+	if !valid {
 		return errors.New("invalid VNet channel ticket")
 	}
-	digest := sha256.Sum256(ticket)
+	release, err := guard.Enter()
+	if err != nil {
+		return err
+	}
 	broker.mutex.Lock()
 	if broker.closed {
 		broker.mutex.Unlock()
+		release()
 		return errors.New("VNet pool broker is closed")
 	}
 	pending := broker.pending[binding.ClientID]
@@ -150,15 +162,18 @@ func (broker *PoolBroker) Bind(
 		!bindingMatchesPool(binding, pending.spec, authenticationContext) ||
 		int(binding.ChannelIndex) >= len(pending.channels) {
 		broker.mutex.Unlock()
+		release()
 		return errors.New("invalid VNet channel binding")
 	}
 	channel := &pending.channels[binding.ChannelIndex]
-	if channel.connection != nil || subtle.ConstantTimeCompare(digest[:], channel.ticketDigest[:]) != 1 {
+	if channel.connection != nil || !digest.Equal(channel.ticketDigest) {
 		broker.mutex.Unlock()
+		release()
 		return errors.New("invalid VNet channel binding")
 	}
 	channel.connection = connection
 	broker.mutex.Unlock()
+	release()
 	// Claim the ticket before I/O, but never expose an unacknowledged channel.
 	stopCancellation := context.AfterFunc(ctx, func() {
 		broker.RemoveGeneration(binding.ClientID, binding.SessionID, binding.PoolGeneration)
@@ -170,9 +185,15 @@ func (broker *PoolBroker) Bind(
 			return err
 		}
 	}
+	release, err = guard.Enter()
+	if err != nil {
+		broker.RemoveGeneration(binding.ClientID, binding.SessionID, binding.PoolGeneration)
+		return err
+	}
 	broker.mutex.Lock()
 	if broker.pending[binding.ClientID] != pending || ctx.Err() != nil || !time.Now().Before(pending.expiresAt) {
 		broker.mutex.Unlock()
+		release()
 		broker.RemoveGeneration(binding.ClientID, binding.SessionID, binding.PoolGeneration)
 		return net.ErrClosed
 	}
@@ -192,6 +213,7 @@ func (broker *PoolBroker) Bind(
 	}
 	done := pending.done
 	broker.mutex.Unlock()
+	release()
 	if previous != nil {
 		previous.Close()
 	}
@@ -292,13 +314,15 @@ func (pool *Pool) Send(packet []byte, index uint8) error {
 	return err
 }
 
-// RunReaders reads every channel until one fails or the pool is closed.
+// RunReaders calls handler concurrently across channels. Each packet is
+// borrowed only for the duration of its handler call.
 func (pool *Pool) RunReaders(handler func([]byte) error) error {
 	errorsChannel := make(chan error, len(pool.channels))
 	for _, connection := range pool.channels {
 		go func(channel net.Conn) {
+			reader := NewPacketReader(channel, pool.spec.MTU)
 			for {
-				packet, err := ReadPacket(channel, pool.spec.MTU)
+				packet, err := reader.Read()
 				if err == nil {
 					err = handler(packet)
 				}

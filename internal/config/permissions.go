@@ -3,33 +3,49 @@ package config
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/acexy/portway/internal/protocol"
 )
 
+// Proxy and Forward share the same sorted, disjoint inclusive ranges.
+func portRangeContaining(ranges []PortRange, port uint16) (PortRange, bool) {
+	index := sort.Search(len(ranges), func(i int) bool { return ranges[i].End >= port })
+	if index == len(ranges) || ranges[index].Start > port {
+		return PortRange{}, false
+	}
+	return ranges[index], true
+}
+
+// AllowsPort checks a validated permission for a public Proxy or mirror port.
+func (permission PortList) AllowsPort(port uint16) bool {
+	_, allowed := portRangeContaining(permission, port)
+	return allowed
+}
+
 func validateGovernedPermissions(permissions GovernedPermissions) error {
 	proxies := permissions.Proxies
 	if proxies.TCP != nil {
 		if err := validateSortedPortRanges(
-			"permissions.proxies.tcp.port_ranges",
-			proxies.TCP.PortRanges,
+			"permissions.proxies.tcp",
+			proxies.TCP,
 		); err != nil {
 			return err
 		}
-		if len(proxies.TCP.PortRanges) == 0 {
-			return errors.New("permissions.proxies.tcp.port_ranges must not be empty")
+		if len(proxies.TCP) == 0 {
+			return errors.New("permissions.proxies.tcp must not be empty")
 		}
 	}
 	if proxies.UDP != nil {
 		if err := validateSortedPortRanges(
-			"permissions.proxies.udp.port_ranges",
-			proxies.UDP.PortRanges,
+			"permissions.proxies.udp",
+			proxies.UDP,
 		); err != nil {
 			return err
 		}
-		if len(proxies.UDP.PortRanges) == 0 {
-			return errors.New("permissions.proxies.udp.port_ranges must not be empty")
+		if len(proxies.UDP) == 0 {
+			return errors.New("permissions.proxies.udp must not be empty")
 		}
 	}
 	if err := validateForwardRules("permissions.forwards.rules", permissions.Forwards.Rules); err != nil {
@@ -55,13 +71,8 @@ func validateGovernedPermissions(permissions GovernedPermissions) error {
 		}
 		domains[domain] = struct{}{}
 	}
-	if len(proxies.HTTP.PublicSchemes) > 0 {
-		if err := validateHTTPPublicSchemes(
-			proxies.HTTP.PublicSchemes,
-			"permissions.proxies.http.public_schemes",
-		); err != nil {
-			return err
-		}
+	if err := protocol.ValidateHTTPPublicSchemes(proxies.HTTP.Schemes); err != nil {
+		return fmt.Errorf("permissions.proxies.http.schemes: %w", err)
 	}
 	return validateGovernedLimits(permissions)
 }
@@ -77,7 +88,7 @@ func validateGovernedLimits(permissions GovernedPermissions) error {
 		{"max_tcp", proxyLimits.MaxTCP, hardMaxBindingsPerClient},
 		{"max_udp", proxyLimits.MaxUDP, hardMaxBindingsPerClient},
 		{"max_http", proxyLimits.MaxHTTP, hardMaxBindingsPerClient},
-		{"max_active_links", proxyLimits.MaxActiveLinks, hardMaxActiveLinksPerClient},
+		{"max_links", proxyLimits.MaxLinks, hardMaxActiveLinksPerClient},
 	} {
 		if limit.value <= 0 || limit.value > limit.max {
 			return fmt.Errorf(
@@ -100,7 +111,7 @@ func validateGovernedLimits(permissions GovernedPermissions) error {
 		{"max_total", forwardLimits.MaxTotal, hardMaxBindingsPerClient},
 		{"max_tcp", forwardLimits.MaxTCP, hardMaxBindingsPerClient},
 		{"max_udp", forwardLimits.MaxUDP, hardMaxBindingsPerClient},
-		{"max_active_links", forwardLimits.MaxActiveLinks, hardMaxActiveLinksPerClient},
+		{"max_links", forwardLimits.MaxLinks, hardMaxActiveLinksPerClient},
 	} {
 		if limit.value <= 0 || limit.value > limit.max {
 			return fmt.Errorf(
@@ -117,10 +128,10 @@ func validateGovernedLimits(permissions GovernedPermissions) error {
 }
 
 func applyGovernedPermissionDefaults(permissions *GovernedPermissions) {
-	if permissions.Proxies.HTTP == nil || len(permissions.Proxies.HTTP.PublicSchemes) != 0 {
+	if permissions.Proxies.HTTP == nil || len(permissions.Proxies.HTTP.Schemes) != 0 {
 		return
 	}
-	permissions.Proxies.HTTP.PublicSchemes = []protocol.HTTPPublicScheme{
+	permissions.Proxies.HTTP.Schemes = []protocol.HTTPPublicScheme{
 		protocol.HTTPPublicSchemeHTTP,
 	}
 }

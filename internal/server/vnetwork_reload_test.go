@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/authentication"
@@ -14,6 +16,8 @@ import (
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
+	"github.com/acexy/portway/internal/vnet"
+	packetdata "github.com/acexy/portway/internal/vnet/packet"
 	"github.com/acexy/portway/internal/vnet/system"
 )
 
@@ -21,12 +25,9 @@ func TestVNetPolicyOnlyReloadKeepsAssignmentGenerationValid(t *testing.T) {
 	configuration := config.DefaultServer().VirtualNetwork
 	configuration.Enabled = true
 	configuration.PacketChannels = 1
-	configuration.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 22, End: 22}}
+	configuration.ServerPorts.TCP = []config.PortRange{{Start: 22, End: 22}}
 	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
-	runtime := newServerVNetRuntime(context.Background(), logging.New("test"), configuration, nil)
-	runtime.prepareNetwork = func(context.Context, system.NetworkSpec) (system.Device, error) {
-		return nil, errors.New("test network is not installed")
-	}
+	runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, newBlockingVNetDevice())
 	defer runtime.Close()
 	runtime.attach("managed-a", "session-a", transport.Generation(1), authentication.Context{
 		Mode: authentication.ModeManaged, ClientID: "managed-a",
@@ -40,9 +41,9 @@ func TestVNetPolicyOnlyReloadKeepsAssignmentGenerationValid(t *testing.T) {
 	runtime.mutex.RUnlock()
 
 	candidate := configuration
-	candidate.ServerPorts.TCP.PortRanges = []config.PortRange{{Start: 80, End: 80}}
+	candidate.ServerPorts.TCP = []config.PortRange{{Start: 80, End: 80}}
 	runtime.applyConfiguration(candidate, assignmentGeneration+1)
-	if err := runtime.replaceFailedPool("managed-a", "session-a", protocol.VNetStatus{
+	if err := runtime.activate("managed-a", "session-a", protocol.VNetStatus{
 		State: protocol.VNetStateFailed, PoolGeneration: poolGeneration,
 		ConfigGeneration: assignmentGeneration,
 	}); err != nil {
@@ -56,17 +57,44 @@ func TestVNetPolicyOnlyReloadKeepsAssignmentGenerationValid(t *testing.T) {
 	}
 }
 
+func TestVNetLargePolicyRetainsRelayAndRestoresDirectEligibility(t *testing.T) {
+	configuration := config.DefaultServer().VirtualNetwork
+	configuration.Enabled = true
+	configuration.Nodes = []config.VNetNodeConfig{{ClientID: "a", IP: "172.20.0.2"}, {ClientID: "b", IP: "172.20.0.3"}}
+	ranges := make([]config.PortRange, protocol.VNetMaximumPeerPortRanges+1)
+	for i := range ranges {
+		port := uint16(2*i + 1)
+		ranges[i] = config.PortRange{Start: port, End: port}
+	}
+	configuration.Nodes[1].Ports.UDP = ranges
+	runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, newBlockingVNetDevice())
+	defer runtime.Close()
+	runtime.router.ActivateClient("a")
+	runtime.router.ActivateClient("b")
+	flow := packetdata.Flow{Protocol: packetdata.ProtocolUDP, SourceIP: netip.MustParseAddr("172.20.0.2"), SourcePort: 50000,
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), DestinationPort: ranges[len(ranges)-1].End}
+	if _, exists := runtime.peerPolicies["b"]; exists {
+		t.Fatal("oversized policy was made available to direct peers")
+	}
+	if _, err := runtime.router.AuthorizePeerFlow("a", flow, time.Now()); err != nil {
+		t.Fatalf("relay lost the final allowed port: %v", err)
+	}
+	candidate := configuration
+	candidate.Nodes = append([]config.VNetNodeConfig(nil), configuration.Nodes...)
+	candidate.Nodes[1].Ports.UDP = ranges[:protocol.VNetMaximumPeerPortRanges]
+	runtime.applyConfiguration(candidate, 2)
+	if len(runtime.peerPolicies["b"].udp) != protocol.VNetMaximumPeerPortRanges {
+		t.Fatal("reload failed to restore the full direct policy")
+	}
+	if _, err := runtime.router.AuthorizePeerFlow("a", flow, time.Now()); !errors.Is(err, vnet.ErrFlowRejected) {
+		t.Fatalf("relay retained the revoked port: %v", err)
+	}
+}
+
 func TestValidateVNetConfigurationTransitionAllowsAddressMigration(t *testing.T) {
 	current := config.DefaultServer().VirtualNetwork
 	current.Enabled = true
 	current.Nodes = []config.VNetNodeConfig{{ClientID: "managed-a", IP: "172.20.0.2"}}
-	runtime := newServerVNetRuntime(context.Background(), logging.New("test"), current, nil)
-	defer runtime.Close()
-	runtime.attach("managed-a", "session-a", transport.Generation(1), authentication.Context{
-		Mode: authentication.ModeManaged, ClientID: "managed-a",
-	}, control.NewWriter(discardConnection{}), false)
-	service := &Service{vnetRuntime: runtime}
-
 	testCases := []struct {
 		name   string
 		change func(*config.VirtualNetworkConfig)
@@ -77,14 +105,14 @@ func TestValidateVNetConfigurationTransitionAllowsAddressMigration(t *testing.T)
 		{"connected node IP", func(value *config.VirtualNetworkConfig) { value.Nodes[0].IP = "172.20.0.3" }, ""},
 		{"network mode", func(value *config.VirtualNetworkConfig) {
 			value.NetworkMode = config.VNetNetworkModeLoopback
-		}, "virtual_network.network_mode"},
+		}, "virtual_network.delivery_mode"},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			candidate := current
 			candidate.Nodes = append([]config.VNetNodeConfig(nil), current.Nodes...)
 			testCase.change(&candidate)
-			err := service.validateVNetConfigurationTransition(current, candidate)
+			err := validateVNetConfigurationTransition(current, candidate)
 			if testCase.field == "" {
 				if err != nil {
 					t.Fatalf("address migration requires restart: %v", err)
@@ -108,53 +136,60 @@ type notifyingVNetDevice struct {
 type migratingServerVNetDevice struct {
 	*blockingVNetDevice
 	migrations chan system.NetworkSpec
+	resume     chan struct{}
 }
 
 func (device *migratingServerVNetDevice) MigrateNetwork(
-	_ context.Context,
+	ctx context.Context,
 	_ system.NetworkSpec,
 	next system.NetworkSpec,
 ) error {
 	device.migrations <- next
-	return nil
+	select {
+	case <-device.resume:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func TestVNetMigrationPreservesSupportedServerDevice(t *testing.T) {
-	configuration := config.DefaultServer().VirtualNetwork
-	configuration.Enabled = true
-	device := &migratingServerVNetDevice{
-		blockingVNetDevice: newBlockingVNetDevice(),
-		migrations:         make(chan system.NetworkSpec, 1),
-	}
-	runtime := newServerVNetRuntime(context.Background(), logging.New("test"), configuration, device)
-	defer runtime.Close()
-	candidate := configuration
-	candidate.CIDR, candidate.ServerIP = "172.21.0.0/16", "172.21.0.1"
-	runtime.applyConfiguration(candidate, 2)
-	select {
-	case spec := <-device.migrations:
-		if spec.CIDR != candidate.CIDR || spec.LocalIP != candidate.ServerIP {
-			t.Fatalf("migration target = %+v", spec)
+	synctest.Test(t, func(t *testing.T) {
+		configuration := config.DefaultServer().VirtualNetwork
+		configuration.Enabled = true
+		device := &migratingServerVNetDevice{
+			blockingVNetDevice: newBlockingVNetDevice(),
+			migrations:         make(chan system.NetworkSpec, 1),
+			resume:             make(chan struct{}),
 		}
-	case <-time.After(time.Second):
-		t.Fatal("server address change did not migrate the live device")
-	}
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		runtime.mutex.RLock()
-		active := runtime.device
-		runtime.mutex.RUnlock()
-		if active == device {
-			select {
-			case <-device.closed:
-				t.Fatal("server migration closed the live device")
-			default:
+		runtime := newServerVNetRuntime(t.Context(), logging.New("test"), configuration, device)
+		defer runtime.Close()
+		candidate := configuration
+		candidate.CIDR, candidate.ServerIP = "172.21.0.0/16", "172.21.0.1"
+		runtime.applyConfiguration(candidate, 2)
+		synctest.Wait()
+		select {
+		case spec := <-device.migrations:
+			if spec.CIDR != candidate.CIDR || spec.LocalIP != candidate.ServerIP {
+				t.Fatalf("migration target = %+v", spec)
 			}
-			return
+		default:
+			t.Fatal("server address change did not migrate the live device")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("migrated server device was not reactivated")
+		if err := runtime.routeServerPacket(device, nil, true); !errors.Is(err, vnet.ErrTargetUnavailable) {
+			t.Fatalf("migrating device reached packet processing: %v", err)
+		}
+		close(device.resume)
+		synctest.Wait()
+		if runtime.device != device {
+			t.Fatal("migrated server device was not reactivated")
+		}
+		select {
+		case <-device.closed:
+			t.Fatal("server migration closed the live device")
+		default:
+		}
+	})
 }
 
 func (device *notifyingVNetDevice) ReadPacket(packet []byte) (int, error) {

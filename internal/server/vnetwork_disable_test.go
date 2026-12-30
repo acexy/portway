@@ -23,7 +23,7 @@ func TestVNetDisableRevokesBeforeBlockedNotice(t *testing.T) {
 	configuration.Nodes = []config.VNetNodeConfig{
 		{ClientID: "client-a", IP: "172.20.0.2"},
 		{ClientID: "client-b", IP: "172.20.0.3", Ports: config.VNetPortPermissions{
-			TCP: config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 80, End: 80}}},
+			TCP: config.PortList{{Start: 80, End: 80}},
 		}},
 	}
 	router, err := vnet.NewRouter(configuration, 16)

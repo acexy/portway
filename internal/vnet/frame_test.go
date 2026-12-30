@@ -50,3 +50,41 @@ func TestPacketFrameRoundTripAndLimits(t *testing.T) {
 		t.Fatalf("expected MTU rejection, got %v", err)
 	}
 }
+
+func TestPacketReaderBoundsBorrowedPackets(t *testing.T) {
+	var encoded bytes.Buffer
+	packets := [][]byte{{1, 2, 3}, {4}, {5, 6}}
+	for _, packet := range packets {
+		if err := WritePacket(&encoded, packet, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader := NewPacketReader(&encoded, 3)
+	for _, expected := range packets {
+		packet, err := reader.Read()
+		if err != nil || cap(packet) != len(expected) || !bytes.Equal(packet, expected) {
+			t.Fatalf("packet=%v capacity=%d error=%v", packet, cap(packet), err)
+		}
+	}
+	if _, err := reader.Read(); err != io.EOF {
+		t.Fatalf("missing frame boundary EOF: %v", err)
+	}
+}
+
+func BenchmarkVNetPacketRead(b *testing.B) {
+	var encoded bytes.Buffer
+	if err := WritePacket(&encoded, make([]byte, 1150), 1150); err != nil {
+		b.Fatal(err)
+	}
+	var input bytes.Reader
+	reader := NewPacketReader(&input, 1150)
+	b.ReportAllocs()
+	b.SetBytes(1150)
+	for b.Loop() {
+		input.Reset(encoded.Bytes())
+		packet, err := reader.Read()
+		if err != nil || len(packet) != 1150 {
+			b.Fatalf("length=%d, err=%v", len(packet), err)
+		}
+	}
+}

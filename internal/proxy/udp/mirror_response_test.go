@@ -46,19 +46,20 @@ func TestExistingAssociationFollowsPrimaryChanges(t *testing.T) {
 		defer backend.Close()
 		done := make(chan error, 1)
 		go func() { done <- candidate.forward(context.Background(), stream) }()
-		for _, enabled := range []bool{false, true, false, true} {
-			binding.SetResponseEnabled(enabled)
+		other := &Binding{endpoint: binding.endpoint}
+		for _, primary := range []*Binding{nil, binding, other, binding, nil} {
+			binding.endpoint.SetResponder(primary)
 			if err := WriteDatagram(backend, []byte("response"), configuration.MaxDatagramSize); err != nil {
 				t.Fatal(err)
 			}
 			synctest.Wait()
 			select {
 			case payload := <-socket.packets:
-				if !enabled || payload != "response" {
+				if primary != binding || payload != "response" {
 					t.Fatalf("response from ineligible member: %q", payload)
 				}
 			default:
-				if enabled {
+				if primary == binding {
 					t.Fatal("new Primary response discarded by existing association")
 				}
 			}

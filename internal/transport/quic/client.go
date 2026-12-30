@@ -7,10 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
-	"sync"
 	"sync/atomic"
-	"time"
 
 	quicgo "github.com/quic-go/quic-go"
 
@@ -50,13 +49,17 @@ func NewClient(configuration ClientConfig) (*Client, error) {
 // Connect establishes one QUIC connection and authenticates its control stream.
 func (client *Client) Connect(ctx context.Context) (transport.ClientSession, error) {
 	generation := transport.Generation(client.nextGeneration.Add(1))
-	dialContext, cancelDial := context.WithTimeout(ctx, 5*time.Second)
+	dialContext, cancelDial := context.WithTimeout(ctx, authenticationTimeout)
 	defer cancelDial()
+	address, err := resolveServerAddress(dialContext, client.configuration.Address)
+	if err != nil {
+		return nil, err
+	}
 	connection, err := quicgo.DialAddr(
 		dialContext,
-		client.configuration.Address,
+		address.String(),
 		client.tlsConfig.Clone(),
-		defaultQUICConfig(),
+		quicConfig(disableIncomingStreams),
 	)
 	if err != nil {
 		dialError := fmt.Errorf(
@@ -87,6 +90,35 @@ func (client *Client) Connect(ctx context.Context) (transport.ClientSession, err
 	}, nil
 }
 
+// DialAddr opens a socket before resolving its address without a context.
+// Resolve first under the dial budget and keep the configured TLS identity.
+func resolveServerAddress(ctx context.Context, address string) (netip.AddrPort, error) {
+	if err := ctx.Err(); err != nil {
+		return netip.AddrPort{}, err
+	}
+	host, port, err := transport.SplitServerAddress(address)
+	if err != nil {
+		return netip.AddrPort{}, transport.Permanent(err)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return netip.AddrPortFrom(ip.Unmap(), port), nil
+	}
+	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("resolve QUIC server: %w", err)
+	}
+	if len(addresses) == 0 {
+		return netip.AddrPort{}, errors.New("QUIC server has no IP addresses")
+	}
+	// Preserve net.ResolveUDPAddr's preference for IPv4 on dual-stack hosts.
+	for _, ip := range addresses {
+		if ip = ip.Unmap(); ip.Is4() {
+			return netip.AddrPortFrom(ip, port), nil
+		}
+	}
+	return netip.AddrPortFrom(addresses[0], port), nil
+}
+
 func classifyDialError(err error) error {
 	var certificateError *tls.CertificateVerificationError
 	if errors.As(err, &certificateError) {
@@ -102,9 +134,7 @@ func classifyDialError(err error) error {
 	if !errors.As(err, &quicTransportError) {
 		return err
 	}
-	if quicTransportError.ErrorCode >= 0x100 {
-		// QUIC maps TLS alerts, including certificate and ALPN failures, to
-		// CRYPTO_ERROR codes in the range 0x100-0x1ff.
+	if quicTransportError.ErrorCode.IsCryptoError() {
 		return transport.Permanent(err)
 	}
 	switch quicTransportError.ErrorCode {
@@ -122,8 +152,6 @@ type clientSession struct {
 	control      transport.Stream
 	connectionID transport.ConnectionID
 	generation   transport.Generation
-	mutex        sync.Mutex
-	closed       bool
 }
 
 func (session *clientSession) ControlStream() transport.Stream {
@@ -131,12 +159,6 @@ func (session *clientSession) ControlStream() transport.Stream {
 }
 
 func (session *clientSession) OpenDataStream(ctx context.Context) (transport.Stream, error) {
-	session.mutex.Lock()
-	closed := session.closed
-	session.mutex.Unlock()
-	if closed {
-		return nil, net.ErrClosed
-	}
 	quicStream, err := session.connection.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("open QUIC data stream: %w", err)
@@ -153,13 +175,6 @@ func (session *clientSession) Generation() transport.Generation {
 }
 
 func (session *clientSession) Close() error {
-	session.mutex.Lock()
-	if session.closed {
-		session.mutex.Unlock()
-		return nil
-	}
-	session.closed = true
-	session.mutex.Unlock()
 	return session.control.Close()
 }
 

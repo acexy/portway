@@ -9,9 +9,11 @@ import (
 	"github.com/acexy/golang-toolkit/util/coll"
 
 	"github.com/acexy/portway/internal/authentication"
+	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
+	packetdata "github.com/acexy/portway/internal/vnet/packet"
 )
 
 // controlSession carries the authenticated scope of one control reader.
@@ -23,6 +25,7 @@ type controlSession struct {
 	authentication authentication.Context
 	applied        *appliedConfiguration
 	capabilities   []protocol.Capability
+	advertised     []protocol.Capability
 }
 
 func (s *Service) serveControlMessages(
@@ -30,7 +33,7 @@ func (s *Service) serveControlMessages(
 ) (gracefullyClosed bool, err error) {
 	clientID, sessionID, writer := session.clientID, session.sessionID, session.writer
 	finishConfiguration := func(requestID string, result protocol.SyncConfigurationResult) error {
-		if err := writer.WriteResponse(
+		if err := writer.WriteWithRequestID(
 			protocol.MessageSyncConfigurationResult,
 			requestID,
 			result,
@@ -40,13 +43,14 @@ func (s *Service) serveControlMessages(
 		if !needsConfiguration {
 			return nil
 		}
-		if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
-			return errors.New("initialized client session is no longer current")
-		}
 		if err := connection.SetDeadline(time.Time{}); err != nil {
 			return fmt.Errorf("clear initial configuration deadline: %w", err)
 		}
+		if !s.clientRegistry.Activate(clientID, sessionID, time.Now()) {
+			return errors.New("initialized client session is no longer current")
+		}
 		needsConfiguration = false
+		writer.Ready()
 		s.proxyRegistry.Activate(clientID, sessionID)
 		if onConfigurationApplied != nil {
 			onConfigurationApplied()
@@ -72,13 +76,13 @@ func (s *Service) serveControlMessages(
 			}
 		case protocol.MessageCloseSession:
 			return s.handleCloseSession(session, envelope)
-		case protocol.MessageVNetStatus, protocol.MessageVNetPeerStatus, protocol.MessageVNetPeerFlowOpen:
+		case protocol.MessageVNetStatus, protocol.MessageVNetPeerStatus, protocol.MessageVNetPeerFlowOpen, protocol.MessageVNetPeerFlowClose:
 			if err := s.handleVNetMessage(session, envelope); err != nil {
 				return false, err
 			}
 		case protocol.MessageSyncConfiguration:
 			result, err := s.synchronizeConfiguration(session, envelope)
-			if session.applied != nil && errors.Is(err, errProxyRegistrationRejected) {
+			if session.applied != nil && errors.Is(err, errConfigurationRejected) {
 				continue // The rejection was delivered; keep serving the applied configuration.
 			}
 			if err != nil {
@@ -140,6 +144,11 @@ func (s *Service) handleHeartbeat(session *controlSession, envelope protocol.Env
 	if err := writer.Write(protocol.MessagePong, heartbeat); err != nil {
 		return err
 	}
+	if reactivated && s.vnetRuntime != nil {
+		if err := s.vnetRuntime.resume(clientID, sessionID); err != nil {
+			return fmt.Errorf("resume VNet session: %w", err)
+		}
+	}
 	session.logger.TraceWithField(
 		"heartbeat pong sent",
 		"sequence",
@@ -157,6 +166,9 @@ func (s *Service) handleCloseSession(session *controlSession, envelope protocol.
 	}
 	if closeSession.SessionID != sessionID {
 		return false, errors.New("close session ID does not match the current session")
+	}
+	if closeSession.Reason != protocol.CloseReasonClientShutdown {
+		return false, errors.New("invalid close session reason")
 	}
 	session.logger.TraceWithField(
 		"close session received",
@@ -183,7 +195,6 @@ func (s *Service) handleCloseSession(session *controlSession, envelope protocol.
 	}
 	session.logger.Trace("close acknowledgment sent")
 	return true, nil
-
 }
 
 func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.Envelope) error {
@@ -196,10 +207,12 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 	}
 	switch envelope.Type {
 	case protocol.MessageVNetStatus:
-
 		var status protocol.VNetStatus
 		if err := protocol.DecodePayload(envelope, &status); err != nil {
 			return err
+		}
+		if !status.Valid() {
+			return fmt.Errorf("%w: invalid VNet status", protocol.ErrInvalidControlMessage)
 		}
 		if err := s.vnetRuntime.activate(clientID, sessionID, status); err != nil {
 			return fmt.Errorf("activate VNet channel pool: %w", err)
@@ -210,21 +223,34 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 			"pool_generation":   status.PoolGeneration,
 		})
 	case protocol.MessageVNetPeerStatus:
-
 		var status protocol.VNetPeerStatus
 		if err := protocol.DecodePayload(envelope, &status); err != nil {
 			return err
 		}
+		if status.PeerGeneration == 0 || status.PeerClientID == clientID || config.ValidateClientID(status.PeerClientID) != nil ||
+			!status.Valid() {
+			return fmt.Errorf("%w: invalid VNet peer status", protocol.ErrInvalidControlMessage)
+		}
 		if err := s.vnetRuntime.peerStatus(clientID, sessionID, status); err != nil {
 			return fmt.Errorf("update VNet peer status: %w", err)
 		}
-	case protocol.MessageVNetPeerFlowOpen:
-
-		var flow protocol.VNetPeerFlowOpen
+	case protocol.MessageVNetPeerFlowOpen, protocol.MessageVNetPeerFlowClose:
+		var flow protocol.VNetPeerFlow
 		if err := protocol.DecodePayload(envelope, &flow); err != nil {
 			return err
 		}
-		if err := s.vnetRuntime.openPeerFlow(clientID, sessionID, flow); err != nil {
+		if flow.PeerGeneration == 0 || flow.PeerClientID == clientID || config.ValidateClientID(flow.PeerClientID) != nil {
+			return fmt.Errorf("%w: invalid VNet peer flow identity", protocol.ErrInvalidControlMessage)
+		}
+		metadata := packetdata.Flow{Protocol: flow.Protocol, TCPFlags: flow.TCPFlags}
+		if envelope.Type == protocol.MessageVNetPeerFlowClose {
+			if !metadata.IsTCPReset() || flow.TCPFlags != packetdata.TCPResetFlag {
+				return errors.New("invalid VNet peer flow reset")
+			}
+		} else if !metadata.IsTCPStart() && !(flow.Protocol == packetdata.ProtocolUDP && flow.TCPFlags == 0) {
+			return errors.New("invalid VNet peer flow registration")
+		}
+		if err := s.vnetRuntime.updatePeerFlow(clientID, sessionID, flow); err != nil {
 			s.vnetRuntime.failPeerPair(clientID, flow.PeerClientID, flow.PeerGeneration, "flow_rejected")
 		}
 
@@ -234,6 +260,10 @@ func (s *Service) handleVNetMessage(session *controlSession, envelope protocol.E
 
 func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.Envelope) error {
 	clientID, sessionID, writer := session.clientID, session.sessionID, session.writer
+	if (envelope.Type == protocol.MessageCancelForwardLink || envelope.Type == protocol.MessageForwardLinkFailed) &&
+		!protocol.SupportsForward(session.capabilities) {
+		return errors.New("Forward notification without negotiated capability")
+	}
 	switch envelope.Type {
 	case protocol.MessageRequestForwardLink:
 		var request protocol.RequestForwardLink
@@ -243,7 +273,16 @@ func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.E
 		if s.forwardRegistry == nil {
 			return errors.New("Forward Registry is unavailable")
 		}
+		if protocol.ValidateControlID(request.RequestID) != nil || protocol.ValidateControlID(request.BindingID) != nil ||
+			config.ValidateResourceName(request.Name) != nil {
+			return errors.New("invalid Forward request identity")
+		}
+		if !request.Type.Negotiated(session.capabilities) {
+			return errors.New("Forward request without negotiated capability")
+		}
+		s.authenticationBarrier.RLock()
 		offer := s.forwardRegistry.Offer(clientID, sessionID, request)
+		s.authenticationBarrier.RUnlock()
 		if err := writer.Write(protocol.MessageForwardLinkOffer, offer); err != nil {
 			return err
 		}
@@ -252,28 +291,26 @@ func (s *Service) handleLinkMessage(session *controlSession, envelope protocol.E
 		if err := protocol.DecodePayload(envelope, &cancellation); err != nil {
 			return err
 		}
-		s.linkBroker.CancelForwardLink(clientID, sessionID, cancellation.LinkID)
-	case protocol.MessageForwardLinkFailed:
-		var failure protocol.ForwardLinkFailed
-		if err := protocol.DecodePayload(envelope, &failure); err != nil {
-			return err
+		if protocol.ValidateControlID(cancellation.LinkID) != nil {
+			return errors.New("invalid Forward cancellation link ID")
 		}
-		s.linkBroker.ReportFailure(clientID, sessionID, protocol.LinkFailed{
-			LinkID: failure.LinkID,
-			Code:   failure.Code,
-		})
-	case protocol.MessageLinkFailed:
+		s.linkBroker.CancelForwardLink(clientID, sessionID, cancellation.LinkID)
+	case protocol.MessageForwardLinkFailed, protocol.MessageLinkFailed:
 		var failure protocol.LinkFailed
 		if err := protocol.DecodePayload(envelope, &failure); err != nil {
 			return err
 		}
-		s.linkBroker.ReportFailure(clientID, sessionID, failure)
+		if protocol.ValidateControlID(failure.LinkID) != nil || !failure.Code.Valid() {
+			return errors.New("invalid link failure report")
+		}
+		direction := protocol.LinkDirectionProxy
+		if envelope.Type == protocol.MessageForwardLinkFailed {
+			direction = protocol.LinkDirectionForward
+		}
+		s.linkBroker.ReportFailure(clientID, sessionID, direction, failure)
 		session.logger.WithField("link_id", failure.LinkID).TraceWithField(
-			"proxy link setup failed",
-			"error_code",
-			failure.Code,
+			"link setup failed", "error_code", failure.Code,
 		)
-
 	}
 	return nil
 }

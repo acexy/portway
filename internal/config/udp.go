@@ -3,16 +3,15 @@ package config
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 )
 
 // EffectiveForwardUDPConfig supplies defaults for programmatic Forward configurations.
 func EffectiveForwardUDPConfig(configuration ForwardServerConfig) UDPConfig {
-	if reflect.DeepEqual(configuration.UDP, UDPConfig{}) {
+	if configuration.UDP == (ForwardUDPConfig{}) {
 		return DefaultUDPConfig()
 	}
-	return configuration.UDP
+	return UDPConfig(configuration.UDP)
 }
 
 const (
@@ -22,7 +21,7 @@ const (
 	udpDefaultMaxAssociations                      = 4096
 	udpDefaultMaxAssociationsPerClient             = 512
 	udpDefaultMaxAssociationsPerProxy              = 256
-	udpDefaultMaxAssociationsPerSourceIP           = 64
+	udpDefaultMaxAssociationsPerSourceIP           = 128
 	udpDefaultMaxPendingAssociations               = 1024
 	udpDefaultMaxPendingAssociationsPerClient      = 128
 	udpDefaultMaxPendingAssociationsPerProxy       = 64
@@ -53,24 +52,24 @@ const (
 	udpHardMaxQueuedBytes                       = 512 * 1024 * 1024
 )
 
-// UDPConfig configures bounded server-side UDP proxy resources.
+// UDPConfig holds normalized UDP runtime limits for either direction.
 type UDPConfig struct {
-	AssociationIdleTimeout               time.Duration `yaml:"association_idle_timeout"`
-	LinkWriteTimeout                     time.Duration `yaml:"link_write_timeout"`
-	MaxDatagramSize                      int           `yaml:"max_datagram_size"`
-	MaxAssociations                      int           `yaml:"max_associations"`
-	MaxAssociationsPerClient             int           `yaml:"max_associations_per_client"`
-	MaxAssociationsPerProxy              int           `yaml:"max_associations_per_proxy"`
-	MaxAssociationsPerSourceIP           int           `yaml:"max_associations_per_source_ip"`
-	MaxPendingAssociations               int           `yaml:"max_pending_associations"`
-	MaxPendingAssociationsPerClient      int           `yaml:"max_pending_associations_per_client"`
-	MaxPendingAssociationsPerProxy       int           `yaml:"max_pending_associations_per_proxy"`
-	MaxNewAssociationsPerSecond          int           `yaml:"max_new_associations_per_second"`
-	MaxNewAssociationsPerSecondPerClient int           `yaml:"max_new_associations_per_second_per_client"`
-	MaxNewAssociationsPerSecondPerProxy  int           `yaml:"max_new_associations_per_second_per_proxy"`
-	MaxQueuedDatagramsPerAssociation     int           `yaml:"max_queued_datagrams_per_association"`
-	MaxQueuedBytesPerAssociation         int           `yaml:"max_queued_bytes_per_association"`
-	MaxQueuedBytes                       int           `yaml:"max_queued_bytes"`
+	AssociationIdleTimeout               time.Duration
+	LinkWriteTimeout                     time.Duration
+	MaxDatagramSize                      int
+	MaxAssociations                      int
+	MaxAssociationsPerClient             int
+	MaxAssociationsPerProxy              int
+	MaxAssociationsPerSourceIP           int
+	MaxPendingAssociations               int
+	MaxPendingAssociationsPerClient      int
+	MaxPendingAssociationsPerProxy       int
+	MaxNewAssociationsPerSecond          int
+	MaxNewAssociationsPerSecondPerClient int
+	MaxNewAssociationsPerSecondPerProxy  int
+	MaxQueuedDatagramsPerAssociation     int
+	MaxQueuedBytesPerAssociation         int
+	MaxQueuedBytes                       int
 }
 
 // DefaultUDPConfig returns production-safe UDP resource defaults.
@@ -96,10 +95,14 @@ func DefaultUDPConfig() UDPConfig {
 }
 
 func validateUDPConfig(configuration UDPConfig) error {
+	return validateUDPLimits("proxies.udp", configuration, "max_per_proxy")
+}
+
+func validateUDPLimits(prefix string, configuration UDPConfig, resourceLimit string) error {
 	if configuration.AssociationIdleTimeout < udpMinAssociationIdleTimeout ||
 		configuration.AssociationIdleTimeout > udpMaxAssociationIdleTimeout {
 		return fmt.Errorf(
-			"udp.association_idle_timeout must be between %s and %s",
+			prefix+".association_idle_timeout must be between %s and %s",
 			udpMinAssociationIdleTimeout,
 			udpMaxAssociationIdleTimeout,
 		)
@@ -107,7 +110,7 @@ func validateUDPConfig(configuration UDPConfig) error {
 	if configuration.LinkWriteTimeout < udpMinLinkWriteTimeout ||
 		configuration.LinkWriteTimeout > udpMaxLinkWriteTimeout {
 		return fmt.Errorf(
-			"udp.link_write_timeout must be between %s and %s",
+			prefix+".link_write_timeout must be between %s and %s",
 			udpMinLinkWriteTimeout,
 			udpMaxLinkWriteTimeout,
 		)
@@ -118,25 +121,25 @@ func validateUDPConfig(configuration UDPConfig) error {
 		min   int
 		max   int
 	}{
-		{"max_datagram_size", configuration.MaxDatagramSize, 1, udpHardMaxDatagramSize},
-		{"max_associations", configuration.MaxAssociations, 1, udpHardMaxAssociations},
-		{"max_associations_per_client", configuration.MaxAssociationsPerClient, 1, udpHardMaxAssociationsPerClient},
-		{"max_associations_per_proxy", configuration.MaxAssociationsPerProxy, 1, udpHardMaxAssociationsPerProxy},
-		{"max_associations_per_source_ip", configuration.MaxAssociationsPerSourceIP, 1, udpHardMaxAssociationsPerSourceIP},
-		{"max_pending_associations", configuration.MaxPendingAssociations, 1, udpHardMaxPendingAssociations},
-		{"max_pending_associations_per_client", configuration.MaxPendingAssociationsPerClient, 1, udpHardMaxPendingAssociationsPerClient},
-		{"max_pending_associations_per_proxy", configuration.MaxPendingAssociationsPerProxy, 1, udpHardMaxPendingAssociationsPerProxy},
-		{"max_new_associations_per_second", configuration.MaxNewAssociationsPerSecond, 1, udpHardMaxNewAssociationsPerSecond},
-		{"max_new_associations_per_second_per_client", configuration.MaxNewAssociationsPerSecondPerClient, 1, udpHardMaxNewAssociationsPerSecondPerClient},
-		{"max_new_associations_per_second_per_proxy", configuration.MaxNewAssociationsPerSecondPerProxy, 1, udpHardMaxNewAssociationsPerSecondPerProxy},
-		{"max_queued_datagrams_per_association", configuration.MaxQueuedDatagramsPerAssociation, 1, udpHardMaxQueuedDatagramsPerAssociation},
-		{"max_queued_bytes_per_association", configuration.MaxQueuedBytesPerAssociation, udpHardMaxDatagramSize, udpHardMaxQueuedBytesPerAssociation},
-		{"max_queued_bytes", configuration.MaxQueuedBytes, udpHardMaxDatagramSize, udpHardMaxQueuedBytes},
+		{"max_datagram_bytes", configuration.MaxDatagramSize, 1, udpHardMaxDatagramSize},
+		{"associations.max_total", configuration.MaxAssociations, 1, udpHardMaxAssociations},
+		{"associations.max_per_client", configuration.MaxAssociationsPerClient, 1, udpHardMaxAssociationsPerClient},
+		{"associations." + resourceLimit, configuration.MaxAssociationsPerProxy, 1, udpHardMaxAssociationsPerProxy},
+		{"associations.max_per_source_ip", configuration.MaxAssociationsPerSourceIP, 1, udpHardMaxAssociationsPerSourceIP},
+		{"pending_associations.max_total", configuration.MaxPendingAssociations, 1, udpHardMaxPendingAssociations},
+		{"pending_associations.max_per_client", configuration.MaxPendingAssociationsPerClient, 1, udpHardMaxPendingAssociationsPerClient},
+		{"pending_associations." + resourceLimit, configuration.MaxPendingAssociationsPerProxy, 1, udpHardMaxPendingAssociationsPerProxy},
+		{"new_associations_per_second.max_total", configuration.MaxNewAssociationsPerSecond, 1, udpHardMaxNewAssociationsPerSecond},
+		{"new_associations_per_second.max_per_client", configuration.MaxNewAssociationsPerSecondPerClient, 1, udpHardMaxNewAssociationsPerSecondPerClient},
+		{"new_associations_per_second." + resourceLimit, configuration.MaxNewAssociationsPerSecondPerProxy, 1, udpHardMaxNewAssociationsPerSecondPerProxy},
+		{"queue.max_datagrams_per_association", configuration.MaxQueuedDatagramsPerAssociation, 1, udpHardMaxQueuedDatagramsPerAssociation},
+		{"queue.max_bytes_per_association", configuration.MaxQueuedBytesPerAssociation, udpHardMaxDatagramSize, udpHardMaxQueuedBytesPerAssociation},
+		{"queue.max_bytes", configuration.MaxQueuedBytes, udpHardMaxDatagramSize, udpHardMaxQueuedBytes},
 	}
 	for _, limit := range limits {
 		if limit.value < limit.min || limit.value > limit.max {
 			return fmt.Errorf(
-				"udp.%s must be between %d and %d",
+				prefix+".%s must be between %d and %d",
 				limit.name,
 				limit.min,
 				limit.max,
@@ -149,7 +152,7 @@ func validateUDPConfig(configuration UDPConfig) error {
 	}
 	if configuration.MaxDatagramSize > platformMaximum {
 		return fmt.Errorf(
-			"udp.max_datagram_size %d exceeds platform UDP datagram limit %d",
+			prefix+".max_datagram_bytes %d exceeds platform UDP datagram limit %d",
 			configuration.MaxDatagramSize,
 			platformMaximum,
 		)
@@ -157,18 +160,18 @@ func validateUDPConfig(configuration UDPConfig) error {
 	if configuration.MaxAssociationsPerClient > configuration.MaxAssociations ||
 		configuration.MaxAssociationsPerProxy > configuration.MaxAssociations ||
 		configuration.MaxAssociationsPerSourceIP > configuration.MaxAssociations {
-		return errors.New("udp association sub-limits must not exceed max_associations")
+		return errors.New(prefix + ".associations sub-limits must not exceed associations.max_total")
 	}
 	if configuration.MaxPendingAssociationsPerClient > configuration.MaxPendingAssociations ||
 		configuration.MaxPendingAssociationsPerProxy > configuration.MaxPendingAssociations {
-		return errors.New("udp pending association sub-limits must not exceed max_pending_associations")
+		return errors.New(prefix + ".pending_associations sub-limits must not exceed pending_associations.max_total")
 	}
 	if configuration.MaxNewAssociationsPerSecondPerClient > configuration.MaxNewAssociationsPerSecond ||
 		configuration.MaxNewAssociationsPerSecondPerProxy > configuration.MaxNewAssociationsPerSecond {
-		return errors.New("udp association rate sub-limits must not exceed max_new_associations_per_second")
+		return errors.New(prefix + ".new_associations_per_second sub-limits must not exceed new_associations_per_second.max_total")
 	}
 	if configuration.MaxQueuedBytesPerAssociation > configuration.MaxQueuedBytes {
-		return errors.New("udp.max_queued_bytes_per_association must not exceed udp.max_queued_bytes")
+		return errors.New(prefix + ".queue.max_bytes_per_association must not exceed queue.max_bytes")
 	}
 	return nil
 }

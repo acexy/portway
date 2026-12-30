@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/acexy/golang-toolkit/util/coll"
 
 	"github.com/acexy/portway/internal/control"
 	"github.com/acexy/portway/internal/logging"
@@ -97,7 +98,6 @@ func newClientVNetManager(
 		sessionContext: sessionContext,
 		sessionCancel:  sessionCancel,
 		serverAddress:  serverAddress,
-		offers:         make(map[uint8]protocol.OpenVNetChannel),
 		prepareNetwork: system.PrepareNetworkContext,
 		failures:       make(chan error, 1),
 		exitOnConflict: runtime.GOOS == "windows",
@@ -106,25 +106,29 @@ func newClientVNetManager(
 	return manager
 }
 
-func (s *Service) attachVNetManager(
-	ctx context.Context,
-	logger *logging.Logger,
-	clientID string,
-	sessionID string,
-	writer *control.Writer,
-	transportSession transport.ClientSession,
-	serverAddress string,
-) *clientVNetManager {
+func (s *Service) attachVNetManager(ctx context.Context, session *controlSession, serverAddress string) *clientVNetManager {
+	hello := session.hello
+	if hello.ManagementMode != protocol.ManagementModeManaged || !coll.SliceContains(hello.Capabilities, protocol.CapabilityVNetIPv4) {
+		s.closeVNetManager()
+		s.vnetPeerRuntime.close()
+		return nil
+	}
+
+	// Losing direct paths does not revoke the process-owned network device.
+	session.peerNegotiated = coll.SliceContains(hello.Capabilities, protocol.CapabilityVNetP2PQUIC)
+	if !session.peerNegotiated {
+		s.vnetPeerRuntime.close()
+	}
 	s.vnetMutex.Lock()
 	defer s.vnetMutex.Unlock()
 	if s.vnetManager == nil {
 		s.vnetManager = newClientVNetManager(
-			ctx, logger, clientID, sessionID, writer, transportSession, serverAddress,
+			ctx, s.logger, hello.ClientID, hello.SessionID, session.writer, session.transport, serverAddress,
 		)
 		s.vnetManager.peerRuntime = &s.vnetPeerRuntime
-		return s.vnetManager
+	} else {
+		s.vnetManager.bindSession(hello.ClientID, hello.SessionID, session.writer, session.transport, serverAddress)
 	}
-	s.vnetManager.bindSession(clientID, sessionID, writer, transportSession, serverAddress)
 	return s.vnetManager
 }
 
@@ -156,7 +160,6 @@ func (manager *clientVNetManager) bindSession(
 	manager.bindRetryDelay = 0
 	manager.sessionCancel = sessionCancel
 	manager.serverAddress = serverAddress
-	manager.offers = make(map[uint8]protocol.OpenVNetChannel)
 	manager.mutex.Unlock()
 }
 
@@ -178,9 +181,9 @@ func (manager *clientVNetManager) detachSession() {
 	channels := manager.detachPoolChannelsLocked()
 	peerEndpoint := manager.peerEndpoint
 	manager.peerEndpoint = nil
+	manager.assignment.PoolGeneration = 0
 	manager.writer = nil
 	manager.transport = nil
-	manager.offers = make(map[uint8]protocol.OpenVNetChannel)
 	manager.mutex.Unlock()
 	closeVNetChannels(channels)
 	if peerEndpoint != nil {
@@ -228,7 +231,11 @@ func (manager *clientVNetManager) applyAssignment(assignment protocol.VNetAssign
 		manager.peerEndpoint = nil
 	}
 	manager.assignment = assignment
-	manager.offers = make(map[uint8]protocol.OpenVNetChannel)
+	manager.assignment.PeerRegistrationTicket = ""
+	sessionContext := manager.sessionContext
+	if sessionContext == nil && manager.writer != nil {
+		sessionContext = manager.context
+	}
 	manager.mutex.Unlock()
 	closeVNetChannels(channels)
 	if peerEndpoint != nil {
@@ -238,14 +245,8 @@ func (manager *clientVNetManager) applyAssignment(assignment protocol.VNetAssign
 		manager.peerRuntime.close()
 	}
 	if preserveDevice {
-		return manager.reportAssignmentStatus(assignment, protocol.VNetStateReady, "")
+		return manager.reportAssignmentStatus(sessionContext, assignment, protocol.VNetStateReady, "")
 	}
-	manager.mutex.Lock()
-	sessionContext := manager.sessionContext
-	if sessionContext == nil && manager.writer != nil {
-		sessionContext = manager.context
-	}
-	manager.mutex.Unlock()
 	if sessionContext == nil {
 		return nil
 	}
@@ -285,7 +286,7 @@ func (manager *clientVNetManager) applyAssignment(assignment protocol.VNetAssign
 			return
 		}
 		if assignment.State != protocol.VNetStateEnabled {
-			_ = manager.reportAssignmentStatus(assignment, assignment.State, "")
+			_ = manager.reportAssignmentStatus(ctx, assignment, assignment.State, "")
 			return
 		}
 		manager.prepareDevice(ctx, assignment)
@@ -293,9 +294,10 @@ func (manager *clientVNetManager) applyAssignment(assignment protocol.VNetAssign
 	return nil
 }
 
-func (manager *clientVNetManager) failPool(generation uint64, code vnetPoolFailure) {
+func (manager *clientVNetManager) failPool(ctx context.Context, generation uint64, code vnetPoolFailure) {
 	manager.mutex.Lock()
-	if manager.assignment.PoolGeneration != generation || len(manager.channels) == 0 {
+	// A server restart can reuse a generation number in a different session.
+	if (ctx != nil && ctx.Err() != nil) || manager.assignment.PoolGeneration != generation || len(manager.channels) == 0 {
 		manager.mutex.Unlock()
 		return
 	}
@@ -307,16 +309,22 @@ func (manager *clientVNetManager) failPool(generation uint64, code vnetPoolFailu
 		manager.recoveryStarted = time.Now()
 	}
 	assignment := manager.assignment
+	sessionContext := manager.sessionContext
 	channels := manager.detachPoolChannelsLocked()
 	if manager.poolCancel != nil {
 		manager.poolCancel()
 	}
 	manager.mutex.Unlock()
 	closeVNetChannels(channels)
-	_ = manager.reportAssignmentStatus(assignment, protocol.VNetStateFailed, string(code))
+	_ = manager.reportAssignmentStatus(sessionContext, assignment, protocol.VNetStateFailed, string(code))
 }
 
 func (manager *clientVNetManager) deactivate(deactivation protocol.VNetDeactivate) error {
+	switch deactivation.Reason {
+	case protocol.VNetDeactivateDisabled, protocol.VNetDeactivateNodeRemoved, protocol.VNetDeactivatePolicyChanged, protocol.VNetDeactivateChannelFailure:
+	default:
+		return fmt.Errorf("%w: invalid VNet deactivation reason", transport.ErrProtocol)
+	}
 	manager.mutex.Lock()
 	if deactivation.PoolGeneration != 0 && manager.assignment.PoolGeneration != 0 &&
 		deactivation.PoolGeneration != manager.assignment.PoolGeneration {
@@ -335,19 +343,17 @@ func (manager *clientVNetManager) deactivate(deactivation protocol.VNetDeactivat
 	} else {
 		manager.closePoolRuntime()
 	}
-	return manager.reportStatus(state, string(deactivation.Reason))
-}
-
-func (manager *clientVNetManager) reportStatus(state protocol.VNetState, code string) error {
 	manager.mutex.Lock()
 	assignment := manager.assignment
+	sessionContext := manager.sessionContext
 	manager.mutex.Unlock()
-	return manager.reportAssignmentStatus(assignment, state, code)
+	return manager.reportAssignmentStatus(sessionContext, assignment, state, string(deactivation.Reason))
 }
 
-func (manager *clientVNetManager) reportAssignmentStatus(assignment protocol.VNetAssignment, state protocol.VNetState, code string) error {
+func (manager *clientVNetManager) reportAssignmentStatus(ctx context.Context, assignment protocol.VNetAssignment, state protocol.VNetState, code string) error {
 	manager.mutex.Lock()
-	current := manager.assignment.PoolGeneration == assignment.PoolGeneration
+	current := (ctx == nil || ctx.Err() == nil) && assignment.PoolGeneration != 0 &&
+		manager.assignment.PoolGeneration == assignment.PoolGeneration
 	if state == protocol.VNetStateReady || state == protocol.VNetStateActive {
 		current = current && manager.device != nil
 	}
@@ -417,6 +423,7 @@ func (manager *clientVNetManager) close() {
 func (manager *clientVNetManager) detachPoolChannelsLocked() []clientVNetChannel {
 	channels := manager.channels
 	manager.channels = nil
+	manager.offers = nil
 	manager.activated = false
 	return channels
 }
@@ -434,17 +441,10 @@ func validateVNetAssignment(assignment protocol.VNetAssignment, clientID string)
 		assignment.NetworkMode != protocol.VNetNetworkModeLoopback {
 		return errors.New("invalid VNet network mode")
 	}
-	prefix, err := netip.ParsePrefix(assignment.CIDR)
-	if err != nil || !prefix.Addr().Is4() || !prefix.Addr().IsPrivate() || prefix != prefix.Masked() {
-		return errors.New("invalid VNet CIDR")
+	if err := clientNetworkSpec(assignment).Validate(); err != nil {
+		return err
 	}
-	clientIP, clientError := netip.ParseAddr(assignment.ClientIP)
-	serverIP, serverError := netip.ParseAddr(assignment.ServerIP)
-	if clientError != nil || serverError != nil || !prefix.Contains(clientIP) ||
-		!prefix.Contains(serverIP) || clientIP == serverIP {
-		return errors.New("invalid VNet address assignment")
-	}
-	if clientID == "" || assignment.MTU < 576 || assignment.PacketChannels < 1 ||
+	if clientID == "" || assignment.MTU > system.MTU || assignment.PacketChannels < 1 ||
 		assignment.PacketChannels > protocol.VNetMaximumPacketChannels || assignment.PoolGeneration == 0 || assignment.ConfigGeneration == 0 {
 		return errors.New("invalid VNet assignment limits")
 	}

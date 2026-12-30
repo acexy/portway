@@ -14,6 +14,35 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 )
 
+func TestServerCancellationInterruptsIncompleteHandshake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, peer := net.Pipe()
+		defer server.Close()
+		defer peer.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		store := testAuthenticationStore(t, "test-token-with-at-least-32-random-bytes")
+		finished := make(chan error, 1)
+		go func() {
+			_, _, _, err := AcceptToken(ctx, server, store, protocol.RoleControl)
+			finished <- err
+		}()
+		if _, err := io.WriteString(peer, protocol.Magic); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-finished:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected handshake error: %v", err)
+			}
+		default:
+			t.Fatal("shutdown waited for the full handshake deadline")
+		}
+	})
+}
+
 func TestServerCloseReleasesQueuedAuthenticatedStreams(t *testing.T) {
 	for _, role := range []protocol.Role{protocol.RoleControl, protocol.RoleData} {
 		t.Run(fmt.Sprint(role), func(t *testing.T) {
@@ -84,6 +113,7 @@ func TestServerClosePreservesTransferredStreamOwnership(t *testing.T) {
 		t.Fatalf("transferred stream lost ownership: payload=%q error=%v", payload, err)
 	}
 }
+
 type failingAcceptListener struct {
 	net.Listener
 	failures chan error

@@ -72,10 +72,11 @@ subject to the destination node's TCP/UDP allowlist and authenticated virtual
 address. The server coordinates identity, policy, activation, and revocation but
 does not relay packets once a direct flow is active.
 
-Both `portwayd` and each participating `portway` exclusively bind UDP port `P+1`,
-where `P` is the configured transport port. Permit both the transport port and
-`P+1/UDP` through the firewall. A local bind conflict is fatal; NAT, CGNAT, or
-firewall traversal failure only keeps Relay active.
+Direct paths require `portwayd` and each client to bind `P+1/UDP` exclusively,
+where `P` is the transport port. Traffic stays on the relay if the bind fails,
+`P` is 65535, or NAT or a firewall blocks probing. A node with more than 1024
+inbound port ranges for either TCP or UDP also uses the relay exclusively.
+The relay enforces the complete policy.
 
 ```text
 Relay
@@ -94,10 +95,6 @@ QUIC is recommended when UDP is available because its independent streams fit
 VNet's parallel packet channels and avoid TCP connection-level head-of-line
 blocking during loss. QUIC also provides TLS 1.3 server identity verification.
 Use TCP when UDP transport is unavailable or consistently blocked.
-
-The transport choice does not control client-to-client P2P: direct VNet traffic
-always uses a separate QUIC Datagram connection. A deployment therefore still
-needs `P+1/UDP` for P2P even when its main transport is TCP.
 
 ```yaml
 # server.yaml
@@ -131,33 +128,26 @@ TCP/UDP allowlist for that endpoint:
 ```yaml
 virtual_network:
   enabled: true
-  network_mode: tun
+  delivery_mode: tun
   cidr: 172.20.0.0/16
   server_ip: 172.20.0.1
   packet_channels: 4
   server_ports:
     tcp:
-      port_ranges:
-        - start: 22
-          end: 22
-    udp:
-      port_ranges: []
+      - 22
+
   nodes:
     - client_id: managed-a
       ip: 172.20.0.2
       ports:
         tcp:
-          port_ranges:
-            - start: 8080
-              end: 8080
-        udp:
-          port_ranges: []
+          - 8080
 ```
 
-The referenced ClientID must exist in `managed_clients_path`. `packet_channels`
+The referenced ClientID must exist in `managed_clients_dir`. `packet_channels`
 defaults to 4 and accepts 1 through 8 for both TCP and QUIC transport.
 
-`network_mode` defaults to `tun`. In this mode an application must listen on the
+`delivery_mode` defaults to `tun`. In this mode an application must listen on the
 machine's virtual IP or a wildcard address that covers it. With `loopback`,
 Portway terminates authorized inbound TCP/UDP in its userspace stack and connects
 to the same port on `127.0.0.1`. The server owns
@@ -206,6 +196,10 @@ network fields, successful `install` and `repair` print `Installed` and
 operations relay their result back to the original terminal, including when
 output is redirected.
 
+Linux installation, repair, and runtime use an MTU of 1150. With sufficient
+privileges, startup can migrate an unused interface from an older MTU when
+Portway can verify ownership and the existing configuration.
+
 The Linux client receives its network parameters only after authentication, so it has
 no install or repair command. It exposes only `portway vnetwork uninstall`.
 Uninstall removes the single `portway0` network by name but refuses a network
@@ -219,14 +213,15 @@ command help because VNet is managed automatically during `run`.
 
 ## Security and operational considerations
 
-- Allow the configured transport port and `P+1/UDP` in host, cloud, and upstream
-  firewalls. Failed traversal retains Relay; failure to bind the local P2P port
-  prevents VNet startup.
+- Allow the transport port. For direct paths, also allow `P+1/UDP` through
+  host, cloud, and upstream firewalls.
 - Linux and macOS `tun` mode needs privileged network setup. macOS uses a
   short-lived `sudo` helper and may require an interactive password when no sudo
   authorization is cached. A detached process cannot prompt after startup.
 - Windows amd64 requests UAC for a VNet-enabled process. Other Windows
   architectures are not supported.
+- The entire CIDR must fit within a private IPv4 range and provide at least
+  two usable host addresses. Reserve the network and broadcast addresses.
 - Choose a CIDR that does not overlap LANs, cloud routes, container networks, or
   another VPN. Portway rejects detected conflicts instead of replacing foreign routes.
 - In `tun` mode, bind applications to the virtual address or an appropriate

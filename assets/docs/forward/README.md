@@ -60,8 +60,13 @@ client, where the original local source address is available.
 
 ## Configuration
 
-Forward is disabled by default. The server must enable it and define a global
-allowlist. This example permits only PostgreSQL on `10.20.1.0/24`:
+Most deployments can omit `forwards.udp`. Each client allows up to 128 simultaneous associations from one local source IP across all its UDP forwards by default. Set `forwards.udp.associations.max_per_source_ip` to adjust this limit independently of UDP Proxy limits.
+
+Under `forwards.udp`, use `associations`, `pending_associations` and `new_associations_per_second` for the three independent budgets. Set `max_per_forward` to limit one Forward name. `max_datagram_bytes` limits each UDP payload. Set `queue.max_bytes` for the total queue budget. Omitted sub-limits follow a lower total. Explicit values must fit within it.
+
+Each `cidr` is a canonical network. Use /32 or /128 for an individual IPv4 or IPv6 address. Protocol lists accept decimal ports and inclusive ranges such as `5432` and `"8000-8099"` in ascending order without overlap.
+
+Omitting `forwards` or disabling it without rules advertises no Forward capability. Enabling it requires at least one rule. Keeping rules while disabled allows authorized bindings to stay dormant. This allowlist enables Forward for PostgreSQL on `10.20.1.0/24`.
 
 ```yaml
 transport:
@@ -69,16 +74,16 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 
 forwards:
   enabled: true
   rules:
-    - ip_range: 10.20.1.0/24
+    - cidr: 10.20.1.0/24
       tcp:
-        port_ranges:
-          - start: 5432
-            end: 5432
+        - 5432
 ```
 
 The client exposes that database only on its loopback address:
@@ -106,19 +111,16 @@ The application connects to `127.0.0.1:15432`; `portwayd` connects to
 `10.20.1.15:5432`. UDP uses the same shape with `type: udp` and a matching UDP
 server rule.
 
-Targets must be canonical IP addresses rather than hostnames. This keeps policy
-evaluation independent from mutable DNS resolution. A target must match one
-complete rule; Portway does not combine a CIDR from one rule with a port range
-from another.
+Use a canonical unicast IP literal for `target.ip`. The server rejects hostnames,
+wildcards, multicast, `255.255.255.255`, IPv4-mapped IPv6 addresses, and IPv6 zones.
+A wildcard is valid for `listen.ip`. The destination IP, protocol, and port must
+match a single allowlist rule.
 
 ## Authorization models
 
-- **Shared:** the client chooses its Forward declarations, but every target must
-  remain inside the global server allowlist.
-- **Governed:** the global allowlist applies first, and the client's own server
-  record may narrow destination CIDRs, protocols, ports, and limits further.
-- **Managed:** the server owns the complete Forward set; the client cannot
-  replace it with local declarations.
+- **Shared** clients choose their declarations within the global allowlist.
+- **Governed** clients need an explicit grant in `permissions.forwards.rules`. Each grant must fit one global rule. Omission grants no Forward access.
+- **Managed** declarations come from the server. Optional `restrictions.forwards.rules` can narrow the global allowlist. Clients cannot override the declarations.
 
 Disabling Forward keeps clients online but removes their local Forward listeners.
 Re-enabling it restores declarations that remain authorized. A successful

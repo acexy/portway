@@ -28,7 +28,7 @@ func TestMirrorReloadPreservesLiveSessionsAndSwitchesResponder(t *testing.T) {
 	}
 	for _, client := range []string{"a", "b"} {
 		manager.AttachAuthenticated(client, client, control.NewWriter(io.Discard), authentication.Context{Mode: authentication.ModeGoverned, ClientID: client}, 10)
-		result := manager.Sync(client, client, "request-"+client, SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("first", port), tcpProxyDeclaration("second", otherPort)}})
+		result := manager.Sync(client, client, SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("first", port), tcpProxyDeclaration("second", otherPort)}}, nil)
 		if result.Status != SyncStatusApplied {
 			t.Fatalf("sync: %+v", result)
 		}
@@ -106,9 +106,13 @@ func TestMirrorReloadPreservesLiveSessionsAndSwitchesResponder(t *testing.T) {
 	}
 	exchange(sessions[0], "a", "before")
 	exchange(sessions[1], "a", "stable")
+	endpoint := manager.tcpMirrorGroups[port].tcpEndpoint
 	configuration.Governed[0].PrimaryClientID = "b"
 	if err := manager.ConfigureMirrorGroups(configuration); err != nil {
 		t.Fatal(err)
+	}
+	if endpoint == nil || manager.tcpMirrorGroups[port].tcpEndpoint != endpoint {
+		t.Fatal("primary switch replaced a live listener")
 	}
 	for _, run := range sessions {
 		select {

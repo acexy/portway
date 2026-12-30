@@ -2,7 +2,6 @@ package token
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -95,12 +94,20 @@ func TestTCPServerPreservesHalfCloseWithSourceFilter(t *testing.T) {
 	}
 	defer server.Close()
 
-	clientConnection, err := DialToken(
-		ctx,
-		server.listener.Addr().String(),
-		"test-token-with-at-least-32-random-bytes",
-		protocol.RoleData,
-	)
+	client := NewClient(server.listener.Addr().String(), "test-token-with-at-least-32-random-bytes")
+	session, err := client.Connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	control, err := server.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Stream.Close()
+	// A change to the next control dial must not redirect the live generation.
+	client.address = "invalid"
+	clientConnection, err := session.OpenDataStream(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +117,14 @@ func TestTCPServerPreservesHalfCloseWithSourceFilter(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer serverInbound.Stream.Close()
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.OpenDataStream(ctx); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed session accepted a new dial: %v", err)
+	}
 
+	// An already transferred TCP stream is owned by its Link.
 	if _, err := clientConnection.Write([]byte("request")); err != nil {
 		t.Fatal(err)
 	}
@@ -139,6 +153,17 @@ func TestTCPServerPreservesHalfCloseWithSourceFilter(t *testing.T) {
 	}
 }
 
+func TestHandshakeWireVersion(t *testing.T) {
+	header := makeHandshakeHeader(protocol.RoleControl)
+	if version := header[4]; version != 1 {
+		t.Fatalf("TCP handshake version = %d, want 1", version)
+	}
+	header[4]++
+	if err := validateHandshakeHeader(header, protocol.RoleControl); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("unexpected version error = %v", err)
+	}
+}
+
 func TestTokenHandshakeAndEncryptedExchange(t *testing.T) {
 	t.Parallel()
 
@@ -153,7 +178,7 @@ func TestTokenHandshakeAndEncryptedExchange(t *testing.T) {
 	}
 	serverResults := make(chan serverResult, 1)
 	go func() {
-		connection, role, err := serverTokenHandshake(
+		connection, role, _, err := serverTokenHandshake(
 			context.Background(),
 			serverRaw,
 			testAuthenticationStore(t, "test-token-with-at-least-32-random-bytes"),
@@ -198,65 +223,41 @@ func TestTokenHandshakeAndEncryptedExchange(t *testing.T) {
 	}
 }
 
-func TestTokenHandshakeRejectsMismatchedToken(t *testing.T) {
+func TestTokenHandshakeRejectsUnknownSelector(t *testing.T) {
 	t.Parallel()
+	credentials := testAuthenticationStore(t, "server-token-with-at-least-32-random-bytes")
+	selector := authentication.Selector("unregistered")
+	substitute, _ := credentials.ResolveForHandshake(selector[:])
+	for _, test := range []struct {
+		name, token string
+	}{
+		{"wrong token", "different-token-with-at-least-32-random-bytes"},
+		{"valid proof without a record", substitute.Token},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clientRaw, serverRaw := net.Pipe()
+			defer clientRaw.Close()
+			defer serverRaw.Close()
 
-	clientRaw, serverRaw := net.Pipe()
-	defer clientRaw.Close()
-	defer serverRaw.Close()
-
-	serverErrors := make(chan error, 1)
-	go func() {
-		_, _, err := serverTokenHandshake(
-			context.Background(),
-			serverRaw,
-			testAuthenticationStore(t, "server-token-with-at-least-32-random-bytes"),
-			nil,
-		)
-		serverErrors <- err
-	}()
-
-	_, err := clientTokenHandshake(
-		context.Background(),
-		clientRaw,
-		"client-token-with-at-least-32-random-bytes",
-		protocol.RoleControl,
-	)
-	if !errors.Is(err, ErrAuthentication) {
-		t.Fatalf("expected authentication error, got %v", err)
-	}
-	clientRaw.Close()
-	if serverErr := <-serverErrors; serverErr == nil {
-		t.Fatal("server accepted a mismatched token")
-	}
-}
-
-func TestTokenHandshakeRejectsUnknownSelectorWithDummyToken(t *testing.T) {
-	t.Parallel()
-
-	clientRaw, serverRaw := net.Pipe()
-	defer clientRaw.Close()
-	defer serverRaw.Close()
-
-	serverErrors := make(chan error, 1)
-	go func() {
-		_, _, _, err := serverTokenHandshakeContext(
-			context.Background(),
-			serverRaw,
-			testAuthenticationStore(t, "test-token-with-at-least-32-random-bytes"),
-			nil,
-		)
-		serverErrors <- err
-	}()
-
-	_, _ = clientTokenHandshake(
-		context.Background(),
-		clientRaw,
-		string(make([]byte, 32)),
-		protocol.RoleControl,
-	)
-	if err := <-serverErrors; !errors.Is(err, ErrAuthentication) {
-		t.Fatalf("expected unknown selector authentication rejection, got %v", err)
+			serverErrors := make(chan error, 1)
+			go func() {
+				_, _, _, err := serverTokenHandshake(t.Context(), serverRaw, credentials, nil)
+				serverErrors <- err
+			}()
+			_, clientErr := clientTokenHandshake(t.Context(), clientRaw, test.token, protocol.RoleControl)
+			clientRaw.Close()
+			serverErr := <-serverErrors
+			if serverErr == nil {
+				t.Fatal("server accepted an unknown selector")
+			}
+			if test.token == substitute.Token {
+				if clientErr != nil || !errors.Is(serverErr, ErrAuthentication) {
+					t.Fatalf("expected server rejection after proof exchange, client=%v server=%v", clientErr, serverErr)
+				}
+			} else if !errors.Is(clientErr, ErrAuthentication) {
+				t.Fatalf("expected client authentication error, got %v", clientErr)
+			}
+		})
 	}
 }
 
@@ -269,7 +270,7 @@ func TestTokenHandshakeRejectsDisallowedRoleBeforeProof(t *testing.T) {
 
 	serverErrors := make(chan error, 1)
 	go func() {
-		_, _, err := serverTokenHandshake(
+		_, _, _, err := serverTokenHandshake(
 			context.Background(),
 			serverRaw,
 			testAuthenticationStore(t, "test-token-with-at-least-32-random-bytes"),
@@ -290,34 +291,5 @@ func TestTokenHandshakeRejectsDisallowedRoleBeforeProof(t *testing.T) {
 	}
 	if serverErr := <-serverErrors; !errors.Is(serverErr, ErrProtocol) {
 		t.Fatalf("expected protocol error, got %v", serverErr)
-	}
-}
-
-func TestSecureConnectionReportsRecordAuthenticationFailure(t *testing.T) {
-	t.Parallel()
-
-	clientRaw, serverRaw := net.Pipe()
-	defer clientRaw.Close()
-	defer serverRaw.Close()
-
-	key := make([]byte, 32)
-	connection, err := newSecureConnection(serverRaw, key, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	go func() {
-		header := make([]byte, recordHeaderSize)
-		binary.BigEndian.PutUint32(header[:4], uint32(connection.readAEAD.Overhead()))
-		_, _ = clientRaw.Write(append(header, make([]byte, connection.readAEAD.Overhead())...))
-	}()
-
-	buffer := make([]byte, 1)
-	_, err = connection.Read(buffer)
-	if !errors.Is(err, ErrRecordAuthentication) {
-		t.Fatalf("expected record authentication error, got %v", err)
-	}
-	if errors.Is(err, ErrAuthentication) {
-		t.Fatal("record authentication failure was classified as token authentication failure")
 	}
 }

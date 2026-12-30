@@ -70,10 +70,9 @@ func newManagedSession(
 ) *managedSession {
 	return &managedSession{
 		sessionID:      sessionID,
+		done:           make(chan struct{}),
 		connection:     connection,
 		writer:         writer,
-		prepared:       make(chan protocol.ManagedConfigStatus, 1),
-		applied:        make(chan protocol.ManagedConfigStatus, 1),
 		authentication: authenticationContext,
 	}
 }
@@ -151,9 +150,15 @@ func (s *Service) rolloutManagedConfiguration(
 	if err != nil {
 		return fmt.Errorf("build managed rollout: %w", err)
 	}
+	if validateConfigurationCapabilities(declarations, current.capabilities) != nil {
+		return errors.New("managed rollout requires a fresh capability negotiation")
+	}
 	rolloutContext, cancel := context.WithTimeout(ctx, managedRolloutTimeout)
 	defer cancel()
-	return s.applyManagedGeneration(
+	// Enforce the overall deadline even during a blocked control write.
+	stop := context.AfterFunc(rolloutContext, func() { _ = current.connection.Close() })
+	defer stop()
+	if err := s.applyManagedGeneration(
 		rolloutContext,
 		clientID,
 		current.sessionID,
@@ -162,29 +167,37 @@ func (s *Service) rolloutManagedConfiguration(
 		current.authentication,
 		onlineManagedExchange{session: current},
 		true,
-	)
+	); err != nil {
+		return err
+	}
+	current.effectiveRevision.Store(preparation.Revision)
+	return nil
 }
 
-func drainManagedStatus(statuses chan protocol.ManagedConfigStatus) {
-	for {
-		select {
-		case <-statuses:
-		default:
-			return
-		}
-	}
-}
-func waitManagedStatus(
+func (session *managedSession) requestStatus(
 	ctx context.Context,
-	statuses <-chan protocol.ManagedConfigStatus,
+	requestType protocol.MessageType,
+	payload any,
+	replyType protocol.MessageType,
 	expected protocol.ManagedConfigStatus,
 ) error {
+	pending := &managedStatusWait{
+		messageType: replyType,
+		received:    make(chan protocol.ManagedConfigStatus, 1),
+	}
+	session.pending.Store(pending)
+	defer session.pending.Store(nil)
+	if err := session.writer.Write(requestType, payload); err != nil {
+		return err
+	}
 	select {
-	case actual := <-statuses:
+	case actual := <-pending.received:
 		if actual != expected {
 			return errors.New("managed configuration status does not match")
 		}
 		return nil
+	case <-session.done:
+		return net.ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}

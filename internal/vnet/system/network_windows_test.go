@@ -186,26 +186,3 @@ func TestWindowsNetworkLockCrossThreadCleanup(t *testing.T) {
 		t.Fatalf("reacquire after cleanup: inUse=%t error=%v", inUse, err)
 	}
 }
-
-func TestWindowsNetworkLockRecognizesLegacyOwner(t *testing.T) {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	name := fmt.Sprintf("Local\\Portway-legacy-test-%d-%d", os.Getpid(), time.Now().UnixNano())
-	pointer, err := windows.UTF16PtrFromString(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy, err := windows.CreateMutex(nil, true, pointer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer windows.CloseHandle(legacy)
-	defer windows.ReleaseMutex(legacy)
-	handle, inUse, err := acquireNamedWindowsNetworkLock(name)
-	if handle != 0 {
-		defer windows.CloseHandle(handle)
-	}
-	if err != nil || !inUse {
-		t.Fatalf("legacy lock ignored: inUse=%t error=%v", inUse, err)
-	}
-}

@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net"
 	"testing"
@@ -12,7 +11,6 @@ import (
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
-	"github.com/acexy/portway/internal/transport"
 )
 
 func mirrorPublicConfig(port uint16) config.ProxyMirrorPublicConfig {
@@ -22,103 +20,30 @@ func mirrorPublicConfig(port uint16) config.ProxyMirrorPublicConfig {
 }
 
 func TestTCPProxyEndToEnd(t *testing.T) {
-	echoListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer echoListener.Close()
-	echoAddress := echoListener.Addr().(*net.TCPAddr)
-	echoContext, cancelEcho := context.WithCancel(context.Background())
-	defer cancelEcho()
-	go runEchoServer(echoContext, echoListener)
-
-	serverAddress := reserveTCPAddress(t)
-	proxyAddress := reserveTCPAddress(t)
-	proxyPort := uint16(proxyAddress.Port)
-	token := "test-token-with-at-least-32-random-bytes"
-
-	serverContext, cancelServer := context.WithCancel(context.Background())
-	serverErrors := make(chan error, 1)
-	serverService := NewService(logging.New("test-server"), config.ServerConfig{
-		Transport: config.ServerTransportConfig{
-			Type:          transport.TypeTCP,
-			ListenAddress: serverAddress.String(),
-		},
-		Proxies: config.ServerProxyConfig{
-			BindIP: "127.0.0.1",
-			HTTP:   config.DefaultServer().Proxies.HTTP,
-			UDP:    config.DefaultServer().Proxies.UDP,
-		},
-		LogLevel: config.LogLevelInfo,
-		Authentication: config.ServerAuthenticationConfig{
-			SharedToken: &token,
-		},
-	})
-	go func() {
-		serverErrors <- serverService.Run(serverContext)
-	}()
-
-	clientContext, cancelClient := context.WithCancel(context.Background())
-	clientErrors := make(chan error, 1)
-	clientService := client.NewService(logging.New("test-client"), config.ClientConfig{
-		Transport: config.ClientTransportConfig{
-			Type:          transport.TypeTCP,
-			ServerAddress: serverAddress.String(),
-		},
-		LogLevel: config.LogLevelInfo,
-		Authentication: config.ClientAuthenticationConfig{
-			ClientID: "end-to-end-client",
-			Token:    token,
-		},
-		Proxies: []config.ProxyConfig{
-			{
-				Name:   "echo",
-				Type:   "tcp",
-				Local:  config.EndpointConfig{IP: "127.0.0.1", Port: uint16(echoAddress.Port)},
-				Public: config.ProxyPublicConfig{Port: proxyPort},
-			},
-		},
-	})
-	go func() {
-		clientErrors <- clientService.Run(clientContext)
-	}()
-
-	visitor := dialWithRetry(t, proxyAddress.String(), 10*time.Second)
-	message := []byte("portway TCP end-to-end")
-	if _, err := visitor.Write(message); err != nil {
-		t.Fatal(err)
-	}
-	response := make([]byte, len(message))
-	if _, err := io.ReadFull(visitor, response); err != nil {
-		t.Fatal(err)
-	}
-	if string(response) != string(message) {
-		t.Fatalf("unexpected proxy response %q", response)
-	}
-	visitor.Close()
-
-	cancelClient()
-	select {
-	case err := <-clientErrors:
+	runTransportCases(t, func(t *testing.T, serverConfig config.ServerConfig, clientConfig config.ClientConfig) {
+		echo, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			t.Fatalf("client stopped with error: %v", err)
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("client did not stop")
-	}
-
-	cancelServer()
-	select {
-	case err := <-serverErrors:
-		if err != nil {
-			t.Fatalf("server stopped with error: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("server did not stop")
-	}
+		t.Cleanup(func() { echo.Close() })
+		go runEchoServer(t.Context(), echo)
+		address := reserveTCPAddress(t)
+		clientConfig.Authentication.ClientID = "tcp-echo"
+		clientConfig.Proxies = []config.ProxyConfig{{
+			Name: "echo", Type: protocol.ProxyTypeTCP,
+			Local:  config.EndpointConfig{IP: "127.0.0.1", Port: uint16(echo.Addr().(*net.TCPAddr).Port)},
+			Public: config.ProxyPublicConfig{Port: uint16(address.Port)},
+		}}
+		startTestServices(t, serverConfig, clientConfig)
+		requireTCPEcho(t, address.String())
+	})
 }
 
 func TestTCPMirrorProxyEndToEnd(t *testing.T) {
+	runTransportCases(t, runTCPMirrorProxyEndToEnd)
+}
+
+func runTCPMirrorProxyEndToEnd(t *testing.T, serverConfiguration config.ServerConfig, clientConfiguration config.ClientConfig) {
 	primaryListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -170,21 +95,18 @@ func TestTCPMirrorProxyEndToEnd(t *testing.T) {
 		}
 	}()
 
-	serverAddress := reserveTCPAddress(t)
 	proxyAddress := reserveTCPAddress(t)
 	proxyPort := uint16(proxyAddress.Port)
 	primaryToken := "primary-token-with-at-least-32-random-bytes"
 	mirrorToken := "mirror-token-with-at-least-32-random-bytes"
-	serverConfiguration := config.DefaultServer()
-	serverConfiguration.Transport.ListenAddress = serverAddress.String()
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Authentication.SharedToken = nil
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{}
 	permission := func(clientID string, token string) config.GovernedClientConfig {
 		limits := config.DefaultProxyPermissionLimits()
 		return config.GovernedClientConfig{
 			Authentication: config.ClientAuthenticationConfig{ClientID: clientID, Token: token},
 			Permissions: config.GovernedPermissions{Proxies: config.GovernedProxyPermissions{
-				TCP:    &config.ProxyPermission{PortRanges: []config.PortRange{{Start: proxyPort, End: proxyPort}}},
+				TCP:    config.PortList{{Start: proxyPort, End: proxyPort}},
 				Limits: limits,
 			}},
 		}
@@ -211,8 +133,7 @@ func TestTCPMirrorProxyEndToEnd(t *testing.T) {
 	startClient := func(clientID string, token string, localPort uint16) runningMirrorClient {
 		clientContext, cancel := context.WithCancel(context.Background())
 		errors := make(chan error, 1)
-		configuration := config.DefaultClient()
-		configuration.Transport.ServerAddress = serverAddress.String()
+		configuration := clientConfiguration
 		configuration.Authentication = config.ClientAuthenticationConfig{ClientID: clientID, Token: token}
 		configuration.Proxies = []config.ProxyConfig{{
 			Name: clientID + "-proxy", Type: "tcp",
@@ -394,16 +315,16 @@ func TestTCPMultiModeAuthenticationEndToEnd(t *testing.T) {
 	serverConfiguration := config.DefaultServer()
 	serverConfiguration.Transport.ListenAddress = serverAddress.String()
 	serverConfiguration.Proxies.BindIP = "127.0.0.1"
-	serverConfiguration.Authentication.SharedToken = &sharedToken
+	serverConfiguration.Authentication.Shared = config.SharedAuthenticationConfig{Enabled: true, Token: sharedToken}
 	serverConfiguration.GovernedClients = map[string]config.GovernedClientConfig{
 		"governed-authority": {
 			Authentication: config.ClientAuthenticationConfig{ClientID: "governed-authority", Token: governedToken},
 			Permissions: config.GovernedPermissions{
 				Proxies: config.GovernedProxyPermissions{
-					TCP: &config.ProxyPermission{PortRanges: []config.PortRange{{
+					TCP: config.PortList{{
 						Start: uint16(governedProxyAddress.Port),
 						End:   uint16(governedProxyAddress.Port),
-					}}},
+					}},
 					Limits: config.ProxyPermissionLimits{MaxTotal: 1},
 				},
 			},
@@ -574,6 +495,23 @@ func waitForMirrorMembers(
 	}
 }
 
+func requireTCPEcho(t *testing.T, address string) {
+	t.Helper()
+	visitor := dialWithRetry(t, address, 10*time.Second)
+	defer visitor.Close()
+	if err := visitor.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	const message = "Portway TCP echo"
+	if _, err := io.WriteString(visitor, message); err != nil {
+		t.Fatal(err)
+	}
+	response := make([]byte, len(message))
+	if _, err := io.ReadFull(visitor, response); err != nil || string(response) != message {
+		t.Fatalf("TCP echo = %q, error = %v", response, err)
+	}
+}
+
 func dialWithRetry(t testing.TB, address string, timeout time.Duration) net.Conn {
 	t.Helper()
 
@@ -599,9 +537,6 @@ func runEchoServer(ctx context.Context, listener net.Listener) {
 	for {
 		connection, err := listener.Accept()
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return
-			}
 			return
 		}
 		go func() {

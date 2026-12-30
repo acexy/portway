@@ -21,14 +21,14 @@ func TestConfigurationAndForwardErrorsUseOwnedFields(t *testing.T) {
 		t.Fatalf("configuration error payload = %s", configurationPayload)
 	}
 
-	forwardPayload, err := json.ToBytesError(ForwardError{
-		Code: ForwardErrorBindingInvalid, ForwardName: "database",
+	forwardPayload, err := json.ToBytesError(ForwardLinkOffer{
+		Name: "database", Error: &ForwardError{Code: ForwardErrorBindingInvalid},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(forwardPayload, []byte(`"forward_name":"database"`)) ||
-		bytes.Contains(forwardPayload, []byte("proxy_name")) {
+	if !bytes.Contains(forwardPayload, []byte(`"name":"database"`)) ||
+		!bytes.Contains(forwardPayload, []byte(`"error":{"code":"forward_binding_invalid"}`)) {
 		t.Fatalf("Forward error payload = %s", forwardPayload)
 	}
 }

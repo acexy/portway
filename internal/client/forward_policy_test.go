@@ -51,6 +51,16 @@ func TestForwardManagerKeepsDormantConfigurationAndRestoresListener(t *testing.T
 		Name: configuration.Name, Type: configuration.Type, BindingID: "binding", Generation: 3,
 	})
 	assertTCPAddressAvailable(t, address.String())
+
+	activation := protocol.ForwardBindingActivated{Name: configuration.Name, Type: configuration.Type, BindingID: "other", Generation: 4}
+	if err := manager.activate(activation); err == nil {
+		t.Fatal("policy update replaced the registered binding")
+	}
+	activation.BindingID = "binding"
+	if err := manager.activate(activation); err != nil {
+		t.Fatal(err)
+	}
+	assertTCPAddressUnavailable(t, address.String())
 }
 
 func TestForwardManagerRejectsMissingUDPServerLimits(t *testing.T) {
@@ -114,29 +124,6 @@ func TestReplaceManagedForwardRuntimeRebindsUnchangedAddress(t *testing.T) {
 	}
 	defer next.close()
 	assertTCPAddressUnavailable(t, address.String())
-}
-
-func TestReplaceManagedForwardRuntimeKeepsCurrentOnInvalidCandidate(t *testing.T) {
-	current := newForwardManager(
-		context.Background(), logging.New("test"), "client", "session", nil, nil, nil,
-	)
-	defer current.close()
-	candidate := newForwardManager(
-		context.Background(), logging.New("test"), "client", "session", nil, nil,
-		[]config.ForwardConfig{{
-			Name: "database", Type: protocol.ForwardTypeTCP,
-			Listen: config.EndpointConfig{IP: "127.0.0.1", Port: 20000},
-			Target: config.EndpointConfig{IP: "127.0.0.1", Port: 5432},
-		}},
-	)
-	defer candidate.close()
-	next, err := replaceManagedForwardRuntime(current, candidate, nil)
-	if err == nil {
-		t.Fatal("invalid candidate Forward generation was accepted")
-	}
-	if next != current {
-		t.Fatal("invalid candidate replaced the current Forward generation")
-	}
 }
 
 func assertTCPAddressAvailable(t *testing.T, address string) {

@@ -58,9 +58,9 @@ portway0 / utunN / Wintun，或 loopback 用户态网络栈
 Connection。Peer 流量仍受目标节点 TCP/UDP Allowlist 和认证虚拟地址约束。服务端负责
 协调身份、策略、激活和撤销；Direct Flow 激活后，业务包不再经过服务端。
 
-`portwayd` 和每个参与的 `portway` 都会独占绑定 UDP 端口 `P+1`，其中 `P` 是已配置的
-Transport 端口。防火墙需要同时允许 Transport 端口和 `P+1/UDP`。本地端口绑定冲突会
-终止进程；NAT、CGNAT 或防火墙穿透失败只会保持 Relay。
+直连需要 `portwayd` 和各客户端分别独占 `P+1/UDP`，其中 `P` 为 Transport 端口。
+端口无法绑定、`P` 为 65535 或 NAT、防火墙阻止探测时，流量继续走中继。
+任一端的 TCP 或 UDP 入站规则超过 1024 个端口区间时，该节点也仅使用中继，所有规则仍然生效。
 
 ```text
 Relay
@@ -78,9 +78,6 @@ VNet 可以使用 TCP 或 QUIC 作为认证的客户端—服务端 Transport。
 QUIC：其独立 Stream 更适合 VNet 的并行 Packet Channel，并可避免丢包时 TCP 连接级
 队头阻塞；QUIC 还提供 TLS 1.3 服务端身份校验。UDP Transport 不可用或持续被阻断时
 再使用 TCP。
-
-Transport 选择不控制客户端间 P2P：VNet 直连流量始终使用独立 QUIC Datagram
-Connection。因此，即使主 Transport 使用 TCP，P2P 仍需要 `P+1/UDP`。
 
 ```yaml
 # server.yaml
@@ -113,33 +110,26 @@ VNet 只在服务端配置。每个节点的 `ports` 是其他节点访问该节
 ```yaml
 virtual_network:
   enabled: true
-  network_mode: tun
+  delivery_mode: tun
   cidr: 172.20.0.0/16
   server_ip: 172.20.0.1
   packet_channels: 4
   server_ports:
     tcp:
-      port_ranges:
-        - start: 22
-          end: 22
-    udp:
-      port_ranges: []
+      - 22
+
   nodes:
     - client_id: managed-a
       ip: 172.20.0.2
       ports:
         tcp:
-          port_ranges:
-            - start: 8080
-              end: 8080
-        udp:
-          port_ranges: []
+          - 8080
 ```
 
-这里引用的 ClientID 必须存在于 `managed_clients_path`。TCP 和 QUIC Transport 均使用
+这里引用的 ClientID 必须存在于 `managed_clients_dir`。TCP 和 QUIC Transport 均使用
 `packet_channels`，默认值为 4，允许范围是 1 到 8。
 
-`network_mode` 默认为 `tun`，应用必须监听本机虚拟 IP 或能够覆盖它的通配地址。
+`delivery_mode` 默认为 `tun`，应用必须监听本机虚拟 IP 或能够覆盖它的通配地址。
 设为 `loopback` 后，Portway 用户态栈终止已授权的入站 TCP/UDP，并连接相同端口的
 `127.0.0.1`。此设置只由服务端控制，客户端跟随 Assignment，
 修改后必须重启服务端。
@@ -176,6 +166,9 @@ portwayd vnetwork uninstall
 分别输出 `Installed` 和 `Repaired`，`uninstall` 输出稳定的删除结果。Windows UAC 操作会
 把结果回传到原终端，输出重定向时行为保持不变。
 
+Linux 安装、修复和运行时统一使用 MTU 1150。若旧接口未被占用、归属和现有配置
+可验证且权限足够，启动时会自动迁移旧 MTU。
+
 Linux 客户端只能在认证后获得网络参数，因此没有 install、repair 命令，只提供
 `portway vnetwork uninstall`。卸载按名称删除唯一的 `portway0` 网络，但会拒绝删除正被
 Portway 进程锁定的网络。Windows amd64 的客户端和服务端都提供 `vnetwork status` 和
@@ -186,12 +179,13 @@ Windows 运行期地址变更会原地迁移现有 Adapter；启动前会替换�
 
 ## 安全与运行注意事项
 
-- 在主机、云和上游防火墙中放行 Transport 端口及 `P+1/UDP`。穿透失败时 Relay
-  保持可用；本地 P2P 端口无法绑定则 VNet 启动失败。
+- 放行 Transport 端口。需要直连时，在主机、云和上游防火墙上另行放行 `P+1/UDP`。
 - Linux 和 macOS 的 `tun` 模式需要特权网络配置。macOS 使用短生命周期 `sudo`
   Helper；没有有效 sudo 授权缓存时可能要求交互输入密码，脱离终端的进程无法在启动后
   再发起密码询问。
 - Windows amd64 上为启用 VNet 的进程申请 UAC；其他 Windows 架构不受支持。
+- 整个 CIDR 必须位于私有 IPv4 地址段内，至少有两个可用主机地址。网络地址和
+  广播地址不可分配给节点。
 - CIDR 不应与局域网、云路由、容器网络或其他 VPN 重叠。Portway 会拒绝检测到的冲突，
   而不会替换外部路由。
 - `tun` 模式下，应用应绑定虚拟地址或适当的通配地址。只有确实需要将同端口流量送到

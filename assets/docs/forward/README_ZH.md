@@ -52,8 +52,13 @@ TCP 和 UDP 共同遵守最多 128 个待完成 Link Offer 请求的限制。
 
 ## 配置
 
-Forward 默认关闭。服务端必须显式启用并定义全局 Allowlist。下面只允许访问
-`10.20.1.0/24` 中的 PostgreSQL：
+一般可以省略 `forwards.udp`。默认情况下，每个客户端允许同一本地来源 IP 在其所有 UDP Forward 上合计同时占用 128 个关联。可通过 `forwards.udp.associations.max_per_source_ip` 单独调整此上限，UDP Proxy 的额度独立计算。
+
+`forwards.udp` 下的 `associations`、`pending_associations` 和 `new_associations_per_second` 分别限制关联数量、待建立数量和每秒新建数。`max_per_forward` 按 Forward 名称计数。`max_datagram_bytes` 约束单个 UDP 负载，`queue.max_bytes` 约束队列总字节数。省略的子限额随总限额收紧，显式值不得越界。
+
+每条规则用 `cidr` 指定一个规范网段。单个 IPv4 或 IPv6 地址分别用 /32 或 /128。协议端口列表接受整数或闭区间字符串，如 `5432` 和 `"8000-8099"`，须按升序排列且不得重叠。
+
+服务端省略 `forwards` 或关闭且无规则时不协商 Forward 能力。启用时必须配置非空规则。关闭并保留规则时，授权声明可以休眠。以下配置启用 Forward 并允许访问 `10.20.1.0/24` 中的 PostgreSQL。
 
 ```yaml
 transport:
@@ -61,16 +66,16 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 
 forwards:
   enabled: true
   rules:
-    - ip_range: 10.20.1.0/24
+    - cidr: 10.20.1.0/24
       tcp:
-        port_ranges:
-          - start: 5432
-            end: 5432
+        - 5432
 ```
 
 客户端只在回环地址提供数据库入口：
@@ -97,16 +102,15 @@ forwards:
 应用连接 `127.0.0.1:15432`，`portwayd` 则连接 `10.20.1.15:5432`。UDP 使用相同
 结构，把 `type` 改为 `udp`，并配置匹配的服务端 UDP 规则。
 
-目标必须是规范 IP 地址，不能使用主机名，使策略判断不依赖可变的 DNS 解析结果。
-目标必须完整匹配同一条规则；Portway 不会把一条规则的 CIDR 与另一条规则的端口
-范围组合使用。
+`target.ip` 必须填写规范单播 IP 地址。服务端拒绝主机名、通配地址、组播地址、
+`255.255.255.255`、IPv4 映射的 IPv6 地址和带 Zone 的 IPv6 地址。
+`listen.ip` 允许通配地址。目标 IP、协议和端口必须完整匹配同一条允许规则。
 
 ## 授权模式
 
-- **Shared：** 客户端选择 Forward 声明，但所有目标必须位于服务端全局 Allowlist 内。
-- **Governed：** 先应用全局 Allowlist，再由该客户端的服务端记录进一步收紧目标
-  CIDR、协议、端口和限制。
-- **Managed：** 服务端拥有完整 Forward 集合，客户端不能用本地声明替换。
+- **Shared** 客户端在全局允许范围内选择自己的声明。
+- **Governed** 需要在 `permissions.forwards.rules` 中明确授权。每条授权都必须完整包含于一条全局规则，省略时禁止 Forward。
+- **Managed** 的声明由服务端指定。`restrictions.forwards.rules` 可选，只能收紧全局允许范围。客户端不能覆盖声明。
 
 关闭 Forward 时客户端保持在线，但本地 Forward Listener 会被移除；重新启用后，
 仍获授权的声明自动恢复。服务端策略成功热更新后会关闭受影响的活跃 Link 和 Listener；

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/acexy/portway/internal/config"
+	"github.com/acexy/portway/internal/logging"
 )
 
 type queuedHTTPListener struct {
@@ -49,8 +50,8 @@ func TestPublicHTTPConnectionPreservesHalfClose(t *testing.T) {
 	underlying, peer := net.Pipe()
 	defer peer.Close()
 	capable := &halfCloseConnection{Conn: underlying}
-	admission := &publicHTTPAdmission{connections: make(map[*publicHTTPConnection]struct{})}
-	connection := &publicHTTPConnection{Conn: capable, admission: admission}
+	admission := newHTTPAdmission(1)
+	connection := &admittedHTTPConnection{Conn: capable, admission: admission}
 	admission.connections[connection] = struct{}{}
 	defer connection.Close()
 
@@ -67,7 +68,7 @@ func TestPublicHTTPConnectionPreservesHalfClose(t *testing.T) {
 
 func TestPublicHTTPAdmissionSharesSlotsAndExpiresTLSHandshake(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		admission := &publicHTTPAdmission{limit: 1, connections: make(map[*publicHTTPConnection]struct{})}
+		admission := newHTTPAdmission(1)
 		defer admission.close()
 		plain := &queuedHTTPListener{make(chan net.Conn, 2), make(chan struct{})}
 		secure := &queuedHTTPListener{make(chan net.Conn, 1), make(chan struct{})}
@@ -110,14 +111,53 @@ func TestPublicHTTPAdmissionSharesSlotsAndExpiresTLSHandshake(t *testing.T) {
 	})
 }
 
+func TestHTTPShutdownSharesStartAcrossListeners(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var servers []httpShutdown
+		done := make(chan error, 2)
+		var cancelled atomic.Int32
+		for _, timeout := range []time.Duration{2 * time.Second, time.Second} {
+			listener := &queuedHTTPListener{make(chan net.Conn, 1), make(chan struct{})}
+			accepted := make(chan struct{})
+			server := &http.Server{Handler: http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+				close(accepted)
+				<-request.Context().Done()
+				cancelled.Add(1)
+			})}
+			defer server.Close()
+			go func() { done <- server.Serve(listener) }()
+			conn, peer := net.Pipe()
+			defer peer.Close()
+			listener.connections <- conn
+			if _, err := io.WriteString(peer, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			<-accepted
+			servers = append(servers, httpShutdown{server, timeout})
+		}
+		start := time.Now()
+		service := &Service{logger: logging.New("test")}
+		service.shutdownHTTP(servers)
+		synctest.Wait()
+		if elapsed := time.Since(start); elapsed != 2*time.Second || cancelled.Load() != 2 {
+			t.Fatalf("drain took %v, cancelled %d handlers", elapsed, cancelled.Load())
+		}
+		for range servers {
+			if err := <-done; err != http.ErrServerClosed {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
 func TestPublicHTTPHeaderDeadlineReleasesAdmissionSlot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		admission := &publicHTTPAdmission{limit: 1, connections: make(map[*publicHTTPConnection]struct{})}
+		admission := newHTTPAdmission(1)
 		defer admission.close()
 		listener := &queuedHTTPListener{make(chan net.Conn, 1), make(chan struct{})}
 		configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
 		var handled atomic.Bool
-		server := &http.Server{ReadHeaderTimeout: configuration.ReadHeaderTimeout, Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { handled.Store(true) })}
+		server := &http.Server{ReadHeaderTimeout: configuration.Timeouts.ReadHeaderTimeout, Handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) { handled.Store(true) })}
 		done := make(chan error, 1)
 		go func() { done <- server.Serve(admission.wrap(listener, nil)) }()
 		serverSide, visitor := net.Pipe()
@@ -126,7 +166,7 @@ func TestPublicHTTPHeaderDeadlineReleasesAdmissionSlot(t *testing.T) {
 		if _, err := visitor.Write([]byte("GET / HTTP/1.1\r\nHost: incomplete")); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(configuration.ReadHeaderTimeout + time.Second)
+		time.Sleep(configuration.Timeouts.ReadHeaderTimeout + time.Second)
 		synctest.Wait()
 		admission.mutex.Lock()
 		remaining := len(admission.connections)

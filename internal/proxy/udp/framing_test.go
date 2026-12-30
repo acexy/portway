@@ -2,55 +2,33 @@ package udp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
+
+	"github.com/acexy/portway/internal/protocol"
 )
 
 func TestDatagramReadDistinguishesBoundaryEOFFromTruncation(t *testing.T) {
-	for _, reader := range []struct {
-		name string
-		read func(io.Reader) ([]byte, error)
+	for _, test := range []struct {
+		name     string
+		data     []byte
+		expected error
 	}{
-		{"allocated", func(source io.Reader) ([]byte, error) { return ReadDatagram(source, 64) }},
-		{"reused", func(source io.Reader) ([]byte, error) { return ReadDatagramInto(source, make([]byte, 64), 64) }},
+		{"boundary", nil, io.EOF},
+		{"partial_header", []byte{0, 0}, io.ErrUnexpectedEOF},
+		{"missing_payload", []byte{0, 0, 0, 2}, io.ErrUnexpectedEOF},
+		{"partial_payload", []byte{0, 0, 0, 2, 1}, io.ErrUnexpectedEOF},
+		{"empty_datagram", []byte{0, 0, 0, 0}, nil},
 	} {
-		t.Run(reader.name, func(t *testing.T) {
-			for _, test := range []struct {
-				name     string
-				data     []byte
-				expected error
-			}{
-				{"boundary", nil, io.EOF},
-				{"partial_header", []byte{0, 0}, io.ErrUnexpectedEOF},
-				{"missing_payload", []byte{0, 0, 0, 2}, io.ErrUnexpectedEOF},
-				{"partial_payload", []byte{0, 0, 0, 2, 1}, io.ErrUnexpectedEOF},
-				{"empty_datagram", []byte{0, 0, 0, 0}, nil},
-			} {
-				t.Run(test.name, func(t *testing.T) {
-					_, err := reader.read(bytes.NewReader(test.data))
-					if !errors.Is(err, test.expected) {
-						t.Fatalf("error = %v, want %v", err, test.expected)
-					}
-				})
+		t.Run(test.name, func(t *testing.T) {
+			_, err := NewDatagramReader(bytes.NewReader(test.data), 64).Read()
+			if !errors.Is(err, test.expected) {
+				t.Fatalf("error = %v, want %v", err, test.expected)
 			}
 		})
-	}
-}
-
-func TestDatagramFrameRoundTrip(t *testing.T) {
-	for _, payload := range [][]byte{nil, []byte("portway udp")} {
-		var buffer bytes.Buffer
-		if err := WriteDatagram(&buffer, payload, 64); err != nil {
-			t.Fatalf("write datagram: %v", err)
-		}
-		actual, err := ReadDatagram(&buffer, 64)
-		if err != nil {
-			t.Fatalf("read datagram: %v", err)
-		}
-		if !bytes.Equal(actual, payload) {
-			t.Fatalf("unexpected payload: %q", actual)
-		}
 	}
 }
 
@@ -103,62 +81,56 @@ func TestBufferedDatagramWriteRejectsNoProgress(t *testing.T) {
 	}
 }
 
-func TestDatagramWriterCoalescesAndReusesStorage(t *testing.T) {
-	output := &datagramCountingWriter{}
-	writer := NewDatagramWriter(output, 64)
-	for _, payload := range [][]byte{nil, []byte("one"), []byte("two")} {
-		if err := writer.Write(payload); err != nil {
+func TestDatagramReaderValidatesBeforeGrowing(t *testing.T) {
+	var stream bytes.Buffer
+	reader := NewDatagramReader(&stream, 8192)
+	for _, size := range []int{0, 64, 1400, 32, 8192, 0} {
+		payload := bytes.Repeat([]byte("x"), size)
+		if err := WriteDatagram(&stream, payload, 8192); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if output.writes != 3 {
-		t.Fatalf("three frames used %d writes", output.writes)
-	}
-	for _, expected := range []string{"", "one", "two"} {
-		payload, err := ReadDatagram(output, 64)
-		if err != nil || string(payload) != expected {
-			t.Fatalf("frame = %q, want %q: %v", payload, expected, err)
+		previous := reader.buffer
+		got, err := reader.Read()
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("read size %d: %v", size, err)
+		}
+		if size > 0 && size <= cap(previous) && &got[0] != &previous[0] {
+			t.Fatal("smaller datagram did not reuse storage")
+		}
+		if size == 64 && cap(reader.buffer) > 64 {
+			t.Fatal("small packet reserved the maximum datagram")
 		}
 	}
-}
-
-func TestDatagramFrameRejectsOversizedPayload(t *testing.T) {
-	var buffer bytes.Buffer
-	if err := WriteDatagram(&buffer, []byte("large"), 4); !errors.Is(err, ErrInvalidFrame) {
-		t.Fatalf("expected invalid frame error, got %v", err)
-	}
-
-	buffer.Write([]byte{0, 0, 0, 5})
-	if _, err := ReadDatagram(&buffer, 4); !errors.Is(err, ErrInvalidFrame) {
-		t.Fatalf("expected invalid frame error, got %v", err)
+	reader = NewDatagramReader(bytes.NewReader([]byte{0xff, 0xff, 0xff, 0xff}), 8192)
+	if _, err := reader.Read(); !errors.Is(err, ErrInvalidFrame) || cap(reader.buffer) != 0 {
+		t.Fatal("invalid frame allocated storage")
 	}
 }
 
-func TestReadDatagramIntoReusesCallerBuffer(t *testing.T) {
-	payload := []byte("portway udp")
-	var framed bytes.Buffer
-	if err := WriteDatagram(&framed, payload, 64); err != nil {
-		t.Fatal(err)
-	}
-	storage := make([]byte, 64)
-	actual, err := ReadDatagramInto(&framed, storage, 64)
+// ReadDatagram reads one length-prefixed UDP datagram.
+func ReadDatagram(reader io.Reader, maxSize int) ([]byte, error) {
+	var header [frameHeaderSize]byte
+	length, err := readDatagramLength(reader, maxSize, header[:])
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
-	if !bytes.Equal(actual, payload) {
-		t.Fatalf("unexpected payload: %q", actual)
-	}
-	if len(actual) > 0 && &actual[0] != &storage[0] {
-		t.Fatal("datagram did not reuse caller-owned storage")
-	}
+	return readPayload(reader, make([]byte, length))
 }
 
-func TestReadDatagramIntoRejectsInsufficientBuffer(t *testing.T) {
-	var framed bytes.Buffer
-	if err := WriteDatagram(&framed, []byte("large"), 64); err != nil {
-		t.Fatal(err)
+// WriteDatagram writes one length-prefixed UDP datagram.
+func WriteDatagram(writer io.Writer, payload []byte, maxSize int) error {
+	if len(payload) > maxSize {
+		return fmt.Errorf(
+			"%w: payload length %d exceeds %d",
+			ErrInvalidFrame,
+			len(payload),
+			maxSize,
+		)
 	}
-	if _, err := ReadDatagramInto(&framed, make([]byte, 4), 64); !errors.Is(err, ErrInvalidFrame) {
-		t.Fatalf("expected invalid frame error, got %v", err)
+	var header [frameHeaderSize]byte
+	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
+	if err := protocol.WriteFull(writer, header[:], io.ErrNoProgress); err != nil {
+		return err
 	}
+	return protocol.WriteFull(writer, payload, io.ErrNoProgress)
 }

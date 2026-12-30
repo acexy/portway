@@ -66,3 +66,18 @@ func TestNegotiateLoopbackVNetRequiresUserspaceCapability(t *testing.T) {
 		t.Fatalf("loopback VNet capabilities were not negotiated: %v", negotiated)
 	}
 }
+
+func TestOnlineManagedNodeRequiresFreshNegotiationOnlyOnce(t *testing.T) {
+	configuration := config.DefaultServer()
+	identity := authentication.Context{Mode: authentication.ModeManaged, ClientID: "client"}
+	advertised := []protocol.Capability{protocol.CapabilityVNetIPv4}
+	service := NewService(logging.New("test"), configuration)
+	original := service.negotiateCapabilities(advertised, identity)
+	configuration.VirtualNetwork.Nodes = []config.VNetNodeConfig{{ClientID: "client", IP: "172.20.0.2"}}
+	service.configuration.publish(configuration, indexForwardPolicy(configuration))
+	negotiated := service.negotiateCapabilities(advertised, identity)
+	if service.needsVNetNegotiation(identity, advertised, original) != (len(negotiated) != 0) ||
+		service.needsVNetNegotiation(identity, advertised, negotiated) || service.needsVNetNegotiation(identity, nil, original) {
+		t.Fatal("VNet negotiation should only restart a newly eligible session")
+	}
+}

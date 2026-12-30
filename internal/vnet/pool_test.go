@@ -98,8 +98,9 @@ func TestPoolBrokerActivatesCompletePoolAndTransfersPacket(t *testing.T) {
 	}
 }
 
-func TestPoolBrokerRejectsTicketForDifferentIndex(t *testing.T) {
+func TestPoolBrokerRejectsInvalidChannelTickets(t *testing.T) {
 	broker := NewPoolBroker()
+	defer broker.Close()
 	spec := PoolSpec{
 		ClientID: "client-a", SessionID: "session-a", VirtualIP: "172.20.0.2",
 		PoolGeneration: 1, ChannelCount: 2, MTU: 1280, WriteTimeout: time.Second,
@@ -116,8 +117,15 @@ func TestPoolBrokerRejectsTicketForDifferentIndex(t *testing.T) {
 		PoolGeneration: spec.PoolGeneration, ChannelIndex: 1, ChannelCount: spec.ChannelCount,
 		Ticket: offers[0].Ticket,
 	}
-	if err := broker.Bind(context.Background(), server, binding, authentication.Context{}, nil, nil); err == nil {
-		t.Fatal("ticket was accepted for a different channel index")
+	for _, ticket := range []string{offers[0].Ticket, offers[1].Ticket + "\n"} {
+		binding.Ticket = ticket
+		err := broker.Bind(t.Context(), server, binding, authentication.Context{}, func() error {
+			t.Error("accepted a wrong-index or noncanonical ticket")
+			return net.ErrClosed
+		}, nil)
+		if err == nil || broker.Statistics().Pending != 1 {
+			t.Fatal("a rejected ticket must leave the candidate pool intact")
+		}
 	}
 }
 
@@ -206,4 +214,41 @@ func TestBlockedPoolDoesNotDelayIndependentPool(t *testing.T) {
 		t.Fatal("blocked pool did not time out")
 	}
 	fast.Close()
+}
+
+func TestPoolBrokerRechecksIdentityAfterAcknowledgement(t *testing.T) {
+	broker := NewPoolBroker()
+	defer broker.Close()
+	spec := PoolSpec{ClientID: "client", SessionID: "session", VirtualIP: "172.20.0.2",
+		PoolGeneration: 1, ChannelCount: 1, MTU: 1280, WriteTimeout: time.Second}
+	offers, err := broker.Prepare(spec, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+	binding := protocol.BindVNetChannel{ClientID: spec.ClientID, SessionID: spec.SessionID,
+		VirtualIP: spec.VirtualIP, PoolGeneration: spec.PoolGeneration, ChannelCount: 1, Ticket: offers[0].Ticket}
+	held, revoked := false, false
+	guard := func() (func(), error) {
+		if revoked {
+			return nil, net.ErrClosed
+		}
+		held = true
+		return func() { held = false }, nil
+	}
+	err = broker.BindGuarded(t.Context(), server, binding, authentication.Context{}, guard, func() error {
+		if held {
+			t.Fatal("acknowledgement performed under publication lock")
+		}
+		revoked = true
+		return nil
+	}, func(*Pool) { t.Fatal("revoked pool was published") })
+	if err != net.ErrClosed || held || !revoked {
+		t.Fatalf("unexpected guard result: %v", err)
+	}
+	if _, ok := broker.Active(spec.ClientID); ok {
+		t.Fatal("revoked pool retained")
+	}
 }

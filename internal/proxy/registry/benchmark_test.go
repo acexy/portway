@@ -8,15 +8,15 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 )
 
-func BenchmarkProxySync(b *testing.B) {
-	benchmarkProxySync(b, 100)
+func BenchmarkProxyRegistryUpdate(b *testing.B) {
+	for _, count := range []int{100, 128} {
+		b.Run(fmt.Sprintf("%dHTTP", count), func(b *testing.B) {
+			benchmarkProxyRegistryUpdate(b, count)
+		})
+	}
 }
 
-func BenchmarkProxySyncMaximum(b *testing.B) {
-	benchmarkProxySync(b, 128)
-}
-
-func benchmarkProxySync(b *testing.B, proxyCount int) {
+func benchmarkProxyRegistryUpdate(b *testing.B, proxyCount int) {
 	manager := newTestTCPProxyManager(b)
 	manager.httpEnabled = true
 	manager.Attach("benchmark-client", "benchmark-session", nil)
@@ -30,12 +30,7 @@ func benchmarkProxySync(b *testing.B, proxyCount int) {
 		}
 	}
 	request := SyncRequest{Revision: 1, Proxies: declarations}
-	result := manager.Sync(
-		"benchmark-client",
-		"benchmark-session",
-		"benchmark-request",
-		request,
-	)
+	result := manager.Sync("benchmark-client", "benchmark-session", request, nil)
 	if result.Status != SyncStatusApplied {
 		b.Fatalf("initial proxy synchronization failed: %+v", result.Error)
 	}
@@ -43,60 +38,31 @@ func benchmarkProxySync(b *testing.B, proxyCount int) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		result = manager.Sync(
-			"benchmark-client",
-			"benchmark-session",
-			"benchmark-request",
-			request,
-		)
+		request.Revision++
+		result = manager.Sync("benchmark-client", "benchmark-session", request, nil)
 		if result.Status != SyncStatusApplied {
 			b.Fatalf("proxy synchronization failed: %+v", result.Error)
 		}
 	}
 }
 
-func BenchmarkProxySyncParallel(b *testing.B) {
-	const clientCount = 64
+func BenchmarkProxyRegistryUpdateParallel(b *testing.B) {
 	manager := newTestTCPProxyManager(b)
 	manager.httpEnabled = true
-	clientIDs := make([]string, clientCount)
-	sessionIDs := make([]string, clientCount)
-	requests := make([]SyncRequest, clientCount)
-	for index := range clientCount {
-		clientIDs[index] = fmt.Sprintf("benchmark-client-%02d", index)
-		sessionIDs[index] = fmt.Sprintf("benchmark-session-%02d", index)
-		manager.Attach(clientIDs[index], sessionIDs[index], nil)
-		requests[index] = SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{{
-				Name:          "web",
-				Type:          protocol.ProxyTypeHTTP,
-				Domain:        fmt.Sprintf("client-%02d.example.com", index),
-				PublicSchemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP},
-			}},
-		}
-		result := manager.Sync(
-			clientIDs[index], sessionIDs[index], "benchmark-request", requests[index],
-		)
-		if result.Status != SyncStatusApplied {
-			b.Fatalf("initialize proxy synchronization %d: %+v", index, result.Error)
-		}
-	}
-
 	var nextWorker atomic.Uint64
 	b.ReportAllocs()
-	b.ResetTimer()
 	b.RunParallel(func(parallel *testing.PB) {
-		worker := int(nextWorker.Add(1)-1) % clientCount
+		id := fmt.Sprintf("client-%d", nextWorker.Add(1))
+		manager.Attach(id, id, nil)
+		request := SyncRequest{Proxies: []protocol.ProxyDeclaration{{
+			Name: "web", Type: protocol.ProxyTypeHTTP, Domain: id + ".example.com",
+			PublicSchemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP},
+		}}}
 		for parallel.Next() {
-			result := manager.Sync(
-				clientIDs[worker],
-				sessionIDs[worker],
-				"benchmark-request",
-				requests[worker],
-			)
-			if result.Status != SyncStatusApplied {
-				b.Fatalf("parallel proxy synchronization failed: %+v", result.Error)
+			request.Revision++
+			if result := manager.Sync(id, id, request, nil); result.Status != SyncStatusApplied {
+				b.Errorf("parallel proxy synchronization failed: %+v", result.Error)
+				return
 			}
 		}
 	})

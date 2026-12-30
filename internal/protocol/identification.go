@@ -9,7 +9,6 @@ import (
 )
 
 const (
-	maxProductLength  = 32
 	maxVersionLength  = 64
 	maxHostnameLength = 255
 )
@@ -64,17 +63,17 @@ type ClientIdentification struct {
 // ValidateServerIdentification validates a server identification payload.
 func ValidateServerIdentification(identification ServerIdentification) error {
 	if identification.Product != ProductServer {
-		return fmt.Errorf("unexpected server product %q", identification.Product)
+		return errors.New("unexpected server product")
 	}
-	return validateIdentificationText("server version", identification.Version, maxVersionLength)
+	return validateControlText("server version", identification.Version, maxVersionLength)
 }
 
 // ValidateClientIdentification validates a client identification payload.
 func ValidateClientIdentification(identification ClientIdentification) error {
 	if identification.Product != ProductClient {
-		return fmt.Errorf("unexpected client product %q", identification.Product)
+		return errors.New("unexpected client product")
 	}
-	if err := validateIdentificationText(
+	if err := validateControlText(
 		"client version",
 		identification.Version,
 		maxVersionLength,
@@ -84,25 +83,25 @@ func ValidateClientIdentification(identification ClientIdentification) error {
 	switch identification.OS {
 	case OperatingSystemDarwin, OperatingSystemLinux, OperatingSystemWindows:
 	default:
-		return fmt.Errorf("unsupported client operating system %q", identification.OS)
+		return errors.New("unsupported client operating system")
 	}
 	switch identification.Arch {
 	case ArchitectureAMD64, ArchitectureARM64:
 	default:
-		return fmt.Errorf("unsupported client architecture %q", identification.Arch)
+		return errors.New("unsupported client architecture")
 	}
 	if identification.OS == OperatingSystemWindows &&
 		identification.Arch == ArchitectureARM64 {
 		return errors.New("unsupported client platform windows-arm64")
 	}
-	return validateIdentificationText(
+	return validateControlText(
 		"client hostname",
 		identification.Hostname,
 		maxHostnameLength,
 	)
 }
 
-func validateIdentificationText(name string, value string, maximumLength int) error {
+func validateControlText(name string, value string, maximumLength int) error {
 	if value == "" {
 		return fmt.Errorf("%s is required", name)
 	}

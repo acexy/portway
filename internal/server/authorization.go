@@ -1,133 +1,81 @@
 package server
 
 import (
-	"reflect"
 	"strings"
 
 	"github.com/acexy/golang-toolkit/util/coll"
 
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/config"
+	forwardregistry "github.com/acexy/portway/internal/forward/registry"
 	"github.com/acexy/portway/internal/protocol"
 	proxyregistry "github.com/acexy/portway/internal/proxy/registry"
 )
 
-func forwardPolicyChanged(
-	current config.ServerConfig,
-	candidate config.ServerConfig,
-	authenticationContext authentication.Context,
-	declaration protocol.ForwardDeclaration,
-) bool {
-	if declaration.Type == protocol.ForwardTypeUDP && !reflect.DeepEqual(
-		config.EffectiveForwardUDPConfig(current.Forwards),
-		config.EffectiveForwardUDPConfig(candidate.Forwards),
-	) {
-		return true
-	}
-	currentGlobal, currentAllowed := config.MatchingForwardRule(
-		current.Forwards.Rules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	candidateGlobal, candidateAllowed := config.MatchingForwardRule(
-		candidate.Forwards.Rules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	currentAllowed = current.Forwards.Enabled && currentAllowed
-	candidateAllowed = candidate.Forwards.Enabled && candidateAllowed
-	if currentAllowed != candidateAllowed ||
-		!reflect.DeepEqual(currentGlobal, candidateGlobal) {
-		return true
-	}
-	currentRules := clientForwardRules(current, authenticationContext)
-	candidateRules := clientForwardRules(candidate, authenticationContext)
-	currentClientRule, currentClientAllowed := config.MatchingForwardRule(
-		currentRules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	candidateClientRule, candidateClientAllowed := config.MatchingForwardRule(
-		candidateRules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	if authenticationContext.Mode == authentication.ModeShared {
-		return false
-	}
-	if authenticationContext.Mode == authentication.ModeManaged &&
-		len(currentRules) == 0 && len(candidateRules) == 0 {
-		return false
-	}
-	return currentClientAllowed != candidateClientAllowed ||
-		!reflect.DeepEqual(currentClientRule, candidateClientRule)
+type forwardIdentity struct {
+	mode     authentication.Mode
+	clientID string
 }
 
-func clientForwardRules(
-	configuration config.ServerConfig,
-	authenticationContext authentication.Context,
-) []config.ForwardIPRule {
-	switch authenticationContext.Mode {
-	case authentication.ModeGoverned:
-		return configuration.GovernedClients[authenticationContext.ClientID].Permissions.Forwards.Rules
-	case authentication.ModeManaged:
-		return configuration.ManagedClients[authenticationContext.ClientID].Permissions.Forwards.Rules
-	default:
-		return nil
-	}
+type forwardPolicyIndex struct {
+	enabled bool
+	global  config.ForwardRuleIndex
+	clients map[forwardIdentity]config.ForwardRuleIndex
+	udp     config.UDPConfig
 }
 
-func (s *Service) forwardPolicy(
-	authenticationContext authentication.Context,
-	declaration protocol.ForwardDeclaration,
-) (bool, bool) {
-	configuration := s.configuration.snapshot()
-	configured := config.ForwardTargetAllowed(
-		configuration.Forwards.Rules,
-		declaration.Type,
-		declaration.TargetIP,
-		declaration.TargetPort,
-	)
-	if !configured {
-		return false, false
+func indexForwardPolicy(configuration config.ServerConfig) *forwardPolicyIndex {
+	policy := &forwardPolicyIndex{
+		enabled: configuration.Forwards.Enabled,
+		global:  config.IndexForwardRules(configuration.Forwards.Rules),
+		clients: make(map[forwardIdentity]config.ForwardRuleIndex),
+		udp:     config.EffectiveForwardUDPConfig(configuration.Forwards),
 	}
-	switch authenticationContext.Mode {
-	case authentication.ModeShared:
-		return true, configuration.Forwards.Enabled
-	case authentication.ModeGoverned:
-		client, exists := configuration.GovernedClients[authenticationContext.ClientID]
-		if !exists {
-			return false, false
-		}
-		configured = config.ForwardTargetAllowed(
-			client.Permissions.Forwards.Rules,
-			declaration.Type,
-			declaration.TargetIP,
-			declaration.TargetPort,
-		)
-	case authentication.ModeManaged:
-		client, exists := configuration.ManagedClients[authenticationContext.ClientID]
-		if !exists {
-			return false, false
-		}
-		rules := client.Permissions.Forwards.Rules
-		if len(rules) == 0 {
-			return true, configuration.Forwards.Enabled
-		}
-		configured = config.ForwardTargetAllowed(
-			rules,
-			declaration.Type,
-			declaration.TargetIP,
-			declaration.TargetPort,
-		)
-	default:
-		return false, false
+	for id, client := range configuration.GovernedClients {
+		policy.clients[forwardIdentity{authentication.ModeGoverned, id}] = config.IndexForwardRules(client.Permissions.Forwards.Rules)
 	}
-	return configured, configured && configuration.Forwards.Enabled
+	for id, client := range configuration.ManagedClients {
+		if len(client.Restrictions.Forwards.Rules) != 0 {
+			policy.clients[forwardIdentity{authentication.ModeManaged, id}] = config.IndexForwardRules(client.Restrictions.Forwards.Rules)
+		} else {
+			policy.clients[forwardIdentity{authentication.ModeManaged, id}] = policy.global
+		}
+	}
+	return policy
+}
+
+type forwardDecision struct {
+	global, client     config.ForwardRuleMatch
+	configured, active bool
+}
+
+func (policy *forwardPolicyIndex) evaluate(identity authentication.Context, declaration protocol.ForwardDeclaration) forwardDecision {
+	var result forwardDecision
+	kind, ip, port := declaration.Type, declaration.TargetIP, declaration.TargetPort
+	result.global, result.configured = policy.global.Match(kind, ip, port)
+	if result.configured {
+		switch identity.Mode {
+		case authentication.ModeShared:
+		case authentication.ModeGoverned, authentication.ModeManaged:
+			result.client, result.configured = policy.clients[forwardIdentity{identity.Mode, identity.ClientID}].Match(kind, ip, port)
+		default:
+			return forwardDecision{}
+		}
+	}
+	result.active = result.configured && policy.enabled
+	return result
+}
+
+func forwardPolicyChanged(current, candidate *forwardPolicyIndex, identity authentication.Context, declaration protocol.ForwardDeclaration) bool {
+	if declaration.Type == protocol.ForwardTypeUDP && current.udp != candidate.udp {
+		return true
+	}
+	return current.evaluate(identity, declaration) != candidate.evaluate(identity, declaration)
+}
+
+func (s *Service) forwardPolicy(identity authentication.Context, declaration protocol.ForwardDeclaration) (bool, bool) {
+	result := s.configuration.forwardIndex().evaluate(identity, declaration)
+	return result.configured, result.active
 }
 
 func (s *Service) validateGovernedProxies(
@@ -160,7 +108,7 @@ func (s *Service) validateGovernedProxies(
 		typeCounts[declaration.Type]++
 		switch declaration.Type {
 		case protocol.ProxyTypeTCP:
-			if !portAllowed(declaration.RemotePort, permissions.TCP.PortRanges) {
+			if !permissions.TCP.AllowsPort(declaration.RemotePort) {
 				return governedRejection(
 					request.Revision,
 					proxyregistry.ErrorRemotePortNotAllowed,
@@ -169,7 +117,7 @@ func (s *Service) validateGovernedProxies(
 				)
 			}
 		case protocol.ProxyTypeUDP:
-			if !portAllowed(declaration.RemotePort, permissions.UDP.PortRanges) {
+			if !permissions.UDP.AllowsPort(declaration.RemotePort) {
 				return governedRejection(
 					request.Revision,
 					proxyregistry.ErrorRemotePortNotAllowed,
@@ -186,8 +134,10 @@ func (s *Service) validateGovernedProxies(
 					"HTTP domain is not allowed",
 				)
 			}
-			for _, scheme := range declaration.PublicSchemes {
-				if !publicSchemeAllowed(scheme, permissions.HTTP.PublicSchemes) {
+			// Authorize the same effective listeners as the router, including
+			// the implicit HTTP listener when public_schemes is empty.
+			for _, scheme := range []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS} {
+				if declaration.AllowsPublicScheme(scheme) && !publicSchemeAllowed(scheme, permissions.HTTP.Schemes) {
 					return governedRejection(
 						request.Revision,
 						proxyregistry.ErrorPublicSchemeNotAllowed,
@@ -216,7 +166,7 @@ func (s *Service) validateGovernedProxies(
 func (s *Service) validateGovernedForwardLimits(clientID string, declarations []protocol.ForwardDeclaration) *protocol.ConfigurationError {
 	client, exists := s.configuration.governedClient(clientID)
 	if !exists {
-		return configurationForwardError(&protocol.ForwardError{
+		return configurationForwardError(&forwardregistry.SyncError{
 			Code: protocol.ForwardErrorInvalidRequest, Message: "governed client configuration is unavailable",
 		})
 	}
@@ -233,7 +183,7 @@ func (s *Service) validateGovernedForwardLimits(clientID string, declarations []
 	if (limits.MaxTotal > 0 && len(declarations) > limits.MaxTotal) ||
 		(limits.MaxTCP > 0 && tcpCount > limits.MaxTCP) ||
 		(limits.MaxUDP > 0 && udpCount > limits.MaxUDP) {
-		return configurationForwardError(&protocol.ForwardError{
+		return configurationForwardError(&forwardregistry.SyncError{
 			Code: protocol.ForwardErrorLimitExceeded, Message: "client Forward limit exceeded",
 		})
 	}
@@ -250,26 +200,13 @@ func publicSchemeAllowed(
 	return coll.SliceContains(allowed, requested)
 }
 
-func portAllowed(port uint16, ranges []config.PortRange) bool {
-	return coll.SliceContainsBy(ranges, func(portRange config.PortRange) bool {
-		return port >= portRange.Start && port <= portRange.End
-	})
-}
-
 func domainAllowed(domain string, patterns []string) bool {
+	label, parent, hasParent := strings.Cut(domain, ".")
 	for _, pattern := range patterns {
 		if pattern == domain {
 			return true
 		}
-		if !strings.HasPrefix(pattern, "*.") {
-			continue
-		}
-		suffix := strings.TrimPrefix(pattern, "*.")
-		if !strings.HasSuffix(domain, "."+suffix) {
-			continue
-		}
-		prefix := strings.TrimSuffix(domain, "."+suffix)
-		if prefix != "" && !strings.Contains(prefix, ".") {
+		if suffix, wildcard := strings.CutPrefix(pattern, "*."); wildcard && hasParent && label != "" && parent == suffix {
 			return true
 		}
 	}
@@ -290,7 +227,6 @@ func governedRejection(
 			Code:      code,
 			Message:   message,
 			ProxyName: proxyName,
-			Retryable: false,
 		},
 	}
 }

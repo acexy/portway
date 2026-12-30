@@ -90,59 +90,31 @@ func TestBrokerSeparatesConfiguredProxyAndForwardLinkLimits(t *testing.T) {
 }
 
 func TestBrokerRejectsTicketFromDifferentAuthenticationGeneration(t *testing.T) {
-	broker := NewBroker(context.Background())
+	broker := NewBroker(t.Context())
 	defer broker.Close()
-	ticketBytes := []byte("ticket-with-at-least-32-random-bytes")
-	ticket := base64.RawURLEncoding.EncodeToString(ticketBytes)
-	current := authentication.Context{
-		Mode:         authentication.ModeGoverned,
-		ClientID:     "client-a",
-		CredentialID: authentication.Selector("token-with-at-least-32-random-bytes"),
-		Generation:   2,
+	current := authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client", Generation: 2}
+	target := Target{
+		Direction: protocol.LinkDirectionProxy, ClientID: current.ClientID, SessionID: "session",
+		TrafficType: TrafficTypeTCP, BindingID: "binding", Authentication: current,
 	}
-	broker.pending["link-a"] = &brokerPendingLink{
-		target: Target{
-			ClientID:       "client-a",
-			SessionID:      "session-a",
-			BindingName:    "proxy-a",
-			TrafficType:    TrafficTypeTCP,
-			BindingID:      "binding-a",
-			Authentication: current,
-		},
-		linkID:       "link-a",
-		ticketDigest: sha256.Sum256(ticketBytes),
-		expiresAt:    time.Now().Add(time.Hour),
-		timer:        time.NewTimer(time.Hour),
-	}
-	serverConnection, clientConnection := net.Pipe()
-	defer serverConnection.Close()
-	defer clientConnection.Close()
-	result := make(chan error, 1)
-	go func() {
-		stale := current
-		stale.Generation--
-		result <- broker.Bind(context.Background(), serverConnection, protocol.BindLink{
-			ClientID:  "client-a",
-			SessionID: "session-a",
-			ProxyType: protocol.ProxyTypeTCP,
-			BindingID: "binding-a",
-			LinkID:    "link-a",
-			Ticket:    ticket,
-		}, stale)
-	}()
-	envelope, err := protocol.ReadControl(clientConnection)
+	offer, err := broker.createPending(target, nil, nil, func(context.Context, string, net.Conn) error { return nil }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var bindingResult protocol.BindResult
-	if err := protocol.DecodePayload(envelope, &bindingResult); err != nil {
-		t.Fatal(err)
+	binding := protocol.BindLink{
+		Direction: target.Direction, ClientID: target.ClientID, SessionID: target.SessionID,
+		LinkID: offer.LinkID, ProxyType: protocol.ProxyTypeTCP, BindingID: target.BindingID, Ticket: offer.Ticket,
 	}
-	if bindingResult.Status != protocol.LinkStatusRejected {
-		t.Fatalf("unexpected binding result: %+v", bindingResult)
+	stale := current
+	stale.Generation--
+	if err := broker.Bind(t.Context(), &deliveryFailureConnection{}, binding, stale); err == nil || broker.SnapshotStats().Pending != 1 {
+		t.Fatal("stale authentication consumed a valid ticket")
 	}
-	if err := <-result; err == nil {
-		t.Fatal("stale authentication generation was accepted")
+	if err := broker.Bind(t.Context(), &deliveryFailureConnection{}, binding, current); err != nil {
+		t.Fatalf("valid binding rejected: %v", err)
+	}
+	if err := broker.Bind(t.Context(), &deliveryFailureConnection{}, binding, current); err == nil {
+		t.Fatal("consumed ticket accepted again")
 	}
 }
 
@@ -167,7 +139,8 @@ func TestBrokerRejectsExpiredTicketAndReleasesReservation(t *testing.T) {
 	result := make(chan error, 1)
 	go func() {
 		result <- broker.Bind(context.Background(), serverConnection, protocol.BindLink{
-			ClientID: "client-a", LinkID: "link-a", Ticket: ticket,
+			Direction: protocol.LinkDirectionProxy,
+			ClientID:  "client-a", LinkID: "link-a", Ticket: ticket,
 		}, authentication.Context{})
 	}()
 	if _, err := protocol.ReadControl(clientConnection); err != nil {
@@ -213,29 +186,25 @@ func TestBrokerMaintainsCapacityCountersAcrossBindLifecycle(t *testing.T) {
 	}
 	handlerObserved := make(chan bool, 1)
 	handlerLinkID := make(chan string, 1)
-	requestResult := make(chan error, 1)
-	go func() {
-		_, err := broker.ServeStream(target, nil, func(_ context.Context, linkID string, _ net.Conn) error {
-			broker.mutex.Lock()
-			active := broker.activeClients[target.ClientID] == 1 &&
-				broker.activeBindings[brokerBindingKey(target)] == 1 &&
-				broker.pendingClients[target.ClientID] == 0
-			broker.mutex.Unlock()
-			handlerObserved <- active
-			handlerLinkID <- linkID
-			return nil
-		})
-		requestResult <- err
-	}()
+	_, err := broker.ServeStreamAsync(target, nil, func(_ context.Context, linkID string, _ net.Conn) error {
+		broker.mutex.Lock()
+		active := broker.activeClients[target.ClientID] == 1 &&
+			broker.activeBindings[brokerBindingKey(target)] == 1 &&
+			broker.pendingClients[target.ClientID] == 0
+		broker.mutex.Unlock()
+		handlerObserved <- active
+		handlerLinkID <- linkID
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	envelope, err := protocol.ReadControl(clientControl)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var open protocol.OpenLink
 	if err := protocol.DecodePayload(envelope, &open); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-requestResult; err != nil {
 		t.Fatal(err)
 	}
 	broker.mutex.Lock()
@@ -252,16 +221,17 @@ func TestBrokerMaintainsCapacityCountersAcrossBindLifecycle(t *testing.T) {
 	bindResult := make(chan error, 1)
 	activated := make(chan struct{}, 1)
 	go func() {
-		bindResult <- broker.BindWithActivation(
+		bindResult <- broker.BindGuarded(
 			context.Background(),
 			serverData,
 			protocol.BindLink{
-				ClientID: target.ClientID, SessionID: target.SessionID,
+				Direction: protocol.LinkDirectionProxy,
+				ClientID:  target.ClientID, SessionID: target.SessionID,
 				ProxyType: protocol.ProxyType(target.TrafficType), BindingID: target.BindingID,
 				LinkID: open.LinkID, Ticket: open.Ticket,
 			},
 			authentication.Context{},
-			func() { activated <- struct{}{} },
+			func() { activated <- struct{}{} }, nil,
 		)
 	}()
 	if _, err := protocol.ReadControl(clientData); err != nil {
@@ -296,23 +266,19 @@ func TestBrokerParentContextReleasesPendingLinks(t *testing.T) {
 	defer serverControl.Close()
 	defer clientControl.Close()
 	cancelled := make(chan struct{}, 1)
-	requestResult := make(chan error, 1)
-	go func() {
-		_, err := broker.ServeStream(
-			Target{
-				ClientID: "client-a", SessionID: "session-a", BindingName: "proxy-a",
-				TrafficType: TrafficTypeTCP, BindingID: "binding-a",
-				Writer: control.NewWriter(serverControl),
-			},
-			func(string) { cancelled <- struct{}{} },
-			func(context.Context, string, net.Conn) error { return nil },
-		)
-		requestResult <- err
-	}()
-	if _, err := protocol.ReadControl(clientControl); err != nil {
+	_, err := broker.ServeStreamAsync(
+		Target{
+			ClientID: "client-a", SessionID: "session-a", BindingName: "proxy-a",
+			TrafficType: TrafficTypeTCP, BindingID: "binding-a",
+			Writer: control.NewWriter(serverControl),
+		},
+		func(string) { cancelled <- struct{}{} },
+		func(context.Context, string, net.Conn) error { return nil },
+	)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := <-requestResult; err != nil {
+	if _, err := protocol.ReadControl(clientControl); err != nil {
 		t.Fatal(err)
 	}
 	cancel()
@@ -376,5 +342,131 @@ func TestBrokerRevokesPendingBeforeOwnerCleanup(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBatchCancellationAndPendingPressure(t *testing.T) {
+	broker := NewBroker(t.Context())
+	defer broker.Close()
+	broker.SetIdleReclaimer(func(string, func() bool) {
+		t.Fatal("pending pressure triggered idle eviction")
+	})
+	for index := range maxPendingPerProxy {
+		id := "keep"
+		if index%3 == 0 {
+			id = "first"
+		} else if index%3 == 1 {
+			id = "second"
+		}
+		_, err := broker.OfferStream(Target{ClientID: "client", BindingName: "name", BindingID: id, Direction: protocol.LinkDirectionForward}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := broker.OfferStream(Target{ClientID: "client", BindingName: "name"}, nil); !errors.Is(err, ErrCapacityReached) {
+		t.Fatalf("unexpected admission error: %v", err)
+	}
+	broker.CancelBindings([]string{"first", "second", "first"})
+	if stats := broker.SnapshotStats(); stats.Pending != maxPendingPerProxy/3 || stats.ForwardPending != stats.Pending {
+		t.Fatalf("incorrect batch stats: %+v", stats)
+	}
+	broker.CancelBindings([]string{"keep"})
+	if stats := broker.SnapshotStats(); stats != (Stats{}) {
+		t.Fatalf("retained links: %+v", stats)
+	}
+}
+
+func TestReclaimChecksCapacityBeforeRetry(t *testing.T) {
+	broker := NewBroker(t.Context())
+	defer broker.Close()
+	target := Target{ClientID: "client", BindingName: "proxy", MaxActiveLinks: 1}
+	first, err := broker.OfferStream(target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broker.SetIdleReclaimer(func(string, func() bool) {
+		t.Fatal("pending offers cannot be evicted")
+	})
+	if _, err := broker.OfferStream(target, nil); !errors.Is(err, ErrCapacityReached) {
+		t.Fatalf("expected pending pressure, got %v", err)
+	}
+	broker.cancelAny(first.LinkID, context.Canceled)
+	broker.mutex.Lock()
+	broker.incrementActiveLocked(target)
+	broker.mutex.Unlock()
+	broker.SetIdleReclaimer(func(id string, available func() bool) {
+		if id != target.ClientID || available() {
+			t.Fatal("unexpected capacity or quota scope")
+		}
+	})
+	if _, err := broker.OfferStream(target, nil); !errors.Is(err, ErrCapacityReached) {
+		t.Fatalf("expected saturated quota, got %v", err)
+	}
+	broker.SetIdleReclaimer(func(_ string, available func() bool) {
+		broker.mutex.Lock()
+		broker.decrementActiveLocked(target)
+		broker.mutex.Unlock()
+		if !available() {
+			t.Fatal("capacity was not returned")
+		}
+	})
+	if _, err := broker.OfferStream(target, nil); err != nil {
+		t.Fatal(err)
+	}
+	if broker.SnapshotStats().Pending != 1 {
+		t.Fatal("unexpected pending count after retry")
+	}
+}
+
+func TestBindingGuardAndBatchCancellation(t *testing.T) {
+	broker := NewBroker(t.Context())
+	defer broker.Close()
+	server, peer := net.Pipe()
+	defer server.Close()
+	defer peer.Close()
+	if err := peer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	target := Target{ClientID: "client", SessionID: "session", BindingID: "binding",
+		TrafficType: TrafficTypeTCP, Direction: protocol.LinkDirectionProxy, Writer: control.NewWriter(server)}
+	offer, err := broker.createPending(target, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := protocol.BindLink{ClientID: target.ClientID, SessionID: target.SessionID, LinkID: offer.LinkID,
+		Ticket: offer.Ticket, ProxyType: protocol.ProxyTypeTCP, BindingID: target.BindingID, Direction: target.Direction}
+	err = broker.BindGuarded(t.Context(), nil, binding, authentication.Context{}, nil,
+		func() (func(), error) { return nil, net.ErrClosed })
+	if err != net.ErrClosed || broker.SnapshotStats().Pending != 1 {
+		t.Fatal("denied guard consumed a ticket")
+	}
+	retire := broker.DetachBindings([]string{target.BindingID})
+	if broker.SnapshotStats().Pending != 0 {
+		t.Fatal("ticket still live at publication")
+	}
+	retire()
+	frame, err := protocol.ReadControl(peer)
+	if err != nil || frame.Type != protocol.MessageCancelLink {
+		t.Fatalf("cancel frame: %v %v", frame.Type, err)
+	}
+	var cancel protocol.CancelLink
+	if err := protocol.DecodePayload(frame, &cancel); err != nil || cancel.LinkID != offer.LinkID {
+		t.Fatal("wrong cancelled link")
+	}
+}
+
+func TestBindRequiresExplicitDirection(t *testing.T) {
+	broker := NewBroker(t.Context())
+	defer broker.Close()
+	target := Target{Direction: protocol.LinkDirectionProxy, TrafficType: TrafficTypeTCP}
+	offer, err := broker.createPending(target, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection := &deliveryFailureConnection{}
+	err = broker.Bind(t.Context(), connection, protocol.BindLink{LinkID: offer.LinkID,
+		Ticket: offer.Ticket, ProxyType: protocol.ProxyTypeTCP}, authentication.Context{})
+	if err == nil || broker.SnapshotStats().Pending != 1 {
+		t.Fatal("omitted direction accepted")
 	}
 }

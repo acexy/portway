@@ -225,28 +225,32 @@ func (manager *Registry) replaceMirrorGroupsLocked(candidatesTCP, candidatesUDP 
 		group.udpEndpoint.SetHandler(func(source netip.AddrPort, payload []byte) {
 			manager.handleMirrorDatagram(group, source, payload)
 		})
-		for clientID, binding := range group.udpMembers {
-			binding.runtime.SetResponseEnabled(clientID == group.configuration.PrimaryClientID)
-		}
+		group.publishUDPResponder()
 	}
 	for port := range removedTCP {
 		delete(manager.endpoints, port)
 	}
-	for port := range removedUDP {
+	for port, endpoint := range removedUDP {
+		endpoint.SetResponder(nil)
 		delete(manager.udpEndpoints, port)
 	}
 
 	return func() {
 		closeTCPEndpoints(removedTCP)
 		closeUDPEndpoints(removedUDP)
-		for _, bindingID := range removedBindings {
-			manager.linkBroker.CancelBinding(bindingID)
-		}
+		manager.linkBroker.CancelBindings(removedBindings)
 		for _, binding := range removedUDPBindings {
 			binding.close()
 		}
-
 	}
+}
+
+func (group *mirrorGroup) publishUDPResponder() {
+	var responder *proxyudp.Binding
+	if primary := group.udpMembers[group.configuration.PrimaryClientID]; primary != nil {
+		responder = primary.runtime
+	}
+	group.udpEndpoint.SetResponder(responder)
 }
 
 func (group *mirrorGroup) allows(clientID string, state *clientState) bool {
@@ -273,16 +277,30 @@ func (manager *Registry) handleMirrorDatagram(
 		manager.mutex.Unlock()
 		return
 	}
-	bindings := make([]*udpProxyBinding, 0, len(group.udpMembers))
-	for _, binding := range group.udpMembers {
+	// Membership is bounded by configuration validation. Snapshot onto the
+	// stack and dispatch outside the registry lock, primary first.
+	var members [config.MaxProxyMirrorMembers]*udpProxyBinding
+	bindings := members[:0]
+	add := func(clientID string) {
+		binding := group.udpMembers[clientID]
+		if binding == nil {
+			return
+		}
 		state := manager.clients[binding.clientID]
 		if state != nil && state.active && state.sessionID == binding.sessionID &&
 			state.udpProxies[binding.declaration.Name] == binding {
 			bindings = append(bindings, binding)
 		}
 	}
+	primary := group.configuration.PrimaryClientID
+	add(primary)
+	for _, clientID := range group.configuration.ClientIDs {
+		if clientID != primary {
+			add(clientID)
+		}
+	}
 	manager.mutex.Unlock()
 	for _, binding := range bindings {
-		binding.runtime.HandleDatagram(source, payload)
+		binding.runtime.HandleMirrorDatagram(source, payload)
 	}
 }

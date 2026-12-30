@@ -8,7 +8,7 @@ import (
 )
 
 // preparedConfiguration owns candidate values only; publication and resource
-// retirement remain in applyConfigurationCandidateContext.
+// retirement remain in applyConfigurationCandidate.
 type preparedConfiguration struct {
 	configuration     config.ServerConfig
 	changes           configurationChanges
@@ -40,7 +40,7 @@ func (changes configurationChanges) any() bool {
 		changes.mirror || changes.httpsCertificates || changes.logLevel
 }
 
-// prepareConfigurationCandidate requires the caller to hold authenticationBarrier.
+// Prepare immutable data before entering the registration barrier.
 // Preserve validation order so rejected candidates report the same first error.
 func (s *Service) prepareConfigurationCandidate(
 	current config.ServerConfig,
@@ -53,23 +53,19 @@ func (s *Service) prepareConfigurationCandidate(
 	if err := config.ValidateProxyMirrorConfiguration(candidate); err != nil {
 		return nil, err
 	}
-	if err := s.validateVNetConfigurationTransition(current.VirtualNetwork, candidate.VirtualNetwork); err != nil {
+	if err := validateVNetConfigurationTransition(current.VirtualNetwork, candidate.VirtualNetwork); err != nil {
 		return nil, err
 	}
 
-	if serverTokenRequiresGeneration(candidate) &&
-		current.Authentication.SharedToken != nil {
-		if !current.SharedTokenGenerated {
-			return nil, restartRequiredError{field: "authentication.shared_token"}
+	if candidate.Authentication.NeedsGeneratedSharedToken() {
+		// Only startup may issue a credential and show it to the operator.
+		if !current.SharedTokenGenerated || current.Authentication.Shared.Token == "" {
+			return nil, restartRequiredError{field: "authentication.shared.token"}
 		}
-		sharedToken := *current.Authentication.SharedToken
-		candidate.Authentication.SharedToken = &sharedToken
+		candidate.Authentication.Shared.Token = current.Authentication.Shared.Token
 		candidate.SharedTokenGenerated = true
 	}
-	if _, _, err := config.EnsureServerToken(&candidate); err != nil {
-		return nil, err
-	}
-	if !reflect.DeepEqual(candidate.Transport, current.Transport) {
+	if candidate.Transport != current.Transport {
 		return nil, restartRequiredError{
 			field: changedYAMLField("transport", current.Transport, candidate.Transport),
 		}
@@ -79,13 +75,13 @@ func (s *Service) prepareConfigurationCandidate(
 			field: "proxies.bind_ip",
 		}
 	}
-	if candidate.Proxies.HTTP.ListenAddress != current.Proxies.HTTP.ListenAddress {
-		return nil, restartRequiredError{field: "proxies.http.listen_address"}
+	if candidate.Proxies.HTTP.Listeners.HTTP.ListenAddress != current.Proxies.HTTP.Listeners.HTTP.ListenAddress {
+		return nil, restartRequiredError{field: "proxies.http.listeners.http.listen_address"}
 	}
-	if candidate.Proxies.HTTPS.ListenAddress != current.Proxies.HTTPS.ListenAddress {
-		return nil, restartRequiredError{field: "proxies.https.listen_address"}
+	if candidate.Proxies.HTTP.Listeners.HTTPS.ListenAddress != current.Proxies.HTTP.Listeners.HTTPS.ListenAddress {
+		return nil, restartRequiredError{field: "proxies.http.listeners.https.listen_address"}
 	}
-	if !reflect.DeepEqual(candidate.Proxies.HTTP.HTTPConfig, current.Proxies.HTTP.HTTPConfig) {
+	if candidate.Proxies.HTTP.HTTPConfig != current.Proxies.HTTP.HTTPConfig {
 		return nil, restartRequiredError{
 			field: changedYAMLField(
 				"proxies.http",
@@ -95,32 +91,32 @@ func (s *Service) prepareConfigurationCandidate(
 		}
 	}
 	prepared.changes.httpsCertificates = !reflect.DeepEqual(
-		candidate.Proxies.HTTPS.Certificates,
-		current.Proxies.HTTPS.Certificates,
+		candidate.Proxies.HTTP.Listeners.HTTPS.Certificates,
+		current.Proxies.HTTP.Listeners.HTTPS.Certificates,
 	)
 	if prepared.changes.httpsCertificates {
 		if s.httpsCertificates == nil {
 			return nil, restartRequiredError{
-				field: "proxies.https.certificates",
+				field: "proxies.http.listeners.https.certificates",
 			}
 		}
 		var err error
-		prepared.httpsCertificates, prepared.httpsDigest, err = loadHTTPSCertificates(candidate.Proxies.HTTPS)
+		prepared.httpsCertificates, prepared.httpsDigest, err = loadHTTPSCertificates(candidate.Proxies.HTTP.Listeners.HTTPS)
 		if err != nil {
 			return nil, fmt.Errorf("reload HTTPS certificate: %w", err)
 		}
 	}
-	if !reflect.DeepEqual(candidate.Proxies.UDP, current.Proxies.UDP) {
+	if candidate.Proxies.UDP != current.Proxies.UDP {
 		return nil, restartRequiredError{
-			field: changedYAMLField("proxies.udp", current.Proxies.UDP, candidate.Proxies.UDP),
+			field: changedYAMLField("proxies.udp", current.Proxies.UDP.ProxySettings(), candidate.Proxies.UDP.ProxySettings()),
 		}
 	}
-	if !reflect.DeepEqual(candidate.Security, current.Security) {
+	if candidate.Security != current.Security {
 		return nil, restartRequiredError{
 			field: changedYAMLField("security", current.Security, candidate.Security),
 		}
 	}
-	if !reflect.DeepEqual(candidate.Operations, current.Operations) {
+	if candidate.Operations != current.Operations {
 		return nil, restartRequiredError{
 			field: changedYAMLField("operations", current.Operations, candidate.Operations),
 		}
@@ -129,7 +125,8 @@ func (s *Service) prepareConfigurationCandidate(
 		return nil, err
 	}
 	prepared.configuration = candidate
-	prepared.changes.authentication = !reflect.DeepEqual(candidate.Authentication, current.Authentication)
+	prepared.changes.authentication = candidate.SharedTokenGenerated != current.SharedTokenGenerated ||
+		candidate.Authentication != current.Authentication
 	prepared.changes.governedClients = !reflect.DeepEqual(candidate.GovernedClients, current.GovernedClients)
 	prepared.changes.managedClients = !reflect.DeepEqual(candidate.ManagedClients, current.ManagedClients)
 	prepared.changes.forwards = !reflect.DeepEqual(candidate.Forwards, current.Forwards)

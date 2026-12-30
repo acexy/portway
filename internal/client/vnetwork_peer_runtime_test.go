@@ -94,6 +94,20 @@ func TestVNetReconnectRetainsSocketAndDisableReleasesIt(t *testing.T) {
 	if owner.socket == original {
 		t.Fatal("re-enable reused closed socket")
 	}
+	// An assignment with unchanged addressing must still replace a failed socket.
+	second.assignment = assignment
+	failed := owner.socket
+	stale := second.peerEndpoint
+	if err := failed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.preparePeerEndpoint(assignment); err != nil {
+		t.Fatal(err)
+	}
+	_ = stale.Close()
+	if owner.socket == failed || !owner.socket.Healthy() || second.peerEndpoint == stale {
+		t.Fatal("unchanged assignment retained a failed peer binding")
+	}
 	second.close()
 	owner.close()
 	probe, err = net.ListenUDP("udp4", address)
@@ -101,30 +115,4 @@ func TestVNetReconnectRetainsSocketAndDisableReleasesIt(t *testing.T) {
 		t.Fatalf("process close did not release port: %v", err)
 	}
 	probe.Close()
-}
-
-func TestVNetPeerRuntimeRebuildsFailedBinding(t *testing.T) {
-	var owner clientVNetPeerRuntime
-	defer owner.close()
-	first, err := owner.newEndpoint(context.Background(), "127.0.0.1:0", "client-a", "first", "172.20.0.2", 1150, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	original := owner.socket
-	// A failed transport is discarded, unlike an ordinary session disconnect.
-	if err := original.Close(); err != nil {
-		t.Fatal(err)
-	}
-	second, err := owner.newEndpoint(context.Background(), "127.0.0.1:0", "client-a", "second", "172.20.0.2", 1150, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	if owner.socket == original || !owner.socket.Healthy() {
-		t.Fatal("closed binding was reused")
-	}
-	first.Close()
-	if !owner.socket.Healthy() {
-		t.Fatal("late close invalidated replacement binding")
-	}
 }

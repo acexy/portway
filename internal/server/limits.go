@@ -11,7 +11,8 @@ const (
 	maxUnaffiliatedInboundConnections = 256
 	maxClientSessions                 = 256
 	dataBindTimeout                   = 5 * time.Second
-	operationsReadHeaderTimeout       = 5 * time.Second
+	maxOperationsConnections          = 64
+	operationsIOTimeout               = 5 * time.Second
 	operationsShutdownTimeout         = 5 * time.Second
 	operationsMaxHeaderBytes          = 8 * 1024
 )

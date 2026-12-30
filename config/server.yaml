@@ -1,114 +1,56 @@
-# Portway server configuration.
-# Latest templates: https://github.com/acexy/portway/tree/main/config
-#
-# Field markers:
-#   * Required: the field must be configured explicitly.
-#   * Required when ...: the field is mandatory only under that condition.
-#   Optional: the field may be omitted and uses the documented default.
+# Portway server configuration. Only the basic TCP setup is active.
+# Full reference https://github.com/acexy/portway/tree/main/config
+# Resolve relative paths from this file. Uncomment only the sections you need.
+# For most deployments, leave the HTTP timeouts and limits and the UDP settings commented out.
+# Port lists accept decimal ports and inclusive ranges such as "8000-8099".
+# Use ascending, non-overlapping entries from 1 to 65535.
 
-# Optional. Minimum log severity. Defaults to info.
-# Allowed values: trace, debug, info, warn, error.
-# Use trace for detailed per-session protocol diagnostics, including heartbeats.
+# Optional minimum level. Choose trace, debug, info, warn or error.
 log_level: info
 
-# Optional. Underlying client-server transport settings.
-# The server starts only the selected transport.
 transport:
-  # Optional. Underlying transport type. Defaults to tcp.
-  # Allowed values: tcp, quic.
+  # Choose tcp (default) or quic. One transport runs at a time.
   type: tcp
-
-  # Optional. Client control and data endpoint used by both TCP and QUIC.
-  # Uses a host:port address. Defaults to 0.0.0.0:7000; the effective value
-  # must not be empty.
   listen_address: 0.0.0.0:7000
+  # Both files are required for quic. The certificate SAN must match each
+  # client’s transport.quic.server_name. Protect the private key.
+  # quic:
+  #   cert_file: ./certs/server.crt
+  #   key_file: ./certs/server.key
 
-  # Optional when type=tcp. QUIC-specific TLS transport settings.
-  quic:
-    # * Required when transport.type=quic.
-    # Server certificate chain presented to QUIC clients.
-    # Run "portwayd gen cert" to create an internal CA and a server
-    # certificate under ./certs for local or private deployments. Its DNS SAN
-    # or IP SAN must match each client's transport.quic.server_name. Generate a
-    # DNS identity with --server-name or an IP identity with --ip.
-    cert_file: ./certs/server.crt
-
-    # * Required when transport.type=quic.
-    # Private key for cert_file. Keep this file readable only by Portway.
-    key_file: ./certs/server.key
-
-# Optional authentication entries. TCP and QUIC use the same immutable
-# authentication snapshot. All configured Tokens and ClientIDs must be globally
-# unique across shared, governed, and managed entries. The Shared Token and both
-# client directories are hot-reloaded as one atomic snapshot. Token changes
-# revoke only the affected authentication record: Shared changes disconnect all
-# Shared clients, while Governed or Managed changes disconnect only that ClientID.
-# Unchanged records retain their Sessions. Managed configuration changes use
-# the online Prepare/Activate rollout instead of revoking the Session.
 authentication:
-  # Optional. When present but empty, generate a cryptographically random
-  # 32-byte Token at startup and log it once. Later configuration scans reuse
-  # that effective Token instead of silently generating another value. Save the
-  # logged Token here before restarting the server, or the restart generates a
-  # different value. Configure an explicit new value to rotate it. Omit the
-  # field to disable Shared authentication when either client directory is
-  # configured.
-  shared_token: ""
+  # Shared is opt-in. Set enabled to false and omit token for directory-only authentication.
+  # All tokens must be unique and longer than 32 UTF-8 characters. Use random values.
+  shared:
+    enabled: true
+    # Use the same value as authentication.token on Shared clients.
+    # An empty or omitted token generates a random value at startup. Save the value
+    # printed once at startup before restarting. Reload reuses the generated value.
+    token: ""
 
-  # Optional. Every *.yaml file defines one ClientID, unique Token, Proxy and
-  # Forward permission boundaries, and resource limits. Omitted limit fields
-  # use production-safe defaults; explicit values must remain within their
-  # documented program hard limits. File names are operator-facing labels and
-  # do not need to match ClientID. A Token or permission change disconnects only
-  # the corresponding Governed ClientID; the client reconnects and resubmits
-  # its complete desired Proxy and Forward sets.
-  # The http permission separately allows public_schemes and domains for
-  # type=http declarations; listeners and HTTPS certificates remain global.
-  # Relative paths are resolved from the main server configuration directory.
-  # See config/governed/governed-client.yaml for a complete record example.
-  # governed_clients_path: "./governed"
+  # Optional directories. Each *.yaml record binds one unique client_id and token.
+  # Use permissions for Governed grants and configuration for Managed declarations.
+  # Managed restrictions can only narrow the global Forward rules. See the examples
+  # in ./governed and ./managed. Client records reload together with the main file.
+  # governed_clients_dir: ./governed
+  # managed_clients_dir: ./managed
 
-  # Optional. Every *.yaml file defines one ClientID, unique Token, optional
-  # Forward permission boundary, revision, and complete server-owned Proxy and
-  # Forward configuration. A client may have at most 128 managed proxies across
-  # TCP, UDP, and HTTP. Across all Managed files, TCP ports, UDP ports, and HTTP
-  # domains must each be globally unique.
-  # A Token change disconnects only the corresponding Managed ClientID;
-  # client configuration-only changes retain online rollout.
-  # Managed type=http entries explicitly select public_schemes. Every selected
-  # listener must be enabled globally; HTTPS certificates are configured above,
-  # while each managed local target still speaks HTTP.
-  # Relative paths are resolved from the main server configuration directory.
-  # See config/managed/managed-client.yaml for a complete record example.
-  # managed_clients_path: "./managed"
-
-# Optional. Public proxy listener settings.
 proxies:
-  # Optional. IP used by public TCP and UDP proxy listeners.
-  # Defaults to 0.0.0.0. Must be a canonical IP address, not a hostname.
+  # Public TCP and UDP proxy bind IP. Use a canonical IP, without a port or hostname.
   bind_ip: 0.0.0.0
 
-  # Optional server-owned TCP/UDP mirror groups. Only Governed and Managed
-  # ClientIDs may participate. Every online member receives the same visitor
-  # input, while only primary_client_id may reply. Missing Primary leaves the
-  # group receive-only; no replacement is elected. A member that becomes active
-  # joins current and future traffic immediately, without replay or TCP message
-  # boundaries; its local service must tolerate incomplete streams. Every
-  # Governed member's matching TCP or UDP permission must cover every public
-  # port in its group. The permission may be broader, but it cannot be a subset;
-  # mirror membership never grants or expands a client's Proxy permission.
-  # Every Managed member must configure exactly one Proxy with the matching type
-  # and public port for every public port in its group.
+  # Mirror groups reload online. Only the primary can reply. If absent, no member replies.
+  # All online members receive new visitor input, without history or TCP message boundaries.
+  # The primary must be listed. Governed grants must cover every group port. Each Managed
+  # member must declare one matching proxy for every port. Shared clients cannot join.
   # mirror:
   #   governed:
   #     - name: telemetry
   #       type: tcp
   #       public:
-  #         port_ranges:
-  #           - start: 2233
-  #             end: 2233
-  #           - start: 2240
-  #             end: 2249
+  #         ports:
+  #           - 2233
+  #           - "2240-2249"
   #       primary_client_id: governed-primary
   #       client_ids:
   #         - governed-primary
@@ -117,300 +59,158 @@ proxies:
   #     - name: discovery
   #       type: udp
   #       public:
-  #         port_ranges:
-  #           - start: 5353
-  #             end: 5353
+  #         ports:
+  #           - 5353
   #       primary_client_id: managed-primary
   #       client_ids:
   #         - managed-primary
   #         - managed-mirror
 
-  # Optional. HTTP proxy safety limits, capacity limits, and business timeouts.
-  # These values are shared by public HTTP and TLS-terminated HTTPS requests.
-  # Defaults apply even when both public listeners are empty. Changing an
-  # effective value currently requires restarting portwayd.
-  http:
-    # Optional. Public HTTP host:port listener. Empty disables HTTP; :80 is
-    # valid. It must not duplicate the transport, HTTPS, or operations listener.
-    listen_address: ""
-    # Optional. Defaults to 10s; explicit 0s disables the header deadline.
-    # Maximum non-zero value: 60s. TLS handshakes have an independent 10s limit.
-    read_header_timeout: 10s
+  # Public listeners are independent and disabled by default. Use host:port or :port.
+  # HTTPS terminates TLS here. It requires a certificate covering every listed SNI name.
+  # Exact matches take priority over single-label wildcards. Unknown SNI is rejected.
+  # Certificate sets reload atomically on active HTTPS. QUIC uses separate files.
+  # Listener, timeout and capacity changes require a restart.
+  # http:
+  #   listeners:
+  #     http:
+  #       listen_address: ":80"
+  #     https:
+  #       listen_address: ":443"
+  #       certificates:
+  #         - domains:
+  #             - app.example.com
+  #             - "*.apps.example.com"
+  #           cert_file: ./certs/app.crt
+  #           key_file: ./certs/app.key
+  # Shared HTTP and HTTPS timeouts. Zero disables a deadline except for graceful shutdown.
+  # Maximums are 60s for headers, 2m for shutdown, 24h for Upgrade and 10m otherwise.
+  # Public idle applies to visitor keep-alive. Backend idle only affects unused pooled connections.
+  #   timeouts:
+  #     read_header_timeout: 10s
+  #     request_body_timeout: 0s
+  #     public_idle_timeout: 60s
+  #     backend_idle_timeout: 90s
+  #     response_header_timeout: 0s
+  #     upgrade_idle_timeout: 0s
+  #     graceful_shutdown_timeout: 30s
+  # Limits below show defaults. Omitted sub-limits follow a lower parent. Explicit values
+  # cannot exceed it. Only request body size accepts zero (unlimited). Headers apply in
+  # both directions. Backend connections include active and idle links. HTTP/2 is per domain.
+  #   limits:
+  #     max_header_bytes: 65536                         # ≤ 1048576
+  #     max_request_body_bytes: 0                       # ≤ 1073741824
+  #     max_concurrent_requests: 4096                  # ≤ 16384
+  #     max_concurrent_requests_per_client: 512        # ≤ 2048
+  #     max_concurrent_requests_per_domain: 256        # ≤ 1024
+  #     max_backend_connections: 1024                  # ≤ 4096
+  #     max_idle_connections_per_domain: 32            # ≤ 128
+  #     max_upgrade_connections: 1024                  # ≤ 4096
+  #     max_upgrade_connections_per_client: 128        # ≤ 512
+  #     max_upgrade_connections_per_domain: 64         # ≤ 256
+  #     max_concurrent_http2_streams_per_domain: 128   # ≤ 256
 
-    # Optional. Maximum duration for receiving a complete request body.
-    # Defaults to 0s, which disables the Portway deadline. Maximum: 10m.
-    request_body_timeout: 0s
+  # UDP proxy defaults. Changes require a restart. All limits must be positive. The platform
+  # also limits datagram size. Per-proxy hard limits are 256, 64 and 1000 respectively.
+  # Omitted sub-limits follow a lower total. A full queue drops the newest datagram.
+  # udp:
+  #   association_idle_timeout: 60s      # 5s..10m
+  #   link_write_timeout: 3s             # 100ms..30s
+  #   max_datagram_bytes: 8192           # 1..65507
+  #   associations:
+  #     max_total: 4096                  # ≤ 4096
+  #     max_per_client: 512              # ≤ 512
+  #     max_per_proxy: 256
+  #     max_per_source_ip: 128           # ≤ 1024, shared across UDP proxies on this server
+  #   pending_associations:
+  #     max_total: 1024                  # ≤ 1024
+  #     max_per_client: 128              # ≤ 128
+  #     max_per_proxy: 64
+  #   new_associations_per_second:
+  #     max_total: 1000                  # ≤ 10000
+  #     max_per_client: 200              # ≤ 2000
+  #     max_per_proxy: 100
+  #   queue:
+  #     max_datagrams_per_association: 32  # ≤ 256
+  #     max_bytes_per_association: 262144  # 65507..4194304
+  #     max_bytes: 67108864                # 65507..536870912
 
-    # Optional. Public HTTP/HTTPS keep-alive idle timeout. Defaults to 60s;
-    # explicit 0s disables this deadline. Maximum: 10m.
-    public_idle_timeout: 60s
+# Forward is disabled by default. To enable it, allow only the intended destinations.
+# Each rule matches a single canonical CIDR, protocol and port. Use /32 or /128 for one IP.
+# CIDRs cannot overlap. All client grants, restrictions and targets must fit the global rules.
+# Disabled with no rules advertises no Forward capability. Retaining rules while disabled
+# keeps authorized bindings dormant. Reload closes affected links and can resume listeners.
+# forwards:
+#   enabled: true
+#   rules:
+#     - cidr: 10.20.1.15/32
+#       tcp:
+#         - 5432
+#     - cidr: 10.30.0.53/32
+#       udp:
+#         - 53
+# Forward UDP limits reload independently and apply per Forward, with the same defaults
+# and ceilings as UDP proxies. The client enforces source IP and queue limits.
+#   udp:
+#     association_idle_timeout: 60s      # 5s..10m
+#     link_write_timeout: 3s             # 100ms..30s
+#     max_datagram_bytes: 8192           # 1..65507
+#     associations:
+#       max_total: 4096                  # ≤ 4096
+#       max_per_client: 512              # ≤ 512
+#       max_per_forward: 256
+#       max_per_source_ip: 128           # ≤ 1024, shared across UDP forwards on each client
+#     pending_associations:
+#       max_total: 1024                  # ≤ 1024
+#       max_per_client: 128              # ≤ 128
+#       max_per_forward: 64
+#     new_associations_per_second:
+#       max_total: 1000                  # ≤ 10000
+#       max_per_client: 200              # ≤ 2000
+#       max_per_forward: 100
+#     queue:
+#       max_datagrams_per_association: 32  # ≤ 256
+#       max_bytes_per_association: 262144  # 65507..4194304
+#       max_bytes: 67108864                # 65507..536870912
 
-    # Optional. Maximum graceful HTTP shutdown period. Defaults to 30s.
-    # Valid range: greater than 0s and at most 2m.
-    graceful_shutdown_timeout: 30s
+# Managed-only IPv4 network, disabled by default. Use a canonical private CIDR with usable
+# host IPs. Enable at least one inbound port. Only listed inbound TCP/UDP ports are allowed.
+# Each node must match a Managed record. Choose tun for virtual IP delivery or loopback
+# to relay to the same port on 127.0.0.1. Changing delivery_mode requires a restart.
+# Use 1..8 packet channels per session. The example uses the default network and server IP.
+# virtual_network:
+#   enabled: true
+#   delivery_mode: tun
+#   cidr: 172.20.0.0/16
+#   server_ip: 172.20.0.1
+#   packet_channels: 4
+#   server_ports:
+#     tcp:
+#       - 22
+#       - "8000-8099"
+#     udp:
+#       - 53
+#   nodes:
+#     - client_id: managed-client
+#       ip: 172.20.0.2
+#       ports:
+#         tcp:
+#           - 8080
+#         udp:
+#           - "9000-9010"
 
-    # Optional. Defaults to 0s. Zero means no Portway idle timeout.
-    # Maximum non-zero value: 10m.
-    idle_connection_timeout: 0s
+# Optional deny list, one IPv4/IPv6 address or CIDR per line. The file must exist at startup.
+# By default the HTTP and HTTPS filter uses the socket peer before TLS. A header requires
+# the deny list and an HTTP or HTTPS listener. This replaces peer filtering on both listeners
+# and runs after TLS termination. Only use behind a trusted proxy that replaces untrusted
+# values and cannot be bypassed. Missing, invalid, denied or overlong chains close the
+# connection. At most 32 IPs across all header lines and comma-separated values.
+# security:
+#   ip_deny_file: ./ip_block.txt
+#   http_source_ip_header: ""
 
-    # Optional. Defaults to 0s. Zero allows streaming responses without a
-    # Portway response-header deadline. Maximum non-zero value: 10m.
-    response_header_timeout: 0s
-
-    # Optional. Full-duplex inactivity timeout after an HTTP Upgrade. Successful
-    # reads or writes refresh it. Defaults to 0s; maximum non-zero value: 24h.
-    upgrade_idle_timeout: 0s
-
-    # Optional. Maximum request body size. Defaults to 0, which is unlimited.
-    # Hard maximum when enabled: 1073741824 bytes (1 GiB).
-    max_request_body_bytes: 0
-
-    # Optional capacity settings. Defaults are shown below. Every effective value
-    # must be greater than zero and no greater than its documented hard maximum.
-    # Per-client and per-domain values must not exceed their global value.
-
-    # Hard maximum: 1048576 bytes.
-    max_header_bytes: 65536
-
-    # Hard maximum: 16384.
-    max_concurrent_requests: 4096
-
-    # Hard maximum: 2048.
-    max_concurrent_requests_per_client: 512
-
-    # Hard maximum: 1024.
-    max_concurrent_requests_per_domain: 256
-
-    # Global cap across all active and idle backend Links. Hard maximum: 4096.
-    max_idle_connections: 1024
-
-    # Per-domain idle pool cap. Hard maximum: 128.
-    max_idle_connections_per_domain: 32
-
-    # Hard maximum: 4096.
-    max_upgrade_connections: 1024
-
-    # Hard maximum: 512.
-    max_upgrade_connections_per_client: 128
-
-    # Hard maximum: 256.
-    max_upgrade_connections_per_domain: 64
-
-    # Hard maximum: 256.
-    max_concurrent_http2_streams: 128
-
-  # Optional. Public HTTPS SNI certificate set. At least one entry is required
-  # when proxies.https.listen_address is configured. Exact names take precedence
-  # over single-label wildcards. Every declared name must be covered by the
-  # certificate SAN. Missing or unknown SNI is rejected. File contents, paths,
-  # and the complete list are hot-reloadable as one atomic snapshot; invalid
-  # updates keep the previous snapshot active. QUIC certificates are independent.
-  https:
-    # Optional. Public HTTPS host:port listener. Empty disables HTTPS; :443 is
-    # valid. It must not duplicate the transport, HTTP, or operations listener.
-    listen_address: ""
-    certificates:
-      - domains:
-          - app.example.com
-          - "*.apps.example.com"
-        cert_file: /path/to/app-example-com.crt
-        # Keep private keys readable only by Portway.
-        key_file: /path/to/app-example-com.key
-
-      - domains:
-          - service.example.net
-        cert_file: /path/to/service-example-net.crt
-        key_file: /path/to/service-example-net.key
-
-  # Optional. UDP association, queue, rate, and memory safety limits.
-  # Defaults shown below apply even when no UDP proxy is registered.
-  # Every effective value must remain within its compiled hard boundary.
-  udp:
-    # Optional. Association inactivity period. Defaults to 60s.
-    # Valid range: 5s to 10m.
-    association_idle_timeout: 60s
-
-    # Optional. Maximum blocked Data Link frame write. Defaults to 3s.
-    # Valid range: 100ms to 30s. A timeout closes only that association.
-    link_write_timeout: 3s
-
-    # Optional. Maximum UDP payload. Defaults to 8192 bytes; protocol hard maximum: 65507.
-    # Startup rejects values above a detected platform UDP Socket limit.
-    max_datagram_size: 8192
-
-    # Optional association capacity. Hard maxima: 4096, 512, 256, 1024.
-    max_associations: 4096
-    max_associations_per_client: 512
-    max_associations_per_proxy: 256
-    max_associations_per_source_ip: 64
-
-    # Optional pending association capacity. Hard maxima: 1024, 128, 64.
-    max_pending_associations: 1024
-    max_pending_associations_per_client: 128
-    max_pending_associations_per_proxy: 64
-
-    # Optional new-association rates per second. Hard maxima: 10000, 2000, 1000.
-    max_new_associations_per_second: 1000
-    max_new_associations_per_second_per_client: 200
-    max_new_associations_per_second_per_proxy: 100
-
-    # Optional bounded queue limits. Hard maxima: 256 datagrams, 4 MiB per
-    # association, and 512 MiB globally. Queue saturation drops the newest
-    # datagram and never blocks the public UDP socket read loop.
-    max_queued_datagrams_per_association: 32
-    max_queued_bytes_per_association: 262144
-    max_queued_bytes: 67108864
-
-# Forward is disabled by default. When enabled, rules are mandatory and form a
-# server-wide allowlist that Shared, Governed, and Managed clients cannot bypass.
-# Every IP rule binds that CIDR to its own TCP and/or UDP port ranges; an IP and
-# port must match the same rule. CIDRs in one rule set must not overlap or
-# contain one another. Exact IPv4/IPv6 targets use /32 and /128. Target hostnames
-# are not supported. All forwards fields and client Forward permissions are
-# hot-reloadable as one candidate snapshot. A successful reload automatically
-# closes affected Forward connections; invalid candidates preserve the previous
-# snapshot. Existing Proxy connections are not affected by unrelated changes.
-# Disabling the global switch leaves Governed permissions and Managed desired
-# configurations intact but dormant. Online clients close only their Forward
-# listeners and links, remain connected, and automatically restore authorized
-# Forward listeners from the latest rules when the switch is enabled again.
-forwards:
-  # Optional. Defaults to false. Rules may be retained while disabled so the
-  # feature can be enabled later by hot reload without redesigning the policy.
-  # Client-specific Forward rules and configurations may also remain present.
-  enabled: false
-  # Optional server-controlled UDP Forward lifecycle and capacity limits.
-  # These limits are hot-reloaded and sent to authenticated clients with each
-  # UDP Forward Binding. Defaults and hard maxima match proxies.udp.
-  udp:
-    association_idle_timeout: 60s
-    link_write_timeout: 3s
-    max_datagram_size: 8192
-    max_associations: 4096
-    max_associations_per_client: 512
-    max_associations_per_proxy: 256
-    max_associations_per_source_ip: 64
-    max_pending_associations: 1024
-    max_pending_associations_per_client: 128
-    max_pending_associations_per_proxy: 64
-    max_new_associations_per_second: 1000
-    max_new_associations_per_second_per_client: 200
-    max_new_associations_per_second_per_proxy: 100
-    max_queued_datagrams_per_association: 32
-    max_queued_bytes_per_association: 262144
-    max_queued_bytes: 67108864
-  # Required and non-empty whenever the forwards section is configured.
-  rules:
-    - ip_range: 10.0.0.0/8
-      tcp:
-        # Inclusive ranges in 1-65535; sorted and non-overlapping.
-        port_ranges:
-          - start: 22
-            end: 22
-          - start: 5432
-            end: 5432
-      udp:
-        port_ranges:
-          - start: 53
-            end: 53
-    - ip_range: 192.168.10.0/24
-      tcp:
-        port_ranges:
-          - start: 8000
-            end: 8999
-
-# Optional. Managed-only IPv4 virtual network. Defaults to disabled. Linux and
-# macOS hosts create the owned logical interface portway0 on first activation.
-# VNet does not change or share Proxy and Forward bindings.
-virtual_network:
-  # Optional. Enables VNet assignment and Packet Channels. Defaults to false.
-  enabled: false
-
-  # Optional. Inbound delivery mode. "tun" delivers TCP/UDP to applications
-  # listening on the virtual IP or a wildcard address. "loopback" terminates
-  # authorized TCP/UDP in Portway's userspace stack and connects to 127.0.0.1
-  # on the same port. Defaults to "tun"; changes require a server restart.
-  network_mode: tun
-
-  # Optional. Private canonical IPv4 CIDR owned by this VNet.
-  # Defaults to 172.20.0.0/16. Network and broadcast addresses cannot be
-  # assigned to nodes.
-  cidr: 172.20.0.0/16
-
-  # Optional. Stable virtual address assigned to portwayd.
-  # Defaults to 172.20.0.1 and must be a usable address inside cidr.
-  server_ip: 172.20.0.1
-
-  # Optional. Number of full-duplex packet data channels per active client.
-  # Defaults to 4; allowed range: 1 to 8. With TCP transport these are separate
-  # encrypted connections. With QUIC transport these are separate Streams on
-  # the authenticated QUIC Connection. A stable five-tuple hash keeps each
-  # inner TCP/UDP flow on one channel.
-  packet_channels: 4
-
-  # Optional. TCP/UDP ports that other VNet nodes may access on portwayd.
-  # Omitted protocols expose no ports. Ranges are inclusive, must be sorted,
-  # and cannot overlap.
-  # server_ports:
-  #   tcp:
-  #     port_ranges:
-  #       - start: 22
-  #         end: 22
-  #       - start: 8000
-  #         end: 8099
-  #   udp:
-  #     port_ranges:
-  #       - start: 53
-  #         end: 53
-
-  # Optional. Stable address and inbound port policy for each VNet client.
-  # Every client_id must identify an entry loaded from managed_clients_path;
-  # Shared and Governed clients cannot join. ClientIDs and IPs must be unique.
-  # nodes:
-  #   - client_id: managed-a
-  #     ip: 172.20.0.2
-  #     ports:
-  #       tcp:
-  #         port_ranges:
-  #           - start: 8080
-  #             end: 8080
-  #       udp:
-  #         port_ranges:
-  #           - start: 9000
-  #             end: 9010
-  #   - client_id: managed-b
-  #     ip: 172.20.0.3
-  #     ports:
-  #       tcp:
-  #         port_ranges:
-  #           - start: 3306
-  #             end: 3306
-
-# Optional. Server-wide source IP security controls.
-security:
-  # Optional. IPv4/IPv6 deny-list file. Defaults to empty, which disables
-  # source IP filtering. Relative paths are resolved from the main server
-  # configuration file's directory. The file must exist and be valid at startup.
-  # Each non-comment line may contain one IP address or CIDR prefix.
-  # ip_deny_file: "./ip_block.txt"
-
-  # Optional. Trusted HTTP-layer source IP header for both HTTP and HTTPS.
-  # Defaults to empty, which filters the TCP socket peer address; HTTPS socket
-  # filtering occurs before the TLS handshake. When configured, both HTTP and
-  # TLS-terminated HTTPS use this header instead of the socket peer address;
-  # HTTPS header filtering occurs after TLS decryption. This mode requires
-  # ip_deny_file and at least one HTTP or HTTPS listener. The trusted upstream
-  # must remove client-supplied values and write the verified source IP chain.
-  # Multiple lines and comma-separated IPv4/IPv6 addresses are supported. A
-  # denied, missing, empty, or partially invalid chain closes the connection.
-  # Never enable this when clients can bypass the trusted upstream proxy.
-  http_client_ip_header: ""
-
-# Optional. Local operations HTTP host:port listener for /healthz, /readyz, and
-# /metrics.
-# Defaults to empty, which disables it. Bind this to loopback or a protected
-# management network; the endpoints do not implement application authentication.
-# The address must not duplicate any transport, HTTP, or HTTPS listener.
-# Changing this value requires restarting portwayd.
-operations:
-  listen_address: ""
+# Optional HTTP endpoints /healthz, /readyz and /metrics. No application authentication.
+# Bind to loopback or an isolated management network. Avoid conflicts with other listeners.
+# Security and operations settings require a restart.
+# operations:
+#   listen_address: 127.0.0.1:9090

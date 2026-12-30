@@ -5,11 +5,12 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
 type upgradeResponseWriter struct {
-	informationalResponseWriter
+	*httptest.ResponseRecorder
 	connection net.Conn
 }
 
@@ -21,11 +22,12 @@ func TestResponseStatusTracksSuccessfulHijack(t *testing.T) {
 	local, remote := net.Pipe()
 	defer local.Close()
 	defer remote.Close()
-	writer := &statusResponseWriter{ResponseWriter: &upgradeResponseWriter{connection: local}}
+	writer := &statusResponseWriter{ResponseWriter: &upgradeResponseWriter{httptest.NewRecorder(), local}, requestContext: t.Context()}
 	connection, _, err := http.NewResponseController(writer).Hijack()
 	if err != nil || connection != local || writer.statusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("successful Upgrade status = %d, error = %v", writer.statusCode, err)
 	}
+	defer writer.stopUpgradeClose()
 	unsupported := &statusResponseWriter{ResponseWriter: &informationalResponseWriter{}}
 	if _, _, err := unsupported.Hijack(); !errors.Is(err, http.ErrNotSupported) || unsupported.statusCode != 0 {
 		t.Fatalf("unsupported hijack status = %d, error = %v", unsupported.statusCode, err)

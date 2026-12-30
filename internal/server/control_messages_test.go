@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/control"
 	forwardregistry "github.com/acexy/portway/internal/forward/registry"
+	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/link"
 	"github.com/acexy/portway/internal/logging"
 	"github.com/acexy/portway/internal/protocol"
@@ -20,139 +22,124 @@ import (
 	"github.com/acexy/portway/internal/session"
 )
 
-func TestServeControlMessagesAcceptsGracefulClose(t *testing.T) {
-	t.Parallel()
-
-	clientConnection, serverConnection := net.Pipe()
-	defer clientConnection.Close()
-	defer serverConnection.Close()
-
-	type serverResult struct {
-		gracefullyClosed bool
-		err              error
+func TestVNetStatusRejectsInvalidDiagnosticsBeforeActivation(t *testing.T) {
+	service := &Service{vnetRuntime: &serverVNetRuntime{}}
+	session := &controlSession{logger: logging.New("test"), capabilities: []protocol.Capability{protocol.CapabilityVNetIPv4}}
+	for _, payload := range []string{
+		`{"state":"unknown","pool_generation":1,"config_generation":1}`,
+		`{"state":"active","config_generation":1}`,
+		`{"state":"active","pool_generation":1,"config_generation":1,"code":"invalid\ncode"}`,
+		`{"state":"active","pool_generation":1,"config_generation":1,"code":"` + strings.Repeat("a", 65) + `"}`,
+	} {
+		if err := service.handleVNetMessage(session, protocol.Envelope{Type: protocol.MessageVNetStatus, Payload: []byte(payload)}); err == nil {
+			t.Error("accepted invalid VNet status")
+		}
 	}
-	results := make(chan serverResult, 1)
-	service := &Service{clientRegistry: session.NewRegistry()}
-	if _, _, _, err := service.clientRegistry.Register("client-one", "", "session-one", serverConnection, time.Now()); err != nil {
+}
+
+func TestForwardNotificationsRequireForwardCapability(t *testing.T) {
+	service := &Service{}
+	session := &controlSession{capabilities: []protocol.Capability{protocol.CapabilityTCP}}
+	for _, kind := range []protocol.MessageType{protocol.MessageCancelForwardLink, protocol.MessageForwardLinkFailed} {
+		envelope := protocol.Envelope{Type: kind, Payload: []byte(`{"link_id":"link"}`)}
+		if err := service.handleLinkMessage(session, envelope); err == nil || !strings.Contains(err.Error(), "capability") {
+			t.Fatalf("%s: expected capability rejection, got %v", kind, err)
+		}
+	}
+}
+
+func TestCloseSessionRejectsInvalidReasonBeforeRemoval(t *testing.T) {
+	for _, payload := range []string{`{"session_id":"current"}`, `{"session_id":"current","reason":"unknown"}`} {
+		service := &Service{clientRegistry: session.NewRegistry()}
+		if _, _, _, err := service.clientRegistry.Register("client", "", "current", nil, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if !service.clientRegistry.Activate("client", "current", time.Now()) {
+			t.Fatal("failed to activate test session")
+		}
+		current := &controlSession{clientID: "client", sessionID: "current", logger: logging.New("test"), writer: control.NewWriter(io.Discard)}
+		closed, err := service.handleCloseSession(current, protocol.Envelope{Type: protocol.MessageCloseSession, Payload: []byte(payload)})
+		if closed || err == nil || !service.clientRegistry.Active("client", "current") {
+			t.Errorf("invalid reason removed session: %s", payload)
+		}
+	}
+}
+
+type controlResult struct {
+	closed bool
+	err    error
+}
+
+func serveTestControl(t *testing.T, service *Service, needsConfiguration bool, capabilities ...protocol.Capability) (net.Conn, <-chan controlResult) {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() { client.Close() })
+	if err := client.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	writer := control.NewWriter(serverConnection)
+	if _, _, _, err := service.clientRegistry.Register("client", "", "current", server, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	current := &controlSession{
+		clientID: "client", sessionID: "current", logger: logging.New("test"), writer: control.NewWriter(server),
+		capabilities:   append([]protocol.Capability{protocol.CapabilityJSONControl}, capabilities...),
+		authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client"},
+	}
+	done := make(chan controlResult, 1)
 	go func() {
-		gracefullyClosed, err := service.serveControlMessages(serverConnection, &controlSession{
-			clientID: "client-one", sessionID: "session-one", logger: logging.New("test").WithFields(map[string]any{
-				"client_id":  "client-one",
-				"session_id": "session-one",
-			}),
-			writer: writer, capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-		}, false, nil)
-		results <- serverResult{gracefullyClosed: gracefullyClosed, err: err}
+		defer server.Close()
+		closed, err := service.serveControlMessages(server, current, needsConfiguration, nil)
+		done <- controlResult{closed, err}
 	}()
+	return client, done
+}
 
-	if err := protocol.WriteControl(
-		clientConnection,
-		protocol.MessageCloseSession,
-		protocol.CloseSession{
-			SessionID: "session-one",
-			Reason:    protocol.CloseReasonClientShutdown,
-		},
-	); err != nil {
-		t.Fatalf("write close session: %v", err)
+func TestServeControlMessagesAcceptsGracefulClose(t *testing.T) {
+	service := &Service{clientRegistry: session.NewRegistry()}
+	client, done := serveTestControl(t, service, false, protocol.CapabilityTCP)
+	request := protocol.CloseSession{SessionID: "current", Reason: protocol.CloseReasonClientShutdown}
+	if err := protocol.WriteControl(client, protocol.MessageCloseSession, request); err != nil {
+		t.Fatal(err)
 	}
-
-	envelope, err := protocol.ReadControl(clientConnection)
-	if err != nil {
-		t.Fatalf("read close acknowledgment: %v", err)
+	envelope, err := protocol.ReadControl(client)
+	if err != nil || envelope.Type != protocol.MessageCloseAck {
+		t.Fatalf("close acknowledgment: type=%s err=%v", envelope.Type, err)
 	}
-	if envelope.Type != protocol.MessageCloseAck {
-		t.Fatalf("unexpected response type: %s", envelope.Type)
+	var ack protocol.CloseAck
+	if err := protocol.DecodePayload(envelope, &ack); err != nil || ack.SessionID != "current" {
+		t.Fatalf("close acknowledgment: session=%q err=%v", ack.SessionID, err)
 	}
-	var acknowledgment protocol.CloseAck
-	if err := protocol.DecodePayload(envelope, &acknowledgment); err != nil {
-		t.Fatalf("decode close acknowledgment: %v", err)
-	}
-	if acknowledgment.SessionID != "session-one" {
-		t.Fatalf("unexpected acknowledged session ID %q", acknowledgment.SessionID)
-	}
-
-	// The acknowledgment must already permit a fresh registration.
-	if _, created, _, err := service.clientRegistry.Register("client-one", "", "session-two", serverConnection, time.Now()); err != nil || !created {
+	if _, created, _, err := service.clientRegistry.Register("client", "", "next", nil, time.Now()); err != nil || !created {
 		t.Fatalf("client ID still reserved after close acknowledgment: %v", err)
 	}
-
-	result := <-results
-	if result.err != nil || !result.gracefullyClosed {
-		t.Fatalf(
-			"graceful close failed: closed=%t error=%v",
-			result.gracefullyClosed,
-			result.err,
-		)
+	if result := <-done; result.err != nil || !result.closed {
+		t.Fatalf("graceful close failed: %+v", result)
 	}
 }
 
 func TestServeControlMessagesRequiresInitialConfigurationSynchronization(t *testing.T) {
-	t.Parallel()
-
-	clientConnection, serverConnection := net.Pipe()
-	defer clientConnection.Close()
-	defer serverConnection.Close()
-
-	results := make(chan error, 1)
-	service := &Service{}
-	go func() {
-		_, err := service.serveControlMessages(serverConnection, &controlSession{
-			clientID: "client-one", sessionID: "session-one", logger: logging.New("test"),
-			writer: control.NewWriter(serverConnection), capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-		}, true, nil)
-		results <- err
-	}()
-
-	if err := protocol.WriteControl(
-		clientConnection,
-		protocol.MessagePing,
-		protocol.Heartbeat{Sequence: 1},
-	); err != nil {
+	client, done := serveTestControl(t, &Service{clientRegistry: session.NewRegistry()}, true, protocol.CapabilityTCP)
+	if err := protocol.WriteControl(client, protocol.MessagePing, protocol.Heartbeat{Sequence: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-results; err == nil ||
-		!strings.Contains(err.Error(), "expected initial sync_configuration") {
+	if err := (<-done).err; err == nil || !strings.Contains(err.Error(), "expected initial sync_configuration") {
 		t.Fatalf("unexpected initial message error: %v", err)
 	}
 }
 
 func TestServeControlMessagesRejectsTCPMessageWithoutCapability(t *testing.T) {
-	t.Parallel()
-
-	clientConnection, serverConnection := net.Pipe()
-	defer clientConnection.Close()
-	defer serverConnection.Close()
-
-	results := make(chan error, 1)
-	service := &Service{}
-	go func() {
-		_, err := service.serveControlMessages(serverConnection, &controlSession{
-			clientID: "client-one", sessionID: "session-one", logger: logging.New("test"),
-			writer: control.NewWriter(serverConnection), capabilities: []protocol.Capability{protocol.CapabilityJSONControl}, authentication: authentication.Context{Mode: authentication.ModeShared, ClientID: "client-one"},
-		}, true, nil)
-		results <- err
-	}()
-
-	if err := protocol.WriteControlWithRequestID(
-		clientConnection,
-		protocol.MessageSyncConfiguration,
-		"request-one",
-		protocol.SyncConfiguration{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				{Name: "web", Type: protocol.ProxyTypeTCP, RemotePort: 8080},
-			},
-			Forwards: []protocol.ForwardDeclaration{},
-		},
-	); err != nil {
-		t.Fatalf("write proxy synchronization: %v", err)
+	client, done := serveTestControl(t, &Service{clientRegistry: session.NewRegistry()}, true)
+	request := protocol.SyncConfiguration{
+		Revision: 1,
+		Proxies:  []protocol.ProxyDeclaration{{Name: "web", Type: protocol.ProxyTypeTCP, RemotePort: 8080}},
+		Forwards: []protocol.ForwardDeclaration{},
 	}
-	envelope, err := protocol.ReadControl(clientConnection)
-	if err != nil {
+	if err := protocol.WriteControlWithRequestID(client, protocol.MessageSyncConfiguration, "request-one", request); err != nil {
 		t.Fatal(err)
+	}
+	envelope, err := protocol.ReadControl(client)
+	if err != nil || envelope.Type != protocol.MessageSyncConfigurationResult || envelope.RequestID != "request-one" {
+		t.Fatalf("configuration response: type=%s request=%q err=%v", envelope.Type, envelope.RequestID, err)
 	}
 	var rejection protocol.SyncConfigurationResult
 	if err := protocol.DecodePayload(envelope, &rejection); err != nil {
@@ -162,9 +149,7 @@ func TestServeControlMessagesRejectsTCPMessageWithoutCapability(t *testing.T) {
 		rejection.Error.Code != protocol.ConfigurationErrorProxyTypeNotAllowed {
 		t.Fatalf("unexpected capability rejection: %+v", rejection)
 	}
-
-	err = <-results
-	if !errors.Is(err, errProxyRegistrationRejected) {
+	if err := (<-done).err; !errors.Is(err, errConfigurationRejected) {
 		t.Fatalf("unexpected capability validation error: %v", err)
 	}
 }
@@ -174,7 +159,8 @@ func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
 	service := NewService(logger, config.DefaultServer())
 	service.linkBroker = link.NewBroker(t.Context())
 	defer service.linkBroker.Close()
-	service.forwardRegistry = forwardregistry.New(service.linkBroker, nil, config.DefaultUDPConfig, nil)
+	allow := func(authentication.Context, protocol.ForwardDeclaration) (bool, bool) { return true, true }
+	service.forwardRegistry = forwardregistry.New(service.linkBroker, allow, config.DefaultUDPConfig, service.clientRegistry.Active)
 	defer service.forwardRegistry.Close()
 	service.proxyRegistry = proxyregistry.New(t.Context(), logger, "127.0.0.1", service.linkBroker, false, config.HTTPConfig{})
 	defer service.proxyRegistry.Close()
@@ -196,7 +182,7 @@ func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
 	go func() {
 		_, err := service.serveControlMessages(server, &controlSession{
 			clientID: "client", sessionID: "session", logger: logger, writer: writer,
-			capabilities: []protocol.Capability{protocol.CapabilityTCP}, authentication: auth,
+			capabilities: []protocol.Capability{protocol.CapabilityTCP, protocol.CapabilityTCPForward}, authentication: auth,
 		}, true, func() { activations.Add(1) })
 		done <- err
 	}()
@@ -212,7 +198,10 @@ func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
 	address := reserveTCPAddress(t)
 	request := protocol.SyncConfiguration{Revision: 1, Proxies: []protocol.ProxyDeclaration{{
 		Name: "echo", Type: protocol.ProxyTypeTCP, RemotePort: uint16(address.Port),
-	}}, Forwards: []protocol.ForwardDeclaration{}}
+	}}, Forwards: []protocol.ForwardDeclaration{{
+		Name: "db", Type: protocol.ForwardTypeTCP, TargetIP: "127.0.0.1", TargetPort: 5432,
+	}}}
+	var applied protocol.SyncConfigurationResult
 	exchange := func(id string, request protocol.SyncConfiguration, status protocol.ConfigurationSyncStatus) {
 		t.Helper()
 		if err := protocol.WriteControlWithRequestID(client, protocol.MessageSyncConfiguration, id, request); err != nil {
@@ -225,6 +214,15 @@ func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
 		var result protocol.SyncConfigurationResult
 		if err := protocol.DecodePayload(frame, &result); err != nil || result.Status != status {
 			t.Fatalf("result = %+v, err = %v", result, err)
+		}
+		if status == protocol.ConfigurationSyncStatusApplied {
+			if len(result.Proxies) != 1 || len(result.Forwards) != 1 || result.Forwards[0].BindingID == "" {
+				t.Fatal("missing applied binding")
+			}
+			if applied.Revision != 0 && !reflect.DeepEqual(result, applied) {
+				t.Fatal("replay changed the applied configuration result")
+			}
+			applied = result
 		}
 		if status == protocol.ConfigurationSyncStatusRejected && (result.Error == nil || result.Error.Code != "invalid_request" || result.Error.Retryable) {
 			t.Fatalf("unexpected rejection: %+v", result.Error)
@@ -263,7 +261,8 @@ func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
 	go func() {
 		defer data.Close()
 		_ = service.linkBroker.Bind(t.Context(), data, protocol.BindLink{
-			ClientID: "client", SessionID: "session", LinkID: offer.LinkID,
+			Direction: protocol.LinkDirectionProxy,
+			ClientID:  "client", SessionID: "session", LinkID: offer.LinkID,
 			Ticket: offer.Ticket, BindingID: offer.BindingID, ProxyType: protocol.ProxyTypeTCP,
 		}, auth)
 	}()
@@ -276,13 +275,31 @@ func TestControlConfigurationReplayKeepsLiveTCPLink(t *testing.T) {
 	changed.Revision++
 	exchange("higher", changed, protocol.ConfigurationSyncStatusRejected)
 	changed = request
+	changed.Forwards = []protocol.ForwardDeclaration{}
+	exchange("without_forward", changed, protocol.ConfigurationSyncStatusRejected)
 	changed.Proxies = []protocol.ProxyDeclaration{}
 	exchange("empty", changed, protocol.ConfigurationSyncStatusRejected)
+	changed = request
+	changed.Proxies = make([]protocol.ProxyDeclaration, limits.HardMaxBindingsPerClient+1)
+	exchange("excess", changed, protocol.ConfigurationSyncStatusRejected)
 	changed.Proxies = []protocol.ProxyDeclaration{{Name: "other", Type: protocol.ProxyTypeTCP, RemotePort: uint16(address.Port)}}
 	exchange("first", changed, protocol.ConfigurationSyncStatusRejected)
 	ping(2)
 	if activations.Load() != 1 {
 		t.Fatalf("activation count = %d", activations.Load())
+	}
+	forward := service.forwardRegistry.Offer("client", "session", protocol.RequestForwardLink{
+		RequestID: "new", Name: "db", Type: protocol.ForwardTypeTCP, BindingID: applied.Forwards[0].BindingID,
+	})
+	if forward.Error != nil {
+		t.Fatalf("original Forward binding lost: %+v", forward.Error)
+	}
+	if err := protocol.WriteControl(client, protocol.MessageCancelForwardLink, protocol.CancelForwardLink{LinkID: forward.LinkID}); err != nil {
+		t.Fatal(err)
+	}
+	ping(3) // A one-way cancellation must not echo a second cancel frame.
+	if service.linkBroker.SnapshotStats().Pending != 0 {
+		t.Fatal("Forward cancellation retained the offer")
 	}
 	if _, err := visitor.Write([]byte("live")); err != nil {
 		t.Fatal(err)

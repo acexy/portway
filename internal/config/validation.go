@@ -61,29 +61,30 @@ func validateServer(configuration ServerConfig) error {
 	listenerAddresses := []struct {
 		field   string
 		address string
+		udp     bool
 	}{
-		{"transport.listen_address", configuration.Transport.ListenAddress},
-		{"proxies.http.listen_address", configuration.Proxies.HTTP.ListenAddress},
-		{"proxies.https.listen_address", configuration.Proxies.HTTPS.ListenAddress},
-		{"operations.listen_address", configuration.Operations.ListenAddress},
+		{"transport.listen_address", configuration.Transport.ListenAddress, configuration.Transport.Type == transport.TypeQUIC},
+		{"proxies.http.listeners.http.listen_address", configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress, false},
+		{"proxies.http.listeners.https.listen_address", configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress, false},
+		{"operations.listen_address", configuration.Operations.ListenAddress, false},
 	}
 	for index, listener := range listenerAddresses {
 		if listener.address == "" {
 			continue
 		}
 		for _, previous := range listenerAddresses[:index] {
-			if previous.address != "" && listener.address == previous.address {
+			if listener.udp == previous.udp && listener.address == previous.address {
 				return fmt.Errorf("%s must differ from %s", listener.field, previous.field)
 			}
 		}
 	}
-	if err := ValidateHTTPSConfig(configuration.Proxies.HTTPS); err != nil {
+	if err := ValidateHTTPSConfig(configuration.Proxies.HTTP.Listeners.HTTPS); err != nil {
 		return err
 	}
-	if configuration.Proxies.HTTPS.ListenAddress != "" &&
-		len(configuration.Proxies.HTTPS.Certificates) == 0 {
+	if configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress != "" &&
+		len(configuration.Proxies.HTTP.Listeners.HTTPS.Certificates) == 0 {
 		return errors.New(
-			"proxies.https.certificates is required when proxies.https.listen_address is configured",
+			"proxies.http.listeners.https.certificates is required when proxies.http.listeners.https.listen_address is configured",
 		)
 	}
 	if err := validateHTTPConfig(configuration.Proxies.HTTP.HTTPConfig); err != nil {
@@ -98,29 +99,29 @@ func validateServer(configuration ServerConfig) error {
 	if err := validateVirtualNetworkConfig(configuration.VirtualNetwork); err != nil {
 		return err
 	}
-	if strings.TrimSpace(configuration.Security.HTTPClientIPHeader) !=
-		configuration.Security.HTTPClientIPHeader {
+	if strings.TrimSpace(configuration.Security.HTTPSourceIPHeader) !=
+		configuration.Security.HTTPSourceIPHeader {
 		return errors.New(
-			"security.http_client_ip_header must not contain surrounding whitespace",
+			"security.http_source_ip_header must not contain surrounding whitespace",
 		)
 	}
-	if configuration.Security.HTTPClientIPHeader != "" {
+	if configuration.Security.HTTPSourceIPHeader != "" {
 		if configuration.Security.IPDenyFile == "" {
 			return errors.New(
-				"security.http_client_ip_header requires security.ip_deny_file",
+				"security.http_source_ip_header requires security.ip_deny_file",
 			)
 		}
 		if !httpHeaderNamePattern.MatchString(
-			configuration.Security.HTTPClientIPHeader,
+			configuration.Security.HTTPSourceIPHeader,
 		) {
 			return errors.New(
-				"security.http_client_ip_header must be a valid HTTP header name",
+				"security.http_source_ip_header must be a valid HTTP header name",
 			)
 		}
-		if configuration.Proxies.HTTP.ListenAddress == "" &&
-			configuration.Proxies.HTTPS.ListenAddress == "" {
+		if configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress == "" &&
+			configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress == "" {
 			return errors.New(
-				"security.http_client_ip_header requires an HTTP or HTTPS listener",
+				"security.http_source_ip_header requires an HTTP or HTTPS listener",
 			)
 		}
 	}
@@ -135,22 +136,19 @@ func validateServer(configuration ServerConfig) error {
 }
 
 func validateClientTransport(configuration ClientTransportConfig) error {
+	if _, _, err := transport.SplitServerAddress(configuration.ServerAddress); err != nil {
+		return fmt.Errorf("transport.server_address: %w", err)
+	}
 	switch configuration.Type {
 	case transport.TypeTCP:
-		if configuration.ServerAddress == "" {
-			return errors.New("transport.server_address is required")
-		}
 		return nil
 	case transport.TypeQUIC:
-		if configuration.ServerAddress == "" {
-			return errors.New("transport.server_address is required")
-		}
 		if configuration.QUIC.ServerName == "" {
 			return errors.New("transport.quic.server_name is required")
 		}
 		return nil
 	default:
-		return fmt.Errorf("transport.type must be tcp or quic, got %q", configuration.Type)
+		return errors.New("transport.type must be tcp or quic")
 	}
 }
 
@@ -173,7 +171,7 @@ func validateServerTransport(configuration ServerTransportConfig) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("transport.type must be tcp or quic, got %q", configuration.Type)
+		return errors.New("transport.type must be tcp or quic")
 	}
 }
 
@@ -182,10 +180,7 @@ func validateLogLevel(logLevel LogLevel) error {
 	case LogLevelTrace, LogLevelDebug, LogLevelInfo, LogLevelWarn, LogLevelError:
 		return nil
 	default:
-		return fmt.Errorf(
-			"log_level must be trace, debug, info, warn, or error, got %q",
-			logLevel,
-		)
+		return errors.New("log_level must be trace, debug, info, warn, or error")
 	}
 }
 
@@ -200,11 +195,14 @@ func validateClientAuthentication(authentication ClientAuthenticationConfig) err
 }
 
 func validateServerAuthentication(authentication ServerAuthenticationConfig) error {
-	if authentication.SharedToken != nil &&
-		*authentication.SharedToken != "" {
-		if err := validateToken(*authentication.SharedToken); err != nil {
-			return fmt.Errorf("authentication.shared_token: %w", err)
-		}
+	if authentication.Shared.Token == "" {
+		return nil
+	}
+	if !authentication.Shared.Enabled {
+		return errors.New("authentication.shared.token requires authentication.shared.enabled")
+	}
+	if err := validateToken(authentication.Shared.Token); err != nil {
+		return fmt.Errorf("authentication.shared.token: %w", err)
 	}
 	return nil
 }
@@ -219,15 +217,10 @@ func validateToken(token string) error {
 	return nil
 }
 
-// ValidateManagedProxies validates a complete server-owned client proxy set.
-func ValidateManagedProxies(proxies []ProxyConfig) error {
-	return validateProxies(proxies, "configuration.proxies")
-}
-
 // ValidateManagedConfiguration applies the same constraints at file load and
 // when a client accepts a server-owned configuration.
 func ValidateManagedConfiguration(configuration ManagedConfiguration) error {
-	if err := ValidateManagedProxies(configuration.Proxies); err != nil {
+	if err := validateProxies(configuration.Proxies, "configuration.proxies"); err != nil {
 		return err
 	}
 	if err := validateForwards(configuration.Forwards, "configuration.forwards"); err != nil {
@@ -241,7 +234,7 @@ func validateConfiguredPublicSchemeAvailability(configuration ServerConfig) erro
 		if client.Permissions.Proxies.HTTP == nil {
 			continue
 		}
-		for _, scheme := range client.Permissions.Proxies.HTTP.PublicSchemes {
+		for _, scheme := range client.Permissions.Proxies.HTTP.Schemes {
 			if err := validatePublicSchemeListener(
 				configuration,
 				scheme,
@@ -277,15 +270,20 @@ func validatePublicSchemeListener(
 ) error {
 	switch scheme {
 	case protocol.HTTPPublicSchemeHTTP:
-		if configuration.Proxies.HTTP.ListenAddress == "" {
+		if configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress == "" {
 			return fmt.Errorf("%s requires the public HTTP listener", owner)
 		}
 	case protocol.HTTPPublicSchemeHTTPS:
-		if configuration.Proxies.HTTPS.ListenAddress == "" {
+		if configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress == "" {
 			return fmt.Errorf("%s requires the public HTTPS listener", owner)
 		}
 	}
 	return nil
+}
+
+type proxyPortKey struct {
+	proxyType protocol.ProxyType
+	port      uint16
 }
 
 func validateProxies(proxies []ProxyConfig, field string) error {
@@ -297,8 +295,7 @@ func validateProxies(proxies []ProxyConfig, field string) error {
 		)
 	}
 	names := make(map[string]struct{}, len(proxies))
-	tcpPorts := make(map[uint16]struct{})
-	udpPorts := make(map[uint16]struct{})
+	ports := make(map[proxyPortKey]struct{})
 	httpDomains := make(map[string]struct{})
 	for index, proxy := range proxies {
 		if err := ValidateResourceName(proxy.Name); err != nil {
@@ -309,32 +306,16 @@ func validateProxies(proxies []ProxyConfig, field string) error {
 		}
 		names[proxy.Name] = struct{}{}
 		switch proxy.Type {
-		case protocol.ProxyTypeTCP:
+		case protocol.ProxyTypeTCP, protocol.ProxyTypeUDP:
 			if proxy.Public.Port == 0 || proxy.Public.Domain != "" ||
 				len(proxy.Public.Schemes) != 0 {
 				return fmt.Errorf("%s[%d] has invalid %s fields", field, index, proxy.Type)
 			}
-			if _, duplicate := tcpPorts[proxy.Public.Port]; duplicate {
-				return fmt.Errorf(
-					"%s[%d].public.port is duplicated for tcp",
-					field,
-					index,
-				)
+			key := proxyPortKey{proxyType: proxy.Type, port: proxy.Public.Port}
+			if _, duplicate := ports[key]; duplicate {
+				return fmt.Errorf("%s[%d].public.port is duplicated for %s", field, index, proxy.Type)
 			}
-			tcpPorts[proxy.Public.Port] = struct{}{}
-		case protocol.ProxyTypeUDP:
-			if proxy.Public.Port == 0 || proxy.Public.Domain != "" ||
-				len(proxy.Public.Schemes) != 0 {
-				return fmt.Errorf("%s[%d] has invalid %s fields", field, index, proxy.Type)
-			}
-			if _, duplicate := udpPorts[proxy.Public.Port]; duplicate {
-				return fmt.Errorf(
-					"%s[%d].public.port is duplicated for udp",
-					field,
-					index,
-				)
-			}
-			udpPorts[proxy.Public.Port] = struct{}{}
+			ports[key] = struct{}{}
 		case protocol.ProxyTypeHTTP:
 			if proxy.Public.Port != 0 {
 				return fmt.Errorf("%s[%d].public.port is not allowed for http", field, index)
@@ -348,11 +329,8 @@ func validateProxies(proxies []ProxyConfig, field string) error {
 				}
 				proxies[index].Public.Schemes = proxy.Public.Schemes
 			}
-			if err := validateHTTPPublicSchemes(
-				proxy.Public.Schemes,
-				fmt.Sprintf("%s[%d].public.schemes", field, index),
-			); err != nil {
-				return err
+			if err := protocol.ValidateHTTPPublicSchemes(proxy.Public.Schemes); err != nil {
+				return fmt.Errorf("%s[%d].public.schemes: %w", field, index, err)
 			}
 			if _, duplicate := httpDomains[proxy.Public.Domain]; duplicate {
 				return fmt.Errorf(
@@ -373,28 +351,6 @@ func validateProxies(proxies []ProxyConfig, field string) error {
 		if proxy.Local.Port == 0 {
 			return fmt.Errorf("%s[%d].local.port must be between 1 and 65535", field, index)
 		}
-	}
-	return nil
-}
-
-func validateHTTPPublicSchemes(
-	schemes []protocol.HTTPPublicScheme,
-	field string,
-) error {
-	if len(schemes) == 0 {
-		return fmt.Errorf("%s must not be empty for http", field)
-	}
-	seen := make(map[protocol.HTTPPublicScheme]struct{}, len(schemes))
-	for index, scheme := range schemes {
-		switch scheme {
-		case protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS:
-		default:
-			return fmt.Errorf("%s[%d] must be http or https", field, index)
-		}
-		if _, duplicate := seen[scheme]; duplicate {
-			return fmt.Errorf("%s contains duplicate scheme %q", field, scheme)
-		}
-		seen[scheme] = struct{}{}
 	}
 	return nil
 }

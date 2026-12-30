@@ -19,32 +19,25 @@ func TestGeneratedConfigurationsAreValidAndRefuseOverwrite(t *testing.T) {
 	}{
 		{
 			name: "minimal client", target: TargetClient, file: "client.yaml",
-			load: func(path string) error { _, err := config.LoadClient(path, false); return err },
+			load: func(path string) error { _, err := config.LoadClient(path); return err },
 		},
 		{
 			name: "full client", target: TargetClient, full: true, file: "client.yaml",
-			load: func(path string) error { _, err := config.LoadClient(path, false); return err },
+			load: func(path string) error { _, err := config.LoadClient(path); return err },
 		},
 		{
 			name: "minimal server", target: TargetServer, file: "server.yaml",
-			load: func(path string) error { _, err := config.LoadServer(path, false); return err },
+			load: func(path string) error { _, err := config.LoadServer(path); return err },
 		},
 		{
 			name: "full server", target: TargetServer, full: true, file: "server.yaml",
-			load: func(path string) error { _, err := config.LoadServer(path, false); return err },
+			load: func(path string) error { _, err := config.LoadServer(path); return err },
 		},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			workingDirectory := t.TempDir()
-			previousDirectory, err := os.Getwd()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Chdir(workingDirectory); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chdir(previousDirectory) })
+			t.Chdir(workingDirectory)
 
 			path, err := Generate(testCase.target, testCase.full)
 			if err != nil {

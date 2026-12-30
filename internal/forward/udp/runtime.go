@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -20,7 +19,7 @@ import (
 // Association owns queued datagrams for one local visitor address.
 type Association struct {
 	Context  context.Context
-	Packets  <-chan []byte
+	Packets  <-chan proxyudp.QueuedDatagram
 	write    func(context.Context, []byte) error
 	release  func(int)
 	touch    func()
@@ -49,9 +48,10 @@ func (association *Association) Activate() {
 type associationRuntime struct {
 	association  Association
 	cancel       context.CancelFunc
-	queue        chan []byte
-	lease        *proxyudp.AssociationLease
-	lastActivity atomic.Int64
+	queue        *proxyudp.DatagramQueue
+	activity     sync.Mutex
+	lastActivity time.Time
+	expired      bool
 }
 
 // Endpoint owns one client-side UDP socket and its visitor associations.
@@ -60,8 +60,6 @@ type Endpoint struct {
 	cancel        context.CancelFunc
 	packet        *net.UDPConn
 	responses     *proxyudp.ResponseWriter
-	maxDatagram   int
-	queueSize     int
 	configuration config.UDPConfig
 	clientID      string
 	forwardName   string
@@ -70,6 +68,7 @@ type Endpoint struct {
 	associations  map[netip.AddrPort]*associationRuntime
 	waitGroup     sync.WaitGroup
 	closed        bool
+	sweeping      bool
 }
 
 // Listen prepares one UDP Forward endpoint.
@@ -87,24 +86,31 @@ func Listen(
 		cancel()
 		return nil, err
 	}
-	endpoint := &Endpoint{
-		responses: proxyudp.NewResponseWriter(packet.(*net.UDPConn)),
-		context:   endpointContext, cancel: cancel, packet: packet.(*net.UDPConn), maxDatagram: configuration.MaxDatagramSize,
-		queueSize:     configuration.MaxQueuedDatagramsPerAssociation,
-		configuration: configuration, clientID: clientID, forwardName: forwardName,
-		limiter:      limiter,
-		associations: make(map[netip.AddrPort]*associationRuntime),
-	}
-	endpoint.waitGroup.Go(endpoint.sweep)
-	return endpoint, nil
+	socket := packet.(*net.UDPConn)
+	return &Endpoint{
+		context:       endpointContext,
+		cancel:        cancel,
+		packet:        socket,
+		responses:     proxyudp.NewResponseWriter(socket),
+		configuration: configuration,
+		clientID:      clientID,
+		forwardName:   forwardName,
+		limiter:       limiter,
+		associations:  make(map[netip.AddrPort]*associationRuntime),
+	}, nil
 }
 
 // Serve routes local datagrams into source-address associations.
 func (endpoint *Endpoint) Serve(handler func(*Association)) error {
 	var delay netretry.Backoff
-	buffer := make([]byte, endpoint.maxDatagram+1)
+	maxDatagram := endpoint.configuration.MaxDatagramSize
+	buffer := make([]byte, maxDatagram+1)
 	for {
 		length, address, err := endpoint.packet.ReadFromUDPAddrPort(buffer)
+		if length > maxDatagram {
+			delay = 0
+			continue
+		}
 		if err != nil {
 			if netretry.Temporary(err) && delay.Wait(endpoint.context) {
 				continue
@@ -112,68 +118,67 @@ func (endpoint *Endpoint) Serve(handler func(*Association)) error {
 			return err
 		}
 		delay = 0
-		if length > endpoint.maxDatagram {
-			continue
-		}
-		association, ok := endpoint.association(address, handler)
-		if !ok {
+		if !endpoint.deliver(address, buffer[:length], handler) {
 			return net.ErrClosed
-		}
-		if association == nil {
-			continue
-		}
-		// The endpoint is the only queue producer; consumers can only free slots.
-		if len(association.queue) == cap(association.queue) || !association.lease.ReserveQueue(length) {
-			continue
-		}
-		payload := append([]byte(nil), buffer[:length]...)
-		select {
-		case association.queue <- payload:
-			association.lastActivity.Store(time.Now().UnixNano())
-		default:
-			association.lease.ReleaseQueue(len(payload))
 		}
 	}
 }
 
-func (endpoint *Endpoint) association(
-	address netip.AddrPort,
-	handler func(*Association),
-) (*associationRuntime, bool) {
+// Existing associations serialize enqueue with expiry under their own lock.
+// A cancelled handler retains its lease until it returns, but not its address.
+func (endpoint *Endpoint) deliver(address netip.AddrPort, payload []byte, handler func(*Association)) bool {
 	key := address
 	endpoint.mutex.Lock()
-	defer endpoint.mutex.Unlock()
-	if endpoint.closed {
-		return nil, false
-	}
 	if current := endpoint.associations[key]; current != nil {
-		return current, true
+		endpoint.mutex.Unlock()
+		if current.enqueue(payload) != packetExpired {
+			return true
+		}
+		endpoint.mutex.Lock()
+		if replacement := endpoint.associations[key]; replacement != nil && replacement != current {
+			endpoint.mutex.Unlock()
+			replacement.enqueue(payload)
+			return true
+		}
+	}
+	defer endpoint.mutex.Unlock()
+	if endpoint.closed || endpoint.context.Err() != nil {
+		return false
 	}
 	lease, allowed := endpoint.limiter.Acquire(
 		endpoint.clientID, endpoint.forwardName, address.Addr(), time.Now(),
 	)
 	if !allowed {
-		return nil, true
+		return true
 	}
 	ctx, cancel := context.WithCancel(endpoint.context)
-	queue := make(chan []byte, endpoint.queueSize)
-	current := &associationRuntime{cancel: cancel, queue: queue, lease: lease}
-	current.lastActivity.Store(time.Now().UnixNano())
+	queue := proxyudp.NewDatagramQueue(endpoint.configuration.MaxQueuedDatagramsPerAssociation, lease)
+	current := &associationRuntime{cancel: cancel, queue: queue}
 	current.association = Association{
 		Context: ctx,
-		Packets: queue,
+		Packets: queue.Packets(),
 		write: func(writeContext context.Context, payload []byte) error {
 			return endpoint.responses.Write(writeContext, payload, address, endpoint.configuration.LinkWriteTimeout)
 		},
 		release:  lease.ReleaseQueue,
 		activate: lease.Activate,
-		touch: func() {
-			current.lastActivity.Store(time.Now().UnixNano())
-		},
+		touch:    current.touch,
+	}
+	if current.enqueue(payload) != packetAccepted {
+		cancel()
+		lease.Close()
+		return true
 	}
 	endpoint.associations[key] = current
+	if !endpoint.sweeping {
+		endpoint.sweeping = true
+		endpoint.waitGroup.Go(endpoint.sweep)
+	}
 	endpoint.waitGroup.Go(func() {
 		handler(&current.association)
+		current.activity.Lock()
+		current.expired = true
+		current.activity.Unlock()
 		endpoint.mutex.Lock()
 		if endpoint.associations[key] == current {
 			delete(endpoint.associations, key)
@@ -182,7 +187,47 @@ func (endpoint *Endpoint) association(
 		cancel()
 		lease.Close()
 	})
-	return current, true
+	return true
+}
+
+type packetAdmission uint8
+
+const (
+	packetAccepted packetAdmission = iota
+	packetDropped
+	packetExpired
+)
+
+func (current *associationRuntime) enqueue(payload []byte) packetAdmission {
+	current.activity.Lock()
+	defer current.activity.Unlock()
+	if current.expired || current.association.Context.Err() != nil {
+		return packetExpired
+	}
+	if !current.queue.Enqueue(payload) {
+		return packetDropped
+	}
+	current.lastActivity = time.Now()
+	return packetAccepted
+}
+
+func (current *associationRuntime) touch() {
+	current.activity.Lock()
+	if !current.expired {
+		current.lastActivity = time.Now()
+	}
+	current.activity.Unlock()
+}
+
+func (current *associationRuntime) closeIfIdle(cutoff time.Time) {
+	current.activity.Lock()
+	if current.expired || current.lastActivity.After(cutoff) {
+		current.activity.Unlock()
+		return
+	}
+	current.expired = true
+	current.activity.Unlock()
+	current.cancel()
 }
 
 func (endpoint *Endpoint) sweep() {
@@ -190,6 +235,7 @@ func (endpoint *Endpoint) sweep() {
 	if interval > time.Second {
 		interval = time.Second
 	}
+	var candidates []*associationRuntime
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -197,14 +243,22 @@ func (endpoint *Endpoint) sweep() {
 		case <-endpoint.context.Done():
 			return
 		case now := <-ticker.C:
-			cutoff := now.Add(-endpoint.configuration.AssociationIdleTimeout).UnixNano()
+			cutoff := now.Add(-endpoint.configuration.AssociationIdleTimeout)
 			endpoint.mutex.Lock()
+			if len(endpoint.associations) == 0 {
+				endpoint.sweeping = false
+				endpoint.mutex.Unlock()
+				return
+			}
 			for _, association := range endpoint.associations {
-				if association.lastActivity.Load() <= cutoff {
-					association.cancel()
-				}
+				candidates = append(candidates, association)
 			}
 			endpoint.mutex.Unlock()
+			for _, current := range candidates {
+				current.closeIfIdle(cutoff)
+			}
+			clear(candidates)
+			candidates = candidates[:0]
 		}
 	}
 }
@@ -218,9 +272,6 @@ func (endpoint *Endpoint) Close() error {
 	}
 	endpoint.closed = true
 	endpoint.cancel()
-	for _, association := range endpoint.associations {
-		association.cancel()
-	}
 	endpoint.mutex.Unlock()
 	err := endpoint.packet.Close()
 	endpoint.waitGroup.Wait()
@@ -236,7 +287,7 @@ func (endpoint *Endpoint) Addr() net.Addr {
 func ForwardClient(
 	ctx context.Context,
 	stream net.Conn,
-	packets <-chan []byte,
+	packets <-chan proxyudp.QueuedDatagram,
 	releaseQueue func(int),
 	writeResponse func(context.Context, []byte) error,
 	maxDatagram int,
@@ -248,9 +299,9 @@ func ForwardClient(
 	defer stopStream()
 	results := make(chan error, 2)
 	go func() {
-		buffer := make([]byte, maxDatagram)
+		reader := proxyudp.NewDatagramReader(stream, maxDatagram)
 		for {
-			payload, err := proxyudp.ReadDatagramInto(stream, buffer, maxDatagram)
+			payload, err := reader.Read()
 			if err == nil {
 				err = writeResponse(forwardContext, payload)
 			}
@@ -261,20 +312,19 @@ func ForwardClient(
 		}
 	}()
 	go func() {
-		writer := proxyudp.NewDatagramWriter(stream, maxDatagram)
 		for {
 			select {
-			case payload, open := <-packets:
+			case packet, open := <-packets:
 				if !open {
 					results <- io.EOF
 					return
 				}
-				releaseQueue(len(payload))
+				releaseQueue(len(packet.Payload()))
 				if err := stream.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
 					results <- err
 					return
 				}
-				if err := writer.Write(payload); err != nil {
+				if err := packet.Write(stream, maxDatagram); err != nil {
 					results <- err
 					return
 				}
@@ -294,20 +344,23 @@ func ForwardClient(
 // TargetHandlerFactory connects an authenticated stream to one UDP target.
 func TargetHandlerFactory(
 	address string,
-	maxDatagram int,
-	writeTimeout time.Duration,
+	dialTimeout time.Duration,
+	configuration config.UDPConfig,
 	authorize func() bool,
 ) link.StreamHandlerFactory {
 	return func(ctx context.Context) (link.StreamHandler, func(), error) {
 		if !authorize() {
 			return nil, nil, errors.New("Forward target is no longer allowed")
 		}
-		target, err := (&net.Dialer{}).DialContext(ctx, "udp", address)
+		dialContext, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		target, err := (&net.Dialer{}).DialContext(dialContext, "udp", address)
 		if err != nil {
 			return nil, nil, err
 		}
 		return func(ctx context.Context, _ string, stream net.Conn) error {
-			return proxyudp.Forward(ctx, stream, target, maxDatagram, writeTimeout)
+			return proxyudp.ForwardWithIdleTimeout(ctx, stream, target, configuration.MaxDatagramSize,
+				configuration.LinkWriteTimeout, configuration.AssociationIdleTimeout)
 		}, func() { target.Close() }, nil
 	}
 }

@@ -33,11 +33,11 @@ const (
 	reconnectPhaseRecovery     reconnectPhase = "session_recovery"
 )
 
-var errManagedLocalProxies = errors.New(
+var errManagedLocalDeclarations = errors.New(
 	"managed clients cannot configure local proxies or forwards",
 )
 
-var errClientDeclaredProxiesRequired = errors.New(
+var errLocalDeclarationsRequired = errors.New(
 	"shared and governed clients require at least one local proxy or forward",
 )
 

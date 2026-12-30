@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
@@ -20,11 +21,11 @@ import (
 func newPublicHTTPServer(ctx context.Context, configuration config.HTTPConfig, handler http.Handler) *http.Server {
 	return &http.Server{
 		Handler:           handler,
-		ReadHeaderTimeout: configuration.ReadHeaderTimeout,
-		IdleTimeout:       configuration.PublicIdleTimeout,
-		MaxHeaderBytes:    configuration.MaxHeaderBytes,
+		ReadHeaderTimeout: configuration.Timeouts.ReadHeaderTimeout,
+		IdleTimeout:       configuration.Timeouts.PublicIdleTimeout,
+		MaxHeaderBytes:    configuration.Limits.MaxHeaderBytes,
 		ConnContext:       ipfilter.HTTPConnectionContext,
-		BaseContext:       publicHTTPBaseContext(ctx),
+		BaseContext:       httpBaseContext(ctx),
 	}
 }
 
@@ -37,27 +38,42 @@ func (s *Service) serveHTTP(server *http.Server, listener net.Listener, listener
 	}
 }
 
-func shutdownHTTP(server *http.Server, timeout time.Duration) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	_ = server.Shutdown(ctx)
+type httpShutdown struct {
+	server  *http.Server
+	timeout time.Duration
+}
+
+// Start all drains together so slow handlers cannot extend another listener's budget.
+func (s *Service) shutdownHTTP(servers []httpShutdown) {
+	start := time.Now()
+	var drains sync.WaitGroup
+	for _, target := range servers {
+		drains.Go(func() {
+			ctx, cancel := context.WithDeadline(context.Background(), start.Add(target.timeout))
+			defer cancel()
+			if err := target.server.Shutdown(ctx); err != nil {
+				s.logger.Warn("forcing HTTP server shutdown", errors.Join(err, target.server.Close()))
+			}
+		})
+	}
+	drains.Wait()
 }
 
 func (s *Service) listenPublicHTTP(
 	ctx context.Context, configuration config.ServerConfig, sourceFilter *ipfilter.Filter,
-	admission *publicHTTPAdmission, scheme protocol.HTTPPublicScheme,
+	admission *httpAdmission, scheme protocol.HTTPPublicScheme,
 ) (*http.Server, net.Listener, error) {
 	secure := scheme == protocol.HTTPPublicSchemeHTTPS
-	address := configuration.Proxies.HTTP.ListenAddress
+	address := configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress
 	if secure {
-		address = configuration.Proxies.HTTPS.ListenAddress
+		address = configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress
 	}
 	if address == "" {
 		return nil, nil, nil
 	}
 	var tlsConfig *tls.Config
 	if secure {
-		certificates, err := newHTTPSCertificateManager(s.logger.WithComponent("https_certificate"), configuration.Proxies.HTTPS)
+		certificates, err := newHTTPSCertificateManager(s.logger.WithComponent("https_certificate"), configuration.Proxies.HTTP.Listeners.HTTPS)
 		if err != nil {
 			return nil, nil, fmt.Errorf("initialize HTTPS certificate: %w", err)
 		}
@@ -72,7 +88,7 @@ func (s *Service) listenPublicHTTP(
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen for %s proxy requests on %q: %w", strings.ToUpper(name), address, err)
 	}
-	header := configuration.Security.HTTPClientIPHeader
+	header := configuration.Security.HTTPSourceIPHeader
 	if header == "" {
 		listener = ipfilter.WrapListenerFor(listener, sourceFilter, name+"_socket")
 	}

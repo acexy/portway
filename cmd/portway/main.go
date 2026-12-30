@@ -145,7 +145,7 @@ func runClientCommand(
 
 	log := logging.New("client")
 
-	configuration, err := config.LoadClient(configPath, false)
+	configuration, err := config.LoadClient(configPath)
 	if err != nil {
 		log.Error("failed to load client configuration", err)
 		return 1

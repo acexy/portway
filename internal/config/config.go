@@ -6,7 +6,6 @@ import (
 
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/transport"
-	"gopkg.in/yaml.v3"
 )
 
 // LogLevel selects the minimum severity emitted by the process logger.
@@ -48,36 +47,29 @@ type ClientAuthenticationConfig struct {
 	Token string `yaml:"token"`
 }
 
-// ServerAuthenticationConfig configures server authentication sources.
+// SharedAuthenticationConfig enables a single shared identity only by explicit opt-in.
+type SharedAuthenticationConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Token   string `yaml:"token,omitempty"`
+}
+
+// ServerAuthenticationConfig configures independent authentication sources.
 type ServerAuthenticationConfig struct {
-	// SharedToken enables the shared authentication entry.
-	SharedToken *string `yaml:"shared_token"`
-	// GovernedClientsPath contains per-client Token and permission files.
-	GovernedClientsPath string `yaml:"governed_clients_path"`
-	// ManagedClientsPath contains per-client Token and locked configuration files.
-	ManagedClientsPath string `yaml:"managed_clients_path"`
+	Shared             SharedAuthenticationConfig `yaml:"shared"`
+	GovernedClientsDir string                     `yaml:"governed_clients_dir"`
+	ManagedClientsDir  string                     `yaml:"managed_clients_dir"`
 }
 
 // PortRange is one inclusive TCP or UDP port range.
 type PortRange struct {
-	Start uint16 `yaml:"start"`
-	End   uint16 `yaml:"end"`
-}
-
-// ProxyPermission configures public port ranges for one proxy type.
-type ProxyPermission struct {
-	PortRanges []PortRange `yaml:"port_ranges"`
-}
-
-// ForwardPortPermission configures target port ranges for one protocol.
-type ForwardPortPermission struct {
-	PortRanges []PortRange `yaml:"port_ranges"`
+	Start uint16
+	End   uint16
 }
 
 // VNetPortPermissions defines the TCP and UDP ports exposed by one VNet node.
 type VNetPortPermissions struct {
-	TCP ForwardPortPermission `yaml:"tcp"`
-	UDP ForwardPortPermission `yaml:"udp"`
+	TCP PortList `yaml:"tcp,omitempty"`
+	UDP PortList `yaml:"udp,omitempty"`
 }
 
 // VNetNodeConfig assigns one managed client a stable virtual address.
@@ -90,12 +82,12 @@ type VNetNodeConfig struct {
 // VirtualNetworkConfig configures the managed-only IPv4 virtual network.
 type VirtualNetworkConfig struct {
 	Enabled        bool                `yaml:"enabled"`
-	NetworkMode    VNetNetworkMode     `yaml:"network_mode"`
+	NetworkMode    VNetNetworkMode     `yaml:"delivery_mode"`
 	CIDR           string              `yaml:"cidr"`
 	ServerIP       string              `yaml:"server_ip"`
 	PacketChannels int                 `yaml:"packet_channels"`
 	ServerPorts    VNetPortPermissions `yaml:"server_ports"`
-	Nodes          []VNetNodeConfig    `yaml:"nodes"`
+	Nodes          []VNetNodeConfig    `yaml:"nodes,omitempty"`
 }
 
 // VNetNetworkMode selects how inbound traffic reaches services on a VNet node.
@@ -108,9 +100,9 @@ const (
 
 // ForwardIPRule binds one target network to its permitted protocol ports.
 type ForwardIPRule struct {
-	IPRange string                `yaml:"ip_range"`
-	TCP     ForwardPortPermission `yaml:"tcp"`
-	UDP     ForwardPortPermission `yaml:"udp"`
+	CIDR string   `yaml:"cidr"`
+	TCP  PortList `yaml:"tcp,omitempty"`
+	UDP  PortList `yaml:"udp,omitempty"`
 }
 
 // ForwardRules narrows the server-wide Forward target allowlist.
@@ -120,31 +112,31 @@ type ForwardRules struct {
 
 // HTTPPermission configures authorized exact or single-label wildcard domains.
 type HTTPPermission struct {
-	PublicSchemes []protocol.HTTPPublicScheme `yaml:"public_schemes"`
-	Domains       []string                    `yaml:"domains"`
+	Schemes []protocol.HTTPPublicScheme `yaml:"schemes"`
+	Domains []string                    `yaml:"domains"`
 }
 
 // ProxyPermissionLimits configures per-client Proxy resource ceilings.
 type ProxyPermissionLimits struct {
-	MaxTotal       int `yaml:"max_total"`
-	MaxTCP         int `yaml:"max_tcp"`
-	MaxUDP         int `yaml:"max_udp"`
-	MaxHTTP        int `yaml:"max_http"`
-	MaxActiveLinks int `yaml:"max_active_links"`
+	MaxTotal int `yaml:"max_total"`
+	MaxTCP   int `yaml:"max_tcp"`
+	MaxUDP   int `yaml:"max_udp"`
+	MaxHTTP  int `yaml:"max_http"`
+	MaxLinks int `yaml:"max_links"`
 }
 
 // ForwardPermissionLimits configures per-client Forward resource ceilings.
 type ForwardPermissionLimits struct {
-	MaxTotal       int `yaml:"max_total"`
-	MaxTCP         int `yaml:"max_tcp"`
-	MaxUDP         int `yaml:"max_udp"`
-	MaxActiveLinks int `yaml:"max_active_links"`
+	MaxTotal int `yaml:"max_total"`
+	MaxTCP   int `yaml:"max_tcp"`
+	MaxUDP   int `yaml:"max_udp"`
+	MaxLinks int `yaml:"max_links"`
 }
 
 // GovernedProxyPermissions restricts client-declared public Proxies.
 type GovernedProxyPermissions struct {
-	TCP    *ProxyPermission      `yaml:"tcp"`
-	UDP    *ProxyPermission      `yaml:"udp"`
+	TCP    PortList              `yaml:"tcp,omitempty"`
+	UDP    PortList              `yaml:"udp,omitempty"`
 	HTTP   *HTTPPermission       `yaml:"http"`
 	Limits ProxyPermissionLimits `yaml:"limits"`
 }
@@ -161,8 +153,8 @@ type GovernedPermissions struct {
 	Forwards GovernedForwardPermissions `yaml:"forwards"`
 }
 
-// ManagedPermissions optionally narrows server-owned Forward targets.
-type ManagedPermissions struct {
+// ManagedRestrictions optionally narrows server-owned Forward targets.
+type ManagedRestrictions struct {
 	Forwards ForwardRules `yaml:"forwards"`
 }
 
@@ -182,7 +174,7 @@ type ManagedConfiguration struct {
 // ManagedClientConfig defines one independently authenticated managed client.
 type ManagedClientConfig struct {
 	Authentication ClientAuthenticationConfig `yaml:"authentication"`
-	Permissions    ManagedPermissions         `yaml:"permissions"`
+	Restrictions   ManagedRestrictions        `yaml:"restrictions"`
 	Configuration  ManagedConfiguration       `yaml:"configuration"`
 }
 
@@ -260,21 +252,30 @@ type HTTPSCertificateConfig struct {
 // HTTPSConfig configures the public HTTPS SNI certificate set.
 type HTTPSConfig struct {
 	ListenAddress string                   `yaml:"listen_address"`
-	Certificates  []HTTPSCertificateConfig `yaml:"certificates"`
+	Certificates  []HTTPSCertificateConfig `yaml:"certificates,omitempty"`
 }
 
-// HTTPProxyConfig configures the public HTTP listener and shared HTTP runtime.
-// Its runtime limits also apply to TLS-terminated HTTPS traffic.
-type HTTPProxyConfig struct {
+// HTTPListeners selects the public entry points independently of shared policy.
+type HTTPListeners struct {
+	HTTP  HTTPListenerConfig `yaml:"http"`
+	HTTPS HTTPSConfig        `yaml:"https"`
+}
+
+// HTTPListenerConfig configures the plain HTTP listener.
+type HTTPListenerConfig struct {
 	ListenAddress string `yaml:"listen_address"`
-	HTTPConfig    `yaml:",inline"`
+}
+
+// HTTPProxyConfig owns both listeners and their shared request policy.
+type HTTPProxyConfig struct {
+	Listeners  HTTPListeners `yaml:"listeners"`
+	HTTPConfig `yaml:",inline"`
 }
 
 // ServerProxyConfig groups every server-owned public Proxy runtime setting.
 type ServerProxyConfig struct {
 	BindIP string            `yaml:"bind_ip"`
 	HTTP   HTTPProxyConfig   `yaml:"http"`
-	HTTPS  HTTPSConfig       `yaml:"https"`
 	UDP    UDPConfig         `yaml:"udp"`
 	Mirror ProxyMirrorConfig `yaml:"mirror"`
 }
@@ -290,7 +291,7 @@ type ProxyMirrorGroupConfig struct {
 
 // ProxyMirrorPublicConfig defines the public ports shared by one mirror group.
 type ProxyMirrorPublicConfig struct {
-	PortRanges []PortRange `yaml:"port_ranges"`
+	PortRanges PortList `yaml:"ports"`
 }
 
 // Ports expands the configured inclusive ranges into concrete listener ports.
@@ -306,14 +307,14 @@ func (configuration ProxyMirrorPublicConfig) Ports() []uint16 {
 
 // ProxyMirrorConfig separates Governed and Managed mirror authorization.
 type ProxyMirrorConfig struct {
-	Governed []ProxyMirrorGroupConfig `yaml:"governed"`
-	Managed  []ProxyMirrorGroupConfig `yaml:"managed"`
+	Governed []ProxyMirrorGroupConfig `yaml:"governed,omitempty"`
+	Managed  []ProxyMirrorGroupConfig `yaml:"managed,omitempty"`
 }
 
 // SecurityConfig configures server-side source filtering.
 type SecurityConfig struct {
 	IPDenyFile         string `yaml:"ip_deny_file"`
-	HTTPClientIPHeader string `yaml:"http_client_ip_header"`
+	HTTPSourceIPHeader string `yaml:"http_source_ip_header"`
 }
 
 // OperationsConfig configures the optional local operations HTTP listener.
@@ -346,20 +347,7 @@ type ServerConfig struct {
 
 // ForwardServerConfig configures the server-wide Forward safety boundary.
 type ForwardServerConfig struct {
-	Enabled    bool            `yaml:"enabled"`
-	Rules      []ForwardIPRule `yaml:"rules"`
-	UDP        UDPConfig       `yaml:"udp"`
-	Configured bool            `yaml:"-"`
-}
-
-// UnmarshalYAML records that the optional forwards section was explicitly configured.
-func (configuration *ForwardServerConfig) UnmarshalYAML(node *yaml.Node) error {
-	type plain ForwardServerConfig
-	decoded := plain(*configuration)
-	if err := node.Decode(&decoded); err != nil {
-		return err
-	}
-	*configuration = ForwardServerConfig(decoded)
-	configuration.Configured = true
-	return nil
+	Enabled bool             `yaml:"enabled"`
+	Rules   []ForwardIPRule  `yaml:"rules,omitempty"`
+	UDP     ForwardUDPConfig `yaml:"udp"`
 }

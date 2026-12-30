@@ -1,6 +1,10 @@
 package protocol
 
-import "time"
+import (
+	"time"
+
+	"github.com/acexy/golang-toolkit/util/coll"
+)
 
 // ForwardType identifies client-listener to server-target data semantics.
 type ForwardType string
@@ -17,12 +21,10 @@ const (
 	ForwardErrorBindingInvalid   ForwardErrorCode = "forward_binding_invalid"
 )
 
-// ForwardError describes a Forward-specific declaration or offer failure.
+// ForwardError rejects a single offer. The offer already identifies the binding.
 type ForwardError struct {
-	Code        ForwardErrorCode `json:"code"`
-	Message     string           `json:"message"`
-	ForwardName string           `json:"forward_name,omitempty"`
-	Retryable   bool             `json:"retryable"`
+	Code    ForwardErrorCode `json:"code"`
+	Message string           `json:"message,omitempty"`
 }
 
 const (
@@ -31,6 +33,22 @@ const (
 	// ForwardTypeUDP identifies a UDP datagram Forward.
 	ForwardTypeUDP ForwardType = "udp"
 )
+
+// Negotiated rejects unknown types even when both transports are supported.
+func (kind ForwardType) Negotiated(capabilities []Capability) bool {
+	switch kind {
+	case ForwardTypeTCP:
+		return coll.SliceContains(capabilities, CapabilityTCPForward)
+	case ForwardTypeUDP:
+		return coll.SliceContains(capabilities, CapabilityUDPForward)
+	}
+	return false
+}
+
+// SupportsForward checks messages that identify a link without repeating its type.
+func SupportsForward(capabilities []Capability) bool {
+	return ForwardTypeTCP.Negotiated(capabilities) || ForwardTypeUDP.Negotiated(capabilities)
+}
 
 // ForwardDeclaration contains the server-visible part of one Forward.
 type ForwardDeclaration struct {
@@ -89,24 +107,23 @@ type ForwardLinkOffer struct {
 	Error           *ForwardError `json:"error,omitempty"`
 }
 
-// CancelForwardLink cancels a client-originated pending Link.
+// CancelForwardLink also covers a binding that raced with cancellation.
 type CancelForwardLink struct {
 	LinkID string `json:"link_id"`
 }
 
-// ForwardLinkFailed reports a client-side setup failure.
-type ForwardLinkFailed struct {
-	LinkID string        `json:"link_id"`
-	Code   LinkErrorCode `json:"code"`
-}
+// ForwardRevocationReason identifies the policy event that disabled a binding.
+type ForwardRevocationReason string
+
+const ForwardPolicyChanged ForwardRevocationReason = "policy_changed"
 
 // ForwardBindingRevoked deactivates one client-side Forward endpoint.
 type ForwardBindingRevoked struct {
-	Name       string      `json:"name"`
-	Type       ForwardType `json:"type"`
-	BindingID  string      `json:"binding_id"`
-	Generation uint64      `json:"generation"`
-	Reason     string      `json:"reason"`
+	Name       string                  `json:"name"`
+	Type       ForwardType             `json:"type"`
+	BindingID  string                  `json:"binding_id"`
+	Generation uint64                  `json:"generation"`
+	Reason     ForwardRevocationReason `json:"reason"`
 }
 
 // ForwardBindingActivated restores one client-side Forward endpoint.

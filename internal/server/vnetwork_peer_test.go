@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet"
 	packetdata "github.com/acexy/portway/internal/vnet/packet"
+	"github.com/acexy/portway/internal/vnet/peer"
 )
 
 type pausedPeerNotice struct {
@@ -47,7 +49,7 @@ func TestVNetReloadPublishesPolicyBeforePeerNotices(t *testing.T) {
 	configuration.Nodes = []config.VNetNodeConfig{
 		{ClientID: "client-a", IP: "172.20.0.2"},
 		{ClientID: "client-b", IP: "172.20.0.3", Ports: config.VNetPortPermissions{
-			TCP: config.ForwardPortPermission{PortRanges: []config.PortRange{{Start: 8080, End: 8080}}},
+			TCP: config.PortList{{Start: 8080, End: 8080}},
 		}},
 	}
 	runtime := newServerVNetRuntime(context.Background(), logging.New("test"), configuration, newBlockingVNetDevice())
@@ -55,6 +57,8 @@ func TestVNetReloadPublishesPolicyBeforePeerNotices(t *testing.T) {
 	notice := &pausedPeerNotice{started: make(chan struct{}), resume: make(chan struct{})}
 	runtime.attach("client-a", "session-a", 1, authentication.Context{}, control.NewWriter(notice), false)
 	runtime.attach("client-b", "session-b", 1, authentication.Context{}, control.NewWriter(discardConnection{}), false)
+	runtime.router.ActivateClient("client-a")
+	runtime.router.ActivateClient("client-b")
 	key, first, second := peerPairKey("client-a", "client-b")
 	runtime.peerPairs[key] = &serverVNetPeerPair{generation: 1, firstID: first, secondID: second, active: true}
 	candidate := configuration
@@ -77,8 +81,68 @@ func TestVNetReloadPublishesPolicyBeforePeerNotices(t *testing.T) {
 	}
 }
 
+func TestPeerRegistrationSurvivesOversizedDatagram(t *testing.T) {
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	sender, err := net.DialUDP("udp4", nil, socket.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	secret := make([]byte, 32)
+	fingerprint := fmt.Sprintf("%064x", 1)
+	registration, err := peer.EncodePeerSignal(peer.PeerSignal{
+		Kind: peer.PeerSignalRegister, ClientID: "client", SessionID: "session", Fingerprint: fingerprint,
+	}, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &serverVNetRuntime{peerConnection: socket, sessions: map[string]serverVNetSession{
+		"client": {sessionID: "session", peerRegistrationSecret: secret},
+	}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		server.readPeerRegistrations(socket)
+	}()
+	for _, payload := range [][]byte{make([]byte, peer.MaximumSignalSize+2), registration} {
+		if _, err := sender.Write(payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case <-done:
+			t.Fatal("oversized registration stopped the coordinator")
+		case <-deadline.C:
+			t.Fatal("valid registration was not processed")
+		case <-poll.C:
+			server.mutex.RLock()
+			registered := server.sessions["client"].peerFingerprint == fingerprint
+			server.mutex.RUnlock()
+			if registered {
+				server.stopPeerCoordinator()
+				select {
+				case <-done:
+					return
+				case <-deadline.C:
+					t.Fatal("closed coordinator kept reading")
+				}
+			}
+		}
+	}
+}
+
 func TestPeerCandidateBudgetAndLiteralAddressValidation(t *testing.T) {
-	invalid := []string{"example.test:7001", "127.0.0.1:7001", "0.0.0.0:7001", "224.0.0.1:7001", "192.168.0.1:0", "[::1]:7001"}
+	invalid := []string{"example.test:7001", "127.0.0.1:7001", "0.0.0.0:7001", "224.0.0.1:7001",
+		"192.168.0.1:0", "[::1]:7001", "169.254.0.1:7001", "255.255.255.255:7001"}
 	if candidates := normalizePeerCandidates(invalid); len(candidates) != 0 {
 		t.Fatalf("invalid host candidates were accepted: %v", candidates)
 	}
@@ -109,7 +173,7 @@ func TestLatePeerMessagesDoNotFailControlSession(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("late ready failed control session: %v", err)
 	}
-	if err := runtime.openPeerFlow("client-a", "current", protocol.VNetPeerFlowOpen{
+	if err := runtime.updatePeerFlow("client-a", "current", protocol.VNetPeerFlow{
 		PeerGeneration: 1, PeerClientID: "client-b",
 	}); err != nil {
 		t.Fatalf("late flow registration failed control session: %v", err)
@@ -154,9 +218,10 @@ func BenchmarkRelayWithoutPeerRegistration(b *testing.B) {
 
 func TestPeerQuotaSurvivesReplacementAndReleasesOnRemoval(t *testing.T) {
 	runtime := &serverVNetRuntime{
-		sessions:   make(map[string]serverVNetSession),
-		peerPairs:  make(map[string]*serverVNetPeerPair),
-		peerCounts: make(map[string]int),
+		peerPolicies: map[string]peerPolicy{"source": {ip: "172.20.0.2"}, "next": {ip: "172.20.0.3"}},
+		sessions:     make(map[string]serverVNetSession),
+		peerPairs:    make(map[string]*serverVNetPeerPair),
+		peerCounts:   make(map[string]int),
 	}
 	registered := serverVNetSession{peerFingerprint: "registered"}
 	runtime.sessions["source"] = registered
@@ -180,8 +245,37 @@ func TestPeerQuotaSurvivesReplacementAndReleasesOnRemoval(t *testing.T) {
 	if !runtime.canOfferPeerLocked("source", "next") || runtime.peerCounts["0"] != 0 {
 		t.Fatal("expired pair retained quota")
 	}
-	runtime.revokeClientPeers("source", "test")
+	runtime.revokePeersLocked("source", "test")
 	if len(runtime.peerCounts) != 0 || len(runtime.peerPairs) != 0 {
 		t.Fatal("revocation retained pair counts")
+	}
+}
+
+func TestPeerFlowMessageFlags(t *testing.T) {
+	service := &Service{vnetRuntime: &serverVNetRuntime{}}
+	session := &controlSession{capabilities: []protocol.Capability{
+		protocol.CapabilityVNetIPv4, protocol.CapabilityVNetP2PQUIC,
+	}}
+	for _, test := range []struct {
+		kind    protocol.MessageType
+		network uint8
+		flags   uint8
+		valid   bool
+	}{
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x02, true},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x03, false},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x06, false},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolTCP, 0x14, false},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolUDP, 0, true},
+		{protocol.MessageVNetPeerFlowOpen, packetdata.ProtocolUDP, 0x02, false},
+		{protocol.MessageVNetPeerFlowClose, packetdata.ProtocolTCP, packetdata.TCPResetFlag, true},
+		{protocol.MessageVNetPeerFlowClose, packetdata.ProtocolTCP, 0x14, false},
+		{protocol.MessageVNetPeerFlowClose, packetdata.ProtocolUDP, packetdata.TCPResetFlag, false},
+	} {
+		payload := fmt.Sprintf(`{"peer_generation":1,"peer_client_id":"other","protocol":%d,"tcp_flags":%d}`, test.network, test.flags)
+		err := service.handleVNetMessage(session, protocol.Envelope{Type: test.kind, Payload: []byte(payload)})
+		if (err == nil) != test.valid {
+			t.Errorf("%s %s: %v", test.kind, payload, err)
+		}
 	}
 }

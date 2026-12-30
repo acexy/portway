@@ -100,14 +100,24 @@ func (manager *forwardManager) applyBindings(results []protocol.ForwardResult) e
 		return errors.New("Forward binding result count does not match local configuration")
 	}
 	seen := make(map[string]bool, len(results))
+	bindingIDs := make(map[string]bool, len(results))
+	var limits *protocol.ForwardUDPConfig
 	for _, result := range results {
 		runtime := manager.runtimes[result.Name]
-		if seen[result.Name] || runtime == nil || runtime.configuration.Type != result.Type || result.BindingID == "" {
+		if seen[result.Name] || runtime == nil || runtime.configuration.Type != result.Type ||
+			protocol.ValidateControlID(result.BindingID) != nil || bindingIDs[result.BindingID] {
 			return errors.New("Forward binding result does not match local configuration")
 		}
 		seen[result.Name] = true
+		bindingIDs[result.BindingID] = true
 		if err := validateForwardUDP(result.Type, result.UDP); err != nil {
 			return err
+		}
+		if result.UDP != nil {
+			if limits != nil && *limits != *result.UDP {
+				return errors.New("inconsistent UDP Forward runtime limits")
+			}
+			limits = result.UDP
 		}
 	}
 	for _, result := range results {
@@ -266,13 +276,14 @@ func (runtime *forwardRuntime) closeListeners() {
 func (manager *forwardManager) revoke(revocation protocol.ForwardBindingRevoked) {
 	manager.mutex.Lock()
 	runtime := manager.runtimes[revocation.Name]
-	matched := runtime != nil && runtime.bindingID == revocation.BindingID
+	matched := runtime != nil && runtime.state != forwardDisabled && runtime.configuration.Type == revocation.Type &&
+		runtime.bindingID == revocation.BindingID
 	var retired forwardRuntime
 	if matched {
 		retired = *runtime
 		runtime.cancel()
 		runtime.state = forwardDisabled
-		runtime.bindingID = ""
+		// Policy can suspend a binding, but only a full publication can replace its ID.
 		runtime.tcp, runtime.udp = nil, nil
 	}
 	manager.mutex.Unlock()
@@ -288,7 +299,8 @@ func (manager *forwardManager) revoke(revocation protocol.ForwardBindingRevoked)
 func (manager *forwardManager) activate(activation protocol.ForwardBindingActivated) error {
 	manager.mutex.Lock()
 	runtime := manager.runtimes[activation.Name]
-	if runtime == nil || runtime.configuration.Type != activation.Type || activation.BindingID == "" {
+	if runtime == nil || runtime.configuration.Type != activation.Type ||
+		activation.BindingID == "" || runtime.bindingID != activation.BindingID {
 		manager.mutex.Unlock()
 		return errors.New("Forward activation does not match local configuration")
 	}
@@ -296,23 +308,21 @@ func (manager *forwardManager) activate(activation protocol.ForwardBindingActiva
 		manager.mutex.Unlock()
 		return err
 	}
-	if runtime.state != forwardDisabled && runtime.bindingID != activation.BindingID {
+	if runtime.state != forwardDisabled {
+		if activation.UDP != nil && runtime.udpConfig != config.ForwardUDPConfigFromProtocol(*activation.UDP) {
+			manager.mutex.Unlock()
+			return errors.New("UDP Forward limits changed without revocation")
+		}
 		manager.mutex.Unlock()
-		return errors.New("Forward activation would replace a live binding")
+		return nil
 	}
 	if activation.Type == protocol.ForwardTypeUDP {
 		manager.applyUDPConfig(runtime, config.ForwardUDPConfigFromProtocol(*activation.UDP))
 	}
-	if runtime.state != forwardDisabled {
-		manager.mutex.Unlock()
-		return nil
-	}
 	runtime.cancel()
 	runtime.context, runtime.cancel = context.WithCancel(manager.context)
-	runtime.bindingID = activation.BindingID
 	if err := manager.prepareRuntime(runtime); err != nil {
 		runtime.cancel()
-		runtime.bindingID = ""
 		manager.mutex.Unlock()
 		return err
 	}
@@ -329,6 +339,9 @@ func (manager *forwardManager) activate(activation protocol.ForwardBindingActiva
 
 func validateForwardUDP(kind protocol.ForwardType, limits *protocol.ForwardUDPConfig) error {
 	if kind != protocol.ForwardTypeUDP {
+		if limits != nil {
+			return errors.New("TCP Forward binding contains UDP limits")
+		}
 		return nil
 	}
 	if limits == nil {
@@ -344,10 +357,12 @@ func (manager *forwardManager) applyUDPConfig(
 	runtime *forwardRuntime,
 	configuration config.UDPConfig,
 ) {
-	if manager.udpLimiter == nil || manager.udpConfig != configuration {
-		manager.udpConfig = configuration
+	if manager.udpLimiter == nil {
 		manager.udpLimiter = proxyudp.NewLimiter(configuration)
+	} else if manager.udpConfig != configuration {
+		manager.udpLimiter.UpdateConfiguration(configuration)
 	}
+	manager.udpConfig = configuration
 	runtime.udpConfig = configuration
 }
 

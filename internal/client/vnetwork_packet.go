@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"os"
 	"time"
@@ -26,14 +27,15 @@ func (manager *clientVNetManager) readDevice(
 				return
 			}
 			current := manager.assignment
+			sessionContext := manager.sessionContext
 			hadChannels := len(manager.channels) != 0
 			userspaceTCP := manager.userspaceTCP
 			manager.device = nil
 			manager.userspaceTCP = nil
 			manager.mutex.Unlock()
-			manager.failPool(current.PoolGeneration, vnetFailureDeviceReadFailed)
+			manager.failPool(sessionContext, current.PoolGeneration, vnetFailureDeviceReadFailed)
 			if !hadChannels && manager.context.Err() == nil {
-				_ = manager.reportAssignmentStatus(current, protocol.VNetStateFailed, string(vnetFailureDeviceReadFailed))
+				_ = manager.reportAssignmentStatus(sessionContext, current, protocol.VNetStateFailed, string(vnetFailureDeviceReadFailed))
 			}
 			_ = device.Close()
 			if userspaceTCP != nil {
@@ -66,14 +68,16 @@ func (manager *clientVNetManager) readDevice(
 }
 
 func (manager *clientVNetManager) readChannel(
+	ctx context.Context,
 	device system.Device,
 	assignment protocol.VNetAssignment,
 	channel transport.Stream,
 ) {
+	reader := vnet.NewPacketReader(channel, assignment.MTU)
 	for {
-		packet, err := vnet.ReadPacket(channel, assignment.MTU)
+		packet, err := reader.Read()
 		if err != nil {
-			manager.failPool(assignment.PoolGeneration, vnetFailureChannelReadFailed)
+			manager.failPool(ctx, assignment.PoolGeneration, vnetFailureChannelReadFailed)
 			return
 		}
 		flow, err := packetdata.ParseIPv4(packet)
@@ -81,24 +85,29 @@ func (manager *clientVNetManager) readChannel(
 			continue
 		}
 		manager.mutex.Lock()
-		if manager.assignment.PoolGeneration != assignment.PoolGeneration || manager.device != device || len(manager.channels) == 0 {
+		if ctx.Err() != nil || manager.assignment.PoolGeneration != assignment.PoolGeneration ||
+			manager.device != device || len(manager.channels) == 0 {
 			manager.mutex.Unlock()
 			return
 		}
 		userspaceTCP := manager.userspaceTCP
 		peerEndpoint := manager.peerEndpoint
 		manager.mutex.Unlock()
-		if peerEndpoint != nil {
-			peerEndpoint.MarkRelay(flow, time.Now())
+		if peerEndpoint != nil && !peerEndpoint.MarkRelay(flow, time.Now()) {
+			continue
 		}
 		if userspaceTCP != nil && userspaceTCP.Handle(packet) {
 			continue
 		}
 		manager.deviceWrite.Lock()
+		if ctx.Err() != nil {
+			manager.deviceWrite.Unlock()
+			return
+		}
 		written, writeError := device.WritePacket(packet)
 		manager.deviceWrite.Unlock()
 		if writeError != nil || written != len(packet) {
-			manager.failPool(assignment.PoolGeneration, vnetFailureDeviceWriteFailed)
+			manager.failPool(ctx, assignment.PoolGeneration, vnetFailureDeviceWriteFailed)
 			return
 		}
 	}
@@ -115,15 +124,15 @@ func (manager *clientVNetManager) sendUserspaceTCPPacket(packet []byte) error {
 func (manager *clientVNetManager) sendPacket(flow packetdata.Flow, packet []byte) error {
 	manager.mutex.Lock()
 	assignment := manager.assignment
+	sessionContext := manager.sessionContext
 	peerEndpoint := manager.peerEndpoint
 	// Published pool entries are immutable; replacement only swaps the slice header.
 	channels := manager.channels
 	manager.mutex.Unlock()
 	if peerEndpoint != nil {
-		if sent, sendError := peerEndpoint.Send(flow, packet, time.Now()); sent {
+		if handled, sendError := peerEndpoint.Send(flow, packet, time.Now()); handled {
 			return sendError
 		}
-		peerEndpoint.MarkRelay(flow, time.Now())
 	}
 	index, err := packetdata.ChannelIndex(flow, assignment.PacketChannels)
 	if err != nil || int(index) >= len(channels) {
@@ -135,7 +144,7 @@ func (manager *clientVNetManager) sendPacket(flow packetdata.Flow, packet []byte
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			code = vnetFailureChannelWriteTimeout
 		}
-		manager.failPool(assignment.PoolGeneration, code)
+		manager.failPool(sessionContext, assignment.PoolGeneration, code)
 	}
 	return err
 }

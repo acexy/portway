@@ -3,6 +3,7 @@ package server
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/acexy/portway/internal/authentication"
 	"github.com/acexy/portway/internal/control"
@@ -10,13 +11,24 @@ import (
 )
 
 type managedSession struct {
-	sessionID      string
-	connection     net.Conn
-	writer         *control.Writer
-	prepared       chan protocol.ManagedConfigStatus
-	applied        chan protocol.ManagedConfigStatus
-	mutex          sync.Mutex
-	authentication authentication.Context
+	capabilities      []protocol.Capability
+	advertised        []protocol.Capability
+	effectiveRevision atomic.Uint64
+	rolling           atomic.Bool
+	done              chan struct{}
+	sessionID         string
+	connection        net.Conn
+	writer            *control.Writer
+	pending           atomic.Pointer[managedStatusWait]
+	mutex             sync.Mutex
+	authentication    authentication.Context
+}
+
+// One online rollout owns the session. The control reader may deliver only
+// one reply to its current step, even if it arrives before Write returns.
+type managedStatusWait struct {
+	messageType protocol.MessageType
+	received    chan protocol.ManagedConfigStatus
 }
 
 // managedCoordinator owns the online managed-session index and status delivery.
@@ -34,6 +46,9 @@ func (coordinator *managedCoordinator) register(
 	session *managedSession,
 ) {
 	coordinator.mutex.Lock()
+	if previous := coordinator.sessions[clientID]; previous != nil && previous != session {
+		close(previous.done)
+	}
 	coordinator.sessions[clientID] = session
 	coordinator.mutex.Unlock()
 }
@@ -43,6 +58,7 @@ func (coordinator *managedCoordinator) unregister(clientID string, sessionID str
 	current := coordinator.sessions[clientID]
 	if current != nil && current.sessionID == sessionID {
 		delete(coordinator.sessions, clientID)
+		close(current.done)
 	}
 	coordinator.mutex.Unlock()
 }
@@ -59,23 +75,16 @@ func (coordinator *managedCoordinator) publish(
 	messageType protocol.MessageType,
 	status protocol.ManagedConfigStatus,
 ) bool {
-	current := coordinator.get(clientID)
+	coordinator.mutex.RLock()
+	defer coordinator.mutex.RUnlock()
+	current := coordinator.sessions[clientID]
 	if current == nil || current.sessionID != sessionID {
 		return false
 	}
-	var destination chan protocol.ManagedConfigStatus
-	switch messageType {
-	case protocol.MessageManagedConfigPrepared:
-		destination = current.prepared
-	case protocol.MessageManagedConfigApplied:
-		destination = current.applied
-	default:
+	pending := current.pending.Load()
+	if pending == nil || pending.messageType != messageType || !current.pending.CompareAndSwap(pending, nil) {
 		return false
 	}
-	select {
-	case destination <- status:
-		return true
-	default:
-		return false
-	}
+	pending.received <- status
+	return true
 }

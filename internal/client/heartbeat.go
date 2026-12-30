@@ -23,6 +23,8 @@ type heartbeatState struct {
 	sent         uint64
 	acknowledged uint64
 	healthy      bool
+	logger       *logging.Logger
+	pings        [heartbeatTimeout/heartbeatInterval + 1]time.Time
 }
 
 func newHeartbeatState(now time.Time) *heartbeatState {
@@ -36,6 +38,7 @@ func (heartbeat *heartbeatState) nextSequence() (uint64, error) {
 		return 0, errors.New("heartbeat sequence exhausted")
 	}
 	heartbeat.sent++
+	heartbeat.pings[heartbeat.sent%uint64(len(heartbeat.pings))] = time.Now()
 	return heartbeat.sent, nil
 }
 
@@ -44,13 +47,25 @@ func (heartbeat *heartbeatState) accept(envelope protocol.Envelope, now time.Tim
 	if err := protocol.DecodePayload(envelope, &pong); err != nil {
 		return classifyControlProtocolError(err)
 	}
+	var sentAt time.Time
 	heartbeat.mutex.Lock()
-	defer heartbeat.mutex.Unlock()
+	defer func() {
+		heartbeat.mutex.Unlock()
+		if !sentAt.IsZero() && heartbeat.logger != nil && heartbeat.logger.TraceEnabled() {
+			heartbeat.logger.TraceWithFields("heartbeat pong received", map[string]any{
+				"event": "heartbeat_pong", "sequence": pong.Sequence, "elapsed_us": now.Sub(sentAt).Microseconds(),
+			})
+		}
+	}()
 	if pong.Sequence <= heartbeat.acknowledged || pong.Sequence > heartbeat.sent {
 		return fmt.Errorf("%w: unexpected heartbeat sequence %d", transport.ErrProtocol, pong.Sequence)
 	}
 	if now.Sub(heartbeat.lastPongAt) >= heartbeatTimeout {
 		return heartbeatTimeoutError()
+	}
+	// A delayed acknowledgement must never use a newer Ping's timestamp.
+	if heartbeat.sent-pong.Sequence < uint64(len(heartbeat.pings)) {
+		sentAt = heartbeat.pings[pong.Sequence%uint64(len(heartbeat.pings))]
 	}
 	heartbeat.acknowledged = pong.Sequence
 	heartbeat.lastPongAt = now

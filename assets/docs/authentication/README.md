@@ -25,6 +25,8 @@ Shared and Governed clients must declare at least one proxy or [forward](../forw
 
 ## Shared Token
 
+Shared access is disabled by default. Without an enabled authentication source, no client can authenticate. Set `authentication.shared.enabled` to `true` to accept Shared clients. If enabled with an empty or omitted token, the server generates a random value at startup and displays it once. Save it in `authentication.shared.token` before restarting. Omit the entire `shared` section for directory-only authentication.
+
 Use Shared Token when one trusted operator controls the complete deployment,
 or when a small group of equivalent clients can safely share one credential.
 
@@ -32,7 +34,9 @@ Server:
 
 ```yaml
 authentication:
-  shared_token: REPLACE_TOKEN
+  shared:
+    enabled: true
+    token: REPLACE_TOKEN
 ```
 
 Client:
@@ -51,10 +55,11 @@ proxies:
       port: 22022
 ```
 
-Shared clients declare their own proxies and forwards. Their generated or
-configured ClientID identifies runtime resources, but is not an independently
-authenticated identity. Every holder of the shared Token has equivalent
-authentication authority.
+Shared clients declare their own proxies and forwards. The ClientID identifies
+runtime resources. Every holder of the shared Token has the same permissions.
+Choose a ClientID distinct from all Governed and Managed records, including
+offline clients. See [reload behavior](../reload/README.md) before reserving
+an ID already in use.
 
 Choose another mode when clients belong to different people, require separate
 revocation, or must receive different permissions.
@@ -69,7 +74,17 @@ Server:
 
 ```yaml
 authentication:
-  governed_clients_path: ./governed
+  governed_clients_dir: ./governed
+proxies:
+  http:
+    listeners:
+      https:
+        listen_address: ":443"
+        certificates:
+          - domains:
+              - "*.customer-a.example.com"
+            cert_file: ./certs/customer-a.crt
+            key_file: ./certs/customer-a.key
 ```
 
 Create `governed/customer-a.yaml`:
@@ -82,18 +97,16 @@ authentication:
 permissions:
   proxies:
     tcp:
-      port_ranges:
-        - start: 20000
-          end: 20999
+      - "20000-20999"
     http:
-      public_schemes: [https]
+      schemes: [https]
       domains: [app.customer-a.example.com, "*.customer-a.example.com"]
     limits:
       max_total: 20
       max_tcp: 10
       max_udp: 5
       max_http: 10
-      max_active_links: 100
+      max_links: 100
 ```
 
 The file name is an operator-facing label and does not need to match
@@ -121,27 +134,31 @@ After Token proof, the server requires the declared ClientID to match the
 identity bound to that Token before registering a Session. Empty or mismatched
 identities are non-retryable authentication failures. The server then validates
 the complete proxy set against the configured type, TCP/UDP port, HTTP domain,
-proxy-count, and active-link limits. One denied declaration rejects the
+proxy-count, and combined pending and active link limits. One denied declaration rejects the
 complete update and closes the rejected control session; the server never
 silently publishes a partial set.
 
 Every protocol node present under `permissions.proxies` must have a non-empty rule:
-TCP and UDP require at least one `port_ranges` entry. HTTP requires at
-least one domain; omitted or empty `public_schemes` authorizes HTTP only.
+TCP and UDP require at least one port or range. HTTP requires at
+least one domain; omitted or empty `schemes` authorizes HTTP only.
 Omitting a protocol node denies that protocol. Multiple ranges allow disjoint public port allocations without
 granting the unused ports between them.
 
-Omitted Governed limit fields use production-safe defaults: 20 total proxies,
+Governed limits default to 20 total proxies,
 10 TCP proxies, 5 UDP proxies, 10 HTTP proxies, and 100 pending or active
 links. Explicit values must be greater than zero. Proxy limits have a compiled
-hard maximum of 128 per client, and active links have a compiled hard maximum
-of 512 per client. A per-type proxy limit cannot exceed `max_total`.
+hard maximum of 128 per client, and pending and active links together have a compiled hard maximum
+of 512 per client. Explicit type limits cannot exceed `max_total`. Omitted type limits are capped at that total.
+
+`max_links` counts pending and active links separately for each direction. Omitting `permissions` grants no access.
 
 `permissions.proxies` controls public exposure. Forward targets have separate permissions. The server does not currently restrict the
 client's private `local` endpoint, because those fields are not sent in
 client proxy declarations.
 
 ## Managed clients
+
+Governed clients need an explicit grant in `permissions.forwards.rules` to use Forward. For Managed clients, `restrictions.forwards.rules` can narrow the server-declared targets. Omitting restrictions leaves the global `forwards.rules` in force. Changes to restrictions alone do not require a new `configuration.revision`.
 
 Use Managed mode for centrally administered nodes where the server must provide
 all proxy and forward declarations.
@@ -150,7 +167,7 @@ Server:
 
 ```yaml
 authentication:
-  managed_clients_path: ./managed
+  managed_clients_dir: ./managed
 ```
 
 Create `managed/internal-node.yaml`:
@@ -169,7 +186,7 @@ configuration:
         ip: 127.0.0.1
         port: 22
       public:
-        port: 22022
+        port: 22222
 ```
 
 The Managed client configures the matching ClientID and Token but must not
@@ -200,9 +217,11 @@ The entries can be combined:
 
 ```yaml
 authentication:
-  shared_token: REPLACE_TOKEN
-  governed_clients_path: ./governed
-  managed_clients_path: ./managed
+  shared:
+    enabled: true
+    token: REPLACE_TOKEN
+  governed_clients_dir: ./governed
+  managed_clients_dir: ./managed
 ```
 
 At startup and reload the server checks cross-directory ClientID uniqueness, Token uniqueness, permissions, quotas and resource conflicts. Successful authentication returns the mode and ClientID over the protected channel. Before rotating credentials, editing permissions or updating Managed declarations, check [reload and connection impact](../reload/README.md).

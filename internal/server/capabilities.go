@@ -19,16 +19,17 @@ func (s *Service) negotiateCapabilities(
 		protocol.CapabilityHTTP:        {},
 		protocol.CapabilityJSONControl: {},
 	}
-	forwardConfiguration := s.configuration.snapshot().Forwards
+	configuration := s.configuration.snapshot()
+	forwardConfiguration := configuration.Forwards
 	for _, rule := range forwardConfiguration.Rules {
-		if len(rule.TCP.PortRanges) != 0 {
+		if len(rule.TCP) != 0 {
 			supported[protocol.CapabilityTCPForward] = struct{}{}
 		}
-		if len(rule.UDP.PortRanges) != 0 {
+		if len(rule.UDP) != 0 {
 			supported[protocol.CapabilityUDPForward] = struct{}{}
 		}
 	}
-	virtualNetwork := s.configuration.snapshot().VirtualNetwork
+	virtualNetwork := configuration.VirtualNetwork
 	networkMode := config.EffectiveVNetNetworkMode(virtualNetwork)
 	if system.PlatformSupported() && authenticationContext.Mode == authentication.ModeManaged {
 		if _, configured := config.VNetNode(virtualNetwork, authenticationContext.ClientID); configured {
@@ -58,4 +59,11 @@ func (s *Service) negotiateCapabilities(
 		return []protocol.Capability{}
 	}
 	return negotiated
+}
+
+// A newly added node can only use VNet after negotiating it on a new session.
+func (s *Service) needsVNetNegotiation(identity authentication.Context, advertised, negotiated []protocol.Capability) bool {
+	return !coll.SliceContains(negotiated, protocol.CapabilityVNetIPv4) &&
+		coll.SliceContains(advertised, protocol.CapabilityVNetIPv4) &&
+		coll.SliceContains(s.negotiateCapabilities(advertised, identity), protocol.CapabilityVNetIPv4)
 }

@@ -76,7 +76,7 @@ EOF 后，从节点最多用 15 秒排空和收尾。这不是保证缓存 15 �
 每个镜像组必须具备：
 
 - 唯一的 `name`；
-- 一个或多个已排序且不重叠的公共 `port_ranges`，展开后的具体端口不能与同协议
+- 一个或多个已排序且不重叠的公共 `public.ports`，展开后的具体端口不能与同协议
   其他镜像组重叠；
 - 值为 `tcp` 或 `udp` 的 `type`；
 - 同时存在于 `client_ids` 中的唯一 `primary_client_id`；
@@ -93,11 +93,9 @@ proxies:
       - name: telemetry
         type: tcp
         public:
-          port_ranges:
-            - start: 2233
-              end: 2233
-            - start: 2240
-              end: 2249
+          ports:
+            - 2233
+            - "2240-2249"
         primary_client_id: governed-primary
         client_ids:
           - governed-primary
@@ -106,9 +104,8 @@ proxies:
       - name: discovery
         type: udp
         public:
-          port_ranges:
-            - start: 5353
-              end: 5353
+          ports:
+            - 5353
         primary_client_id: managed-primary
         client_ids:
           - managed-primary

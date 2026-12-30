@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,21 +76,6 @@ func TestReconnectPoliciesSeparateRecoveryFromRegistration(t *testing.T) {
 	}
 }
 
-func TestRecoveryPendingRemainsRetryableWhileOnlineConflictRemainsPermanent(t *testing.T) {
-	if err := validateSessionErrorRetryable(protocol.SessionError{
-		Code:      protocol.SessionErrorClientIDRecoveryPending,
-		Retryable: true,
-	}); err != nil {
-		t.Fatalf("recovery-pending response was rejected: %v", err)
-	}
-	if err := validateSessionErrorRetryable(protocol.SessionError{
-		Code:      protocol.SessionErrorClientIDAlreadyOnline,
-		Retryable: false,
-	}); err != nil {
-		t.Fatalf("online-conflict response was rejected: %v", err)
-	}
-}
-
 func TestClassifyControlProtocolError(t *testing.T) {
 	t.Parallel()
 
@@ -121,14 +107,7 @@ func TestControlFailureDetails(t *testing.T) {
 	}
 }
 
-func TestManagedLocalProxyConfigurationIsPermanent(t *testing.T) {
-	err := transport.Permanent(errManagedLocalProxies)
-	if !transport.IsPermanent(err) || !errors.Is(err, errManagedLocalProxies) {
-		t.Fatalf("managed local proxy error is not permanent: %v", err)
-	}
-}
-
-func TestLocalProxyRequirementsFollowAuthenticatedManagementMode(t *testing.T) {
+func TestLocalDeclarationsFollowManagementMode(t *testing.T) {
 	testCases := []struct {
 		name         string
 		mode         protocol.ManagementMode
@@ -138,19 +117,19 @@ func TestLocalProxyRequirementsFollowAuthenticatedManagementMode(t *testing.T) {
 	}{
 		{name: "missing mode", proxyCount: 1, wantError: transport.ErrProtocol},
 		{name: "unknown mode", mode: "unknown", proxyCount: 1, wantError: transport.ErrProtocol},
-		{name: "shared empty", mode: "shared_token", wantError: errClientDeclaredProxiesRequired},
-		{name: "governed empty", mode: "governed", wantError: errClientDeclaredProxiesRequired},
+		{name: "shared empty", mode: "shared_token", wantError: errLocalDeclarationsRequired},
+		{name: "governed empty", mode: "governed", wantError: errLocalDeclarationsRequired},
 		{name: "shared configured", mode: "shared_token", proxyCount: 1},
 		{name: "governed configured", mode: "governed", proxyCount: 1},
 		{name: "managed empty", mode: "managed"},
-		{name: "managed configured", mode: "managed", proxyCount: 1, wantError: errManagedLocalProxies},
+		{name: "managed configured", mode: "managed", proxyCount: 1, wantError: errManagedLocalDeclarations},
 		{name: "shared forward only", mode: "shared_token", forwardCount: 1},
 		{name: "governed forward only", mode: "governed", forwardCount: 1},
-		{name: "managed forward configured", mode: "managed", forwardCount: 1, wantError: errManagedLocalProxies},
+		{name: "managed forward configured", mode: "managed", forwardCount: 1, wantError: errManagedLocalDeclarations},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			err := validateLocalProxiesForManagementMode(testCase.mode, testCase.proxyCount, testCase.forwardCount)
+			err := validateLocalDeclarations(testCase.mode, testCase.proxyCount, testCase.forwardCount)
 			if testCase.wantError == nil {
 				if err != nil {
 					t.Fatalf("valid mode configuration was rejected: %v", err)
@@ -176,28 +155,51 @@ func TestDecodeAuthenticationFailureHidesSessionDetails(t *testing.T) {
 	err = decodeRemoteSessionError(protocol.Envelope{
 		Type:    protocol.MessageSessionError,
 		Payload: payload,
-	})
+	}, false)
 	if !errors.Is(err, transport.ErrAuthentication) ||
 		err.Error() != "authentication failed" {
 		t.Fatalf("authentication details were exposed: %v", err)
 	}
 }
 
-func TestKnownSessionErrorsRejectContradictoryRetryableValue(t *testing.T) {
+func TestSessionExpiryOnlyAppliesToRecovery(t *testing.T) {
+	expired := protocol.Envelope{Type: protocol.MessageSessionError, Payload: []byte(`{"code":"session_expired","retryable":true}`)}
+	if err := decodeRemoteSessionError(expired, false); !errors.Is(err, transport.ErrProtocol) {
+		t.Fatalf("fresh registration could retry immediately: %v", err)
+	}
+	var rejection *remoteSessionError
+	if err := decodeRemoteSessionError(expired, true); !errors.As(err, &rejection) || rejection.code != protocol.SessionErrorSessionExpired {
+		t.Fatalf("valid recovery rejection lost: %v", err)
+	}
+}
+
+func TestSessionErrorRejectsUntrustedDiagnostics(t *testing.T) {
+	for _, payload := range []string{
+		`{"code":"unknown","message":"first\nsecond"}`,
+		`{"code":"unknown","message":"` + strings.Repeat("a", 513) + `"}`,
+	} {
+		if err := decodeRemoteSessionError(protocol.Envelope{Payload: []byte(payload)}, false); !errors.Is(err, transport.ErrProtocol) {
+			t.Fatalf("invalid diagnostic accepted: %v", err)
+		}
+	}
+}
+
+func TestKnownSessionErrorRetryPolicy(t *testing.T) {
 	testCases := []protocol.SessionError{
-		{Code: protocol.SessionErrorAuthenticationFailed, Retryable: true},
-		{Code: protocol.SessionErrorInvalidClientID, Retryable: true},
-		{Code: protocol.SessionErrorClientIDAlreadyOnline, Retryable: true},
-		{Code: protocol.SessionErrorResumeSessionMismatch, Retryable: true},
-		{Code: protocol.SessionErrorClientIDRecoveryPending, Retryable: false},
-		{Code: protocol.SessionErrorSessionExpired, Retryable: false},
-		{Code: protocol.SessionErrorServerCapacityReached, Retryable: false},
+		{Code: protocol.SessionErrorAuthenticationFailed, Retryable: false},
+		{Code: protocol.SessionErrorInvalidClientID, Retryable: false},
+		{Code: protocol.SessionErrorClientIDAlreadyOnline, Retryable: false},
+		{Code: protocol.SessionErrorResumeSessionMismatch, Retryable: false},
+		{Code: protocol.SessionErrorClientIDRecoveryPending, Retryable: true},
+		{Code: protocol.SessionErrorSessionExpired, Retryable: true},
+		{Code: protocol.SessionErrorServerCapacityReached, Retryable: true},
 	}
 	for _, testCase := range testCases {
-		if err := validateSessionErrorRetryable(testCase); !errors.Is(
-			err,
-			transport.ErrProtocol,
-		) {
+		if err := validateSessionErrorRetryable(testCase); err != nil {
+			t.Fatalf("valid %q response was rejected: %v", testCase.Code, err)
+		}
+		testCase.Retryable = !testCase.Retryable
+		if err := validateSessionErrorRetryable(testCase); !errors.Is(err, transport.ErrProtocol) {
 			t.Fatalf("error %q contradiction was accepted: %v", testCase.Code, err)
 		}
 	}
@@ -222,8 +224,8 @@ func TestValidateManagedPreparationVerifiesDigest(t *testing.T) {
 			t.Fatalf("incomplete managed payload: %v", err)
 		}
 	}
-	legacy := sha256.Sum256([]byte("[]"))
-	preparation.Digest = hex.EncodeToString(legacy[:])
+	digest[0] ^= 1
+	preparation.Digest = hex.EncodeToString(digest[:])
 	if _, _, err := validateManagedPreparation(preparation); err == nil {
 		t.Fatal("managed preparation with invalid digest was accepted")
 	}

@@ -14,11 +14,12 @@ const (
 	authenticationProofSize    = 32
 	authenticationTimeout      = 5 * time.Second
 
-	maxIncomingStreams     = 512
-	maxStreamReceiveWindow = 6 * 1024 * 1024
-	maxConnectionWindow    = 32 * 1024 * 1024
-	maxIdleTimeout         = 90 * time.Second
-	keepAlivePeriod        = 20 * time.Second
+	maxServerIncomingStreams = 512
+	disableIncomingStreams   = -1
+	maxStreamReceiveWindow   = 6 * 1024 * 1024
+	maxConnectionWindow      = 32 * 1024 * 1024
+	maxIdleTimeout           = 90 * time.Second
+	keepAlivePeriod          = 20 * time.Second
 )
 
 const (
@@ -28,14 +29,14 @@ const (
 	streamErrorClosed        quicgo.StreamErrorCode      = 0x10
 )
 
-func defaultQUICConfig() *quicgo.Config {
+func quicConfig(maxIncomingStreams int64) *quicgo.Config {
 	return &quicgo.Config{
 		HandshakeIdleTimeout:       authenticationTimeout,
 		MaxIdleTimeout:             maxIdleTimeout,
 		MaxStreamReceiveWindow:     maxStreamReceiveWindow,
 		MaxConnectionReceiveWindow: maxConnectionWindow,
 		MaxIncomingStreams:         maxIncomingStreams,
-		MaxIncomingUniStreams:      -1,
+		MaxIncomingUniStreams:      disableIncomingStreams,
 		KeepAlivePeriod:            keepAlivePeriod,
 		Allow0RTT:                  false,
 		EnableDatagrams:            false,

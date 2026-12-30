@@ -26,7 +26,7 @@ import (
 	"github.com/acexy/portway/internal/vnet/system"
 )
 
-var errProxyRegistrationRejected = errors.New("proxy registration rejected")
+var errConfigurationRejected = errors.New("configuration registration rejected")
 
 type restartRequiredError struct {
 	field string
@@ -41,6 +41,7 @@ func (reloadError restartRequiredError) Error() string {
 // It owns transport and public listeners, control sessions, configuration
 // publication, and the Proxy, Forward, and VNet runtimes.
 type Service struct {
+	rollouts              sync.WaitGroup
 	logger                *logging.Logger
 	configuration         *configurationManager
 	clientRegistry        *session.Registry
@@ -50,6 +51,7 @@ type Service struct {
 	transportServer       transport.Server
 	authenticationStore   *authentication.Store
 	authenticationBarrier sync.RWMutex
+	reloadMutex           sync.Mutex
 	managed               *managedCoordinator
 	httpsCertificates     *httpsCertificateManager
 	inboundAdmission      chan struct{}
@@ -78,6 +80,12 @@ func NewService(logger *logging.Logger, configuration config.ServerConfig) *Serv
 
 // Run runs the server until the parent context is canceled.
 func (s *Service) Run(ctx context.Context) error {
+	started := false
+	defer func() {
+		if started {
+			s.logger.InfoWithField("server stopped", "event", "server_stopped")
+		}
+	}()
 	configuration := s.configuration.snapshot()
 	if err := config.ValidateProxyMirrorConfiguration(configuration); err != nil {
 		return fmt.Errorf("validate proxy mirror configuration: %w", err)
@@ -111,13 +119,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 	s.transportServer = transportServer
 	defer transportServer.Close()
-	listenerErrors := make(chan error, 4)
-
-	var sessions sync.WaitGroup
-	defer sessions.Wait()
 	sessionContext, cancelSessions := context.WithCancel(ctx)
-	// Cover setup failures before the normal shutdown ordering is installed.
-	defer cancelSessions()
 	s.linkBroker = link.NewBroker(sessionContext)
 	defer s.linkBroker.Close()
 	s.startVNet(sessionContext, configuration)
@@ -131,14 +133,29 @@ func (s *Service) Run(ctx context.Context) error {
 		s.logger.WithComponent("proxy_registry"),
 		configuration.Proxies.BindIP,
 		s.linkBroker,
-		configuration.Proxies.HTTP.ListenAddress != "",
-		configuration.Proxies.HTTPS.ListenAddress != "",
+		configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress != "",
+		configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress != "",
 		configuration.Proxies.HTTP.HTTPConfig,
 		configuration.Proxies.UDP,
 		sourceFilter,
 	)
 	defer s.proxyRegistry.Close()
-	defer cancelSessions()
+	// Configuration publishers and stream handlers must exit before their
+	// registries and VNet task groups can be retired.
+	var sessions sync.WaitGroup
+	defer sessions.Wait()
+	listenerErrors := make(chan error, 3)
+	publicAdmission := newHTTPAdmission(maxPublicHTTPConnections)
+	var operationsAdmission *httpAdmission
+	var servers []httpShutdown
+	defer func() {
+		cancelSessions()
+		s.shutdownHTTP(servers)
+		publicAdmission.close()
+		if operationsAdmission != nil {
+			operationsAdmission.close()
+		}
+	}()
 	if err := s.proxyRegistry.ConfigureMirrorGroups(configuration.Proxies.Mirror); err != nil {
 		return fmt.Errorf("configure proxy mirror groups: %w", err)
 	}
@@ -147,8 +164,6 @@ func (s *Service) Run(ctx context.Context) error {
 	); err != nil {
 		return fmt.Errorf("configure managed reservations: %w", err)
 	}
-	publicAdmission := &publicHTTPAdmission{limit: maxPublicHTTPConnections, connections: make(map[*publicHTTPConnection]struct{})}
-	defer publicAdmission.close()
 	for _, scheme := range []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP, protocol.HTTPPublicSchemeHTTPS} {
 		server, listener, err := s.listenPublicHTTP(sessionContext, configuration, sourceFilter, publicAdmission, scheme)
 		if err != nil {
@@ -158,17 +173,11 @@ func (s *Service) Run(ctx context.Context) error {
 			continue
 		}
 		sessions.Go(func() { s.serveHTTP(server, listener, listenerErrors) })
-		defer shutdownHTTP(server, configuration.Proxies.HTTP.GracefulShutdownTimeout)
+		servers = append(servers, httpShutdown{server, configuration.Proxies.HTTP.Timeouts.GracefulShutdownTimeout})
 		if scheme == protocol.HTTPPublicSchemeHTTPS {
 			sessions.Go(func() { s.watchHTTPSCertificate(sessionContext) })
 		}
 	}
-	sessions.Go(func() {
-		s.monitorClients(sessionContext)
-	})
-	sessions.Go(func() {
-		s.watchConfiguration(sessionContext)
-	})
 	if configuration.Operations.ListenAddress != "" {
 		operationsListener, listenError := (&net.ListenConfig{}).Listen(
 			ctx,
@@ -182,16 +191,24 @@ func (s *Service) Run(ctx context.Context) error {
 				listenError,
 			)
 		}
+		operationsAdmission = newHTTPAdmission(maxOperationsConnections)
 		operationsServer := &http.Server{
-			Handler:           s.operationsHandler(),
-			ReadHeaderTimeout: operationsReadHeaderTimeout,
-			MaxHeaderBytes:    operationsMaxHeaderBytes,
+			Handler:        s.operationsHandler(),
+			BaseContext:    httpBaseContext(sessionContext),
+			ReadTimeout:    operationsIOTimeout,
+			WriteTimeout:   operationsIOTimeout,
+			IdleTimeout:    operationsIOTimeout,
+			MaxHeaderBytes: operationsMaxHeaderBytes,
 		}
-		sessions.Go(func() { s.serveHTTP(operationsServer, operationsListener, listenerErrors) })
-		defer shutdownHTTP(operationsServer, operationsShutdownTimeout)
+		sessions.Go(func() {
+			s.serveHTTP(operationsServer, operationsAdmission.wrap(operationsListener, nil), listenerErrors)
+		})
+		servers = append(servers, httpShutdown{operationsServer, operationsShutdownTimeout})
 	}
+	sessions.Go(func() { s.monitorClients(sessionContext) })
+	sessions.Go(func() { s.watchConfiguration(sessionContext) })
 	s.logServerStarted(configuration)
-	defer s.logger.InfoWithField("server stopped", "event", "server_stopped")
+	started = true
 	s.ready.Store(true)
 	defer s.ready.Store(false)
 
@@ -203,25 +220,20 @@ func (s *Service) logServerStarted(configuration config.ServerConfig) {
 		"event":          "server_started",
 		"listen_address": configuration.Transport.ListenAddress,
 	}
-	if configuration.Proxies.HTTP.ListenAddress != "" {
-		fields["http_listen_address"] = configuration.Proxies.HTTP.ListenAddress
+	if configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress != "" {
+		fields["http_listen_address"] = configuration.Proxies.HTTP.Listeners.HTTP.ListenAddress
 	}
-	if configuration.Proxies.HTTPS.ListenAddress != "" {
-		fields["https_listen_address"] = configuration.Proxies.HTTPS.ListenAddress
+	if configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress != "" {
+		fields["https_listen_address"] = configuration.Proxies.HTTP.Listeners.HTTPS.ListenAddress
 	}
 	s.logger.InfoWithFields("server started", fields)
-
 }
 
 func (s *Service) startVNet(sessionContext context.Context, configuration config.ServerConfig) {
 	var err error
 	var vnetDevice system.Device
 	if configuration.VirtualNetwork.Enabled {
-		vnetDevice, err = system.PrepareNetwork(system.NetworkSpec{
-			Role: system.NetworkRoleServer, CIDR: configuration.VirtualNetwork.CIDR,
-			LocalIP: configuration.VirtualNetwork.ServerIP, ServerIP: configuration.VirtualNetwork.ServerIP,
-			MTU: vnetMTU, OwnerUID: -1,
-		})
+		vnetDevice, err = system.PrepareNetworkContext(sessionContext, serverNetworkSpec(configuration.VirtualNetwork))
 		if err != nil {
 			s.logger.WithComponent("vnet").Warn("VNet device is not ready; VNet remains installation required", err)
 		}
@@ -238,7 +250,6 @@ func (s *Service) startVNet(sessionContext context.Context, configuration config
 			s.logger.WithComponent("vnet").Warn("VNet P2P UDP port is unavailable; relay remains active", err)
 		}
 	}
-
 }
 
 func (s *Service) acceptConnections(ctx context.Context, sessions *sync.WaitGroup, listenerErrors <-chan error) error {

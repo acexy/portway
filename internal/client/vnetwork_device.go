@@ -36,11 +36,11 @@ func (manager *clientVNetManager) prepareDevice(ctx context.Context, assignment 
 			})
 			// Failed status reuses server-coordinated recovery without terminating
 			// the control session or misreporting a permanent network conflict.
-			_ = manager.reportAssignmentStatus(assignment, protocol.VNetStateFailed, "device_unavailable")
+			_ = manager.reportAssignmentStatus(ctx, assignment, protocol.VNetStateFailed, "device_unavailable")
 			return
 		}
 		if errors.Is(err, system.ErrForeignResource) || errors.Is(err, system.ErrStateMismatch) {
-			_ = manager.reportAssignmentStatus(assignment, protocol.VNetStateFailed, "network_conflict")
+			_ = manager.reportAssignmentStatus(ctx, assignment, protocol.VNetStateFailed, "network_conflict")
 			if !manager.exitOnConflict {
 				manager.logger.WarnWithFields("VNet network conflicts with existing resources", err, map[string]any{
 					"event": "vnet_network_conflict", "vnet_cidr": assignment.CIDR,
@@ -65,7 +65,7 @@ func (manager *clientVNetManager) prepareDevice(ctx context.Context, assignment 
 		manager.logger.WarnWithFields("VNet network installation is required", err, map[string]any{
 			"event": "vnet_installation_required",
 		})
-		_ = manager.reportAssignmentStatus(assignment, protocol.VNetStateInstallationRequired, "device_unavailable")
+		_ = manager.reportAssignmentStatus(ctx, assignment, protocol.VNetStateInstallationRequired, "device_unavailable")
 		return
 	}
 	manager.activatePreparedDevice(ctx, assignment, preparedDevice, true)
@@ -94,7 +94,7 @@ func (manager *clientVNetManager) activatePreparedDevice(
 		)
 		if userspaceError != nil {
 			_ = device.Close()
-			_ = manager.reportAssignmentStatus(assignment, protocol.VNetStateFailed, "userspace_stack_unavailable")
+			_ = manager.reportAssignmentStatus(ctx, assignment, protocol.VNetStateFailed, "userspace_stack_unavailable")
 			return
 		}
 	}
@@ -120,5 +120,5 @@ func (manager *clientVNetManager) activatePreparedDevice(
 		"virtual_ip":     assignment.ClientIP,
 		"cidr":           assignment.CIDR,
 	})
-	_ = manager.reportAssignmentStatus(assignment, protocol.VNetStateReady, "")
+	_ = manager.reportAssignmentStatus(ctx, assignment, protocol.VNetStateReady, "")
 }

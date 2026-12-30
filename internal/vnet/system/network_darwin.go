@@ -107,9 +107,6 @@ func darwinInterfaceRemoved(index int) (bool, error) {
 }
 
 func configureDarwinDevice(ctx context.Context, spec NetworkSpec) (Device, error) {
-	if err := cleanupDarwinLegacyManifest(); err != nil {
-		return nil, err
-	}
 	if err := waitForNetworkConflicts(ctx, func(context.Context) error {
 		routes, err := darwinNetworkRoutes()
 		if err != nil {
@@ -262,23 +259,6 @@ func writeDarwinAuthorizationNotice(writer io.Writer, message string, color stri
 	_, _ = fmt.Fprintln(writer, message)
 }
 
-func cleanupDarwinLegacyManifest() error {
-	manifest, err := readManifest()
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if _, err := net.InterfaceByName(manifest.PlatformInterface); err == nil {
-		return fmt.Errorf("%w: recorded macOS utun is still active", ErrForeignResource)
-	}
-	if err := os.Remove(manifestPath()); err != nil {
-		return fmt.Errorf("remove legacy macOS VNet ownership manifest: %w", err)
-	}
-	return nil
-}
-
 func receiveDarwinDevice(connection *net.UnixConn, nonce string) (Device, error) {
 	file, err := connection.File()
 	if err != nil {
@@ -334,7 +314,7 @@ func runPlatformHelper(arguments []string) (bool, error) {
 		return true, errors.New("invalid macOS VNet helper request")
 	}
 	var spec NetworkSpec
-	if err := json.ParseBytesError(data, &spec); err != nil || validateNetworkSpec(spec) != nil ||
+	if err := json.ParseBytesError(data, &spec); err != nil || spec.Validate() != nil ||
 		spec.OwnerUID <= 0 || len(nonce) != 64 {
 		return true, errors.New("invalid macOS VNet helper request")
 	}
@@ -404,7 +384,6 @@ func repairPlatformNetwork(spec NetworkSpec) (Device, error) {
 func platformRootGroup() string              { return "wheel" }
 func manualNetworkManagementSupported() bool { return false }
 func networkUninstallSupported() bool        { return false }
-func runtimeHelperSupported() bool           { return true }
 func platformSupported() bool                { return true }
 func runtimeReprepareSupported() bool        { return false }
 

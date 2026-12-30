@@ -1,75 +1,54 @@
-# Portway 服务端完整配置示例。字段和值与 ../server.yaml 保持一致。
-# 最新模板：https://github.com/acexy/portway/tree/main/config
+# Portway 服务端完整配置。默认仅启用基础 TCP 示例。
+# 完整模板 https://github.com/acexy/portway/tree/main/config
+# 相对路径以本文件所在目录为基准。按需取消示例注释。
+# 通常可以保留 HTTP 超时、容量上限和 UDP 参数的注释，直接使用默认值。
+# 端口列表接受十进制整数或 "8000-8099" 这样的闭区间。
+# 端口范围为 1 到 65535，按升序排列，不得重叠。
 
-# 可选，默认 info。可选值：trace、debug、info、warn、error。
+# 可选。最低日志级别，可选 trace、debug、info、warn、error。
 log_level: info
 
 transport:
-  # 可选，默认 tcp。可选值：tcp、quic；服务端只启动选中的 Transport。
+  # 选择 tcp（默认）或 quic，同时只运行一种传输。
   type: tcp
-  # 使用 host:port 地址；可选，默认 0.0.0.0:7000；TCP 与 QUIC 共用。
   listen_address: 0.0.0.0:7000
-  quic:
-    # transport.type=quic 时必填。证书中的 DNS SAN 或 IP SAN 必须匹配每个
-    # 客户端的 transport.quic.server_name；使用 "portwayd gen cert" 时，
-    # 域名身份通过 --server-name 生成，IP 身份通过 --ip 生成。
-    cert_file: ./certs/server.crt
-    # transport.type=quic 时必填；私钥文件应仅允许 Portway 读取。
-    key_file: ./certs/server.key
+  # 使用 quic 时必须提供证书和私钥。证书 SAN 必须匹配客户端的
+  # transport.quic.server_name。限制私钥文件的读取权限。
+  # quic:
+  #   cert_file: ./certs/server.crt
+  #   key_file: ./certs/server.key
 
-# TCP 与 QUIC 共用同一不可变认证快照。所有 Token 以及 Governed/Managed ClientID
-# 必须在当前服务端全局唯一。Shared Token 与两个客户端目录作为一个原子快照
-# 热加载。Token 变化只吊销对应认证记录：Shared Token 影响全部 Shared 客户端，
-# Governed/Managed Token 只影响对应 ClientID；其他 Session 保持在线。Managed
-# 配置变化使用在线 Prepare/Activate，不吊销 Session。
 authentication:
-  # 可选。字段存在但为空时，启动时生成 32 字节密码学随机 Token 并只记录一次；
-  # 后续配置扫描复用该有效 Token，不会静默生成新值。服务端重启前应把日志中的
-  # Token 保存到这里，否则重启会生成不同值；配置新的显式值才会轮换。
-  # 配置任一独立客户端目录时，可省略该字段以禁用 Shared 认证。
-  shared_token: ""
+  # Shared 默认关闭，本例显式开启。仅使用独立认证目录时将 enabled 设为 false 并省略 token。
+  # 各凭据必须全局唯一，超过 32 个 UTF-8 字符，使用安全随机值。
+  shared:
+    enabled: true
+    # 与 Shared 客户端 authentication.token 保持一致。留空或省略时，启动时生成随机值。
+    # 生成值只输出一次，热加载会复用。重启前请保存该值以免更换凭据。
+    token: ""
 
-  # 可选。目录内每个 *.yaml 定义一个 ClientID、唯一 Token、Proxy/Forward 权限
-  # 边界和资源限制。省略限制字段时使用面向生产的安全默认值，显式值不得超过
-  # 程序硬上限。文件名只是操作者标签，无需匹配 ClientID。Token 或权限变化只
-  # 断开对应 Governed ClientID；客户端重连后重新提交完整 Proxy 和 Forward 集合。
-  # http 权限分别约束 type=http 的 public_schemes 和域名；Listener 与 HTTPS
-  # 证书策略仍由服务端全局配置。相对路径以服务端主配置文件目录为基准。
-  # 完整中文记录见 ./governed/governed-client.yaml。
-  # governed_clients_path: "./governed"
-
-  # 可选。目录内每个 *.yaml 定义一个 ClientID、唯一 Token、可选 Forward 权限
-  # 边界、revision，以及服务端所有的完整 Proxy 和 Forward 配置。每个客户端的
-  # TCP/UDP/HTTP Managed Proxy 合计最多 128 个；所有 Managed 记录之间，TCP
-  # 端口、UDP 端口和 HTTP 域名分别必须全局唯一。Token 变化只断开对应 ClientID；
-  # Managed 配置变化使用在线切换。type=http 显式选择 public_schemes，所选
-  # Listener 必须全局启用；TLS 在服务端终止，本地目标仍提供 HTTP。
-  # 相对路径以服务端主配置文件目录为基准。
-  # 完整中文记录见 ./managed/managed-client.yaml。
-  # managed_clients_path: "./managed"
-
+  # 可选目录。每个 *.yaml 对应一个唯一的 client_id 和凭据。
+  # Governed 用 permissions 授权，Managed 用 configuration 下发完整声明。
+  # Managed 的 restrictions 只能进一步收紧全局 Forward 规则。示例见 ./governed 和 ./managed。
+  # 两个目录与主文件一起热加载。
+  # governed_clients_dir: ./governed
+  # managed_clients_dir: ./managed
 
 proxies:
-  # 公网 TCP/UDP 监听 IP，默认 0.0.0.0，必须是规范 IP 地址，不接受主机名。
+  # 公网 TCP 和 UDP 代理绑定 IP，使用规范 IP，不含端口，不接受主机名。
   bind_ip: 0.0.0.0
 
-  # 可选，由服务端拥有的 TCP/UDP 镜像组。仅 Governed 和 Managed ClientID 可加入。
-  # 所有在线成员接收相同 Visitor 输入，只有 primary_client_id 可以回复。Primary
-  # 缺席时组保持只接收且不自动选举。成员激活后立即加入当前和后续流量，不回放历史
-  # 数据，也不保证 TCP 消息边界；本地服务必须能容忍不完整字节流。每个 Governed
-  # 成员对应的 TCP 或 UDP 权限必须覆盖组内全部公共端口；权限范围可以更大，但不能
-  # 是公共端口范围的子集。加入镜像组不会授予或扩大客户端的 Proxy 权限。每个
-  # Managed 成员必须为组内每个公共端口配置恰好一个类型和公网端口均匹配的 Proxy。
+  # 镜像组支持热加载。只有主节点可以回复，主节点缺席时所有成员只接收。
+  # 在线成员接收后续输入，不回放历史，不保证 TCP 消息边界。主节点必须列在成员中。
+  # Governed 成员权限须覆盖整组端口。Managed 成员须逐端口声明对应代理。Shared 不可加入。
   # mirror:
   #   governed:
   #     - name: telemetry
   #       type: tcp
   #       public:
-  #         port_ranges:
-  #           - start: 2233
-  #             end: 2233
-  #           - start: 2240
-  #             end: 2249
+  #         ports:
+  #           - 2233
+  #           - "2240-2249"
   #       primary_client_id: governed-primary
   #       client_ids:
   #         - governed-primary
@@ -78,229 +57,152 @@ proxies:
   #     - name: discovery
   #       type: udp
   #       public:
-  #         port_ranges:
-  #           - start: 5353
-  #             end: 5353
+  #         ports:
+  #           - 5353
   #       primary_client_id: managed-primary
   #       client_ids:
   #         - managed-primary
   #         - managed-mirror
 
-  # HTTP 安全、容量和业务超时，由公网 HTTP 与 TLS 终止后的 HTTPS 请求共享；
-  # 即使两个 Listener 均未启用也会校验。当前修改这些字段需要重启 portwayd。
-  http:
-    # 公网 HTTP host:port Listener；可选，空值禁用，允许 :80；不能与 Transport、
-    # HTTPS 或运维 Listener 地址重复。
-    listen_address: ""
-    # 请求头读取超时，默认 10s；显式 0s 不限制；非零最大 60s。
-    read_header_timeout: 10s
-    # 完整请求体读取超时，默认 0s 表示不限制；非零最大 10m。
-    request_body_timeout: 0s
-    # 公网 HTTP/HTTPS Keep-Alive 空闲超时，默认 60s；显式 0s 不限制；非零最大 10m。
-    public_idle_timeout: 60s
-    # 优雅关闭：默认 30s，范围 (0s, 2m]。
-    graceful_shutdown_timeout: 30s
-    # 默认 0s，表示 Portway 不设置空闲超时；非零最大 10m。
-    idle_connection_timeout: 0s
-    # 默认 0s，允许流式响应；非零最大 10m。
-    response_header_timeout: 0s
-    # HTTP Upgrade 后的双向无活动超时；成功读写都会刷新。默认 0s；非零最大 24h。
-    upgrade_idle_timeout: 0s
-    # 请求体最大字节数，默认 0 表示不限制；启用时硬上限 1073741824（1 GiB）。
-    max_request_body_bytes: 0
+  # 两个公网入口分别启用，默认均关闭。地址可填 host:port 或 :port。
+  # HTTPS 在服务端终止 TLS。证书 SAN 要覆盖列出的 SNI 域名，精确匹配优先于单层通配，
+  # 拒绝未知 SNI。已启用的 HTTPS 证书集合可原子热更新，与 QUIC 证书独立。
+  # 修改监听地址、超时或容量上限需要重启。
+  # http:
+  #   listeners:
+  #     http:
+  #       listen_address: ":80"
+  #     https:
+  #       listen_address: ":443"
+  #       certificates:
+  #         - domains:
+  #             - app.example.com
+  #             - "*.apps.example.com"
+  #           cert_file: ./certs/app.crt
+  #           key_file: ./certs/app.key
+  # HTTP 和 HTTPS 共用以下超时。除优雅关闭外，0s 表示不设置对应期限。
+  # 请求头最长 60s，优雅关闭最长 2m，Upgrade 空闲最长 24h，其余最长 10m。
+  # public_idle_timeout 约束公网长连接，backend_idle_timeout 仅回收后端池中的空闲连接。
+  #   timeouts:
+  #     read_header_timeout: 10s
+  #     request_body_timeout: 0s
+  #     public_idle_timeout: 60s
+  #     backend_idle_timeout: 90s
+  #     response_header_timeout: 0s
+  #     upgrade_idle_timeout: 0s
+  #     graceful_shutdown_timeout: 30s
+  # 下列限额展示默认值。省略的子限额随更低的父限额收紧，显式值不得越界。
+  # 只有请求体大小允许 0（不限制）。头部限额对请求和回源响应均生效。
+  # 后端连接总数包含活动与空闲连接。HTTP/2 并发流按域名统计。
+  #   limits:
+  #     max_header_bytes: 65536                         # ≤ 1048576
+  #     max_request_body_bytes: 0                       # ≤ 1073741824
+  #     max_concurrent_requests: 4096                  # ≤ 16384
+  #     max_concurrent_requests_per_client: 512        # ≤ 2048
+  #     max_concurrent_requests_per_domain: 256        # ≤ 1024
+  #     max_backend_connections: 1024                  # ≤ 4096
+  #     max_idle_connections_per_domain: 32            # ≤ 128
+  #     max_upgrade_connections: 1024                  # ≤ 4096
+  #     max_upgrade_connections_per_client: 128        # ≤ 512
+  #     max_upgrade_connections_per_domain: 64         # ≤ 256
+  #     max_concurrent_http2_streams_per_domain: 128   # ≤ 256
 
-    # 以下为默认值；必须大于 0 且不超过注释中的硬上限。
-    max_header_bytes: 65536                    # 硬上限 1048576 字节
-    max_concurrent_requests: 4096              # 硬上限 16384
-    max_concurrent_requests_per_client: 512    # 硬上限 2048
-    max_concurrent_requests_per_domain: 256    # 硬上限 1024
-    max_idle_connections: 1024                 # 全域名活动+空闲后端 Link 上限；硬上限 4096
-    max_idle_connections_per_domain: 32        # 单域名空闲池上限；硬上限 128
-    max_upgrade_connections: 1024              # 硬上限 4096
-    max_upgrade_connections_per_client: 128    # 硬上限 512
-    max_upgrade_connections_per_domain: 64     # 硬上限 256
-    max_concurrent_http2_streams: 128          # 硬上限 256
+  # UDP 代理默认参数。修改需要重启，限额必须为正。数据报大小还受平台限制。
+  # 单个 Proxy 的三项硬上限依次为 256、64、1000。省略的子限额随总限额收紧。
+  # 队列已满时丢弃最新数据报。
+  # udp:
+  #   association_idle_timeout: 60s      # 5s..10m
+  #   link_write_timeout: 3s             # 100ms..30s
+  #   max_datagram_bytes: 8192           # 1..65507
+  #   associations:
+  #     max_total: 4096                  # ≤ 4096
+  #     max_per_client: 512              # ≤ 512
+  #     max_per_proxy: 256
+  #     max_per_source_ip: 128           # ≤ 1024，服务端所有 UDP Proxy 共享
+  #   pending_associations:
+  #     max_total: 1024                  # ≤ 1024
+  #     max_per_client: 128              # ≤ 128
+  #     max_per_proxy: 64
+  #   new_associations_per_second:
+  #     max_total: 1000                  # ≤ 10000
+  #     max_per_client: 200              # ≤ 2000
+  #     max_per_proxy: 100
+  #   queue:
+  #     max_datagrams_per_association: 32  # ≤ 256
+  #     max_bytes_per_association: 262144  # 65507..4194304
+  #     max_bytes: 67108864                # 65507..536870912
 
-  # 公网 HTTPS SNI 证书集合。启用 HTTPS Listener 时至少配置一项；精确域名优先于
-  # 单层通配符，每个声明域名必须被对应证书 SAN 覆盖。缺少或未知 SNI 时拒绝握手。
-  # 文件内容、路径和完整列表作为一个快照原子热更新；无效候选保留上一代快照。
-  # QUIC Transport 证书与此配置相互独立。
-  https:
-    # 公网 HTTPS host:port Listener；可选，空值禁用，允许 :443；不能与 Transport、
-    # HTTP 或运维 Listener 地址重复。
-    listen_address: ""
-    certificates:
-      - domains:
-          - app.example.com
-          - "*.apps.example.com"
-        cert_file: /path/to/app-example-com.crt
-        # 私钥文件应仅允许 Portway 读取。
-        key_file: /path/to/app-example-com.key
+# Forward 默认关闭。启用前只授权必要目标。目标须在同一条规则内匹配规范 CIDR、协议和端口。
+# 精确地址使用 /32 或 /128，网段不能重叠。客户端授权、限制和声明目标必须符合全局规则。
+# 关闭且无规则时不协商 Forward 能力。关闭并保留规则时允许授权声明休眠。
+# 热加载会关闭受影响的连接，重新开启可以恢复监听。
+# forwards:
+#   enabled: true
+#   rules:
+#     - cidr: 10.20.1.15/32
+#       tcp:
+#         - 5432
+#     - cidr: 10.30.0.53/32
+#       udp:
+#         - 53
+# Forward UDP 单独热加载，按 Forward 统计，默认值和硬上限与 UDP 代理一致。
+# 来源 IP 和队列限额由客户端执行。
+#   udp:
+#     association_idle_timeout: 60s      # 5s..10m
+#     link_write_timeout: 3s             # 100ms..30s
+#     max_datagram_bytes: 8192           # 1..65507
+#     associations:
+#       max_total: 4096                  # ≤ 4096
+#       max_per_client: 512              # ≤ 512
+#       max_per_forward: 256
+#       max_per_source_ip: 128           # ≤ 1024，每个客户端的所有 UDP Forward 共享
+#     pending_associations:
+#       max_total: 1024                  # ≤ 1024
+#       max_per_client: 128              # ≤ 128
+#       max_per_forward: 64
+#     new_associations_per_second:
+#       max_total: 1000                  # ≤ 10000
+#       max_per_client: 200              # ≤ 2000
+#       max_per_forward: 100
+#     queue:
+#       max_datagrams_per_association: 32  # ≤ 256
+#       max_bytes_per_association: 262144  # 65507..4194304
+#       max_bytes: 67108864                # 65507..536870912
 
-      - domains:
-          - service.example.net
-        cert_file: /path/to/service-example-net.crt
-        key_file: /path/to/service-example-net.key
+# 仅供 Managed 客户端使用的 IPv4 网络，默认关闭。使用规范私有网段和可用主机地址。
+# 启用时至少开放一个入站端口。只允许访问列出的 TCP/UDP 端口。节点须匹配 Managed 记录。
+# tun 将数据交给虚拟地址，loopback 转到 127.0.0.1 的相同端口。修改 delivery_mode 需要重启。
+# 每个会话可用 1 到 8 个通道。示例使用默认网段和服务端地址。
+# virtual_network:
+#   enabled: true
+#   delivery_mode: tun
+#   cidr: 172.20.0.0/16
+#   server_ip: 172.20.0.1
+#   packet_channels: 4
+#   server_ports:
+#     tcp:
+#       - 22
+#       - "8000-8099"
+#     udp:
+#       - 53
+#   nodes:
+#     - client_id: managed-client
+#       ip: 172.20.0.2
+#       ports:
+#         tcp:
+#           - 8080
+#         udp:
+#           - "9000-9010"
 
-  # UDP Association、队列、速率和内存安全限制。
-  udp:
-    # 默认 60s，范围 5s-10m。
-    association_idle_timeout: 60s
-    # Data Link 帧写入超时，默认 3s，范围 100ms-30s。
-    link_write_timeout: 3s
-    # UDP Payload 最大值，默认 8192 字节，协议硬上限 65507 字节。
-    # 启动时会拒绝超过已探测平台 UDP Socket 上限的值。
-    max_datagram_size: 8192
+# 可选拒绝列表，每行填写一个 IPv4/IPv6 地址或 CIDR。文件必须在启动前存在。
+# HTTP 和 HTTPS 默认在 TLS 握手前检查对端 IP。配置来源请求头时须启用拒绝列表与至少一个入口。
+# 两个入口都改用请求头校验，HTTPS 在解密后检查。只可用于无法绕过且覆盖外部同名请求头的可信上游。
+# 所有行和逗号分隔值合计最多 32 个 IP。缺失、格式错误、命中拒绝列表或超限时关闭连接。
+# security:
+#   ip_deny_file: ./ip_block.txt
+#   http_source_ip_header: ""
 
-    # Association 容量；硬上限依次为 4096、512、256、1024。
-    max_associations: 4096
-    max_associations_per_client: 512
-    max_associations_per_proxy: 256
-    max_associations_per_source_ip: 64
-
-    # Pending Association 容量；硬上限依次为 1024、128、64。
-    max_pending_associations: 1024
-    max_pending_associations_per_client: 128
-    max_pending_associations_per_proxy: 64
-
-    # 每秒新建速率；硬上限依次为 10000、2000、1000。
-    max_new_associations_per_second: 1000
-    max_new_associations_per_second_per_client: 200
-    max_new_associations_per_second_per_proxy: 100
-
-    # 有界队列；硬上限为每 Association 256 个数据报、4 MiB及全局 512 MiB。
-    # 队列满时丢弃最新数据报，不能阻塞公网 UDP Socket 读取循环。
-    max_queued_datagrams_per_association: 32
-    max_queued_bytes_per_association: 262144
-    max_queued_bytes: 67108864
-
-# Forward 默认关闭；开启时规则必填，并构成 Shared、Governed、Managed 均无法
-# 绕过的服务端全局 Allowlist。每条 IP 规则只绑定自身的 TCP/UDP 端口范围，目标
-# IP 和端口必须命中同一条规则。同一规则集合内 CIDR 不得重叠或相互包含；精确
-# IPv4/IPv6 地址分别使用 /32、/128；目标不支持主机名。
-# 所有 forwards 字段和客户端 Forward 权限均可作为完整候选快照热加载。成功发布
-# 后自动断开受影响的 Forward 连接；非法候选保留上一代快照；无关 Proxy 不受影响。
-# 全局关闭时，Governed 权限和 Managed 期望配置可以原样保留但暂不生效；在线
-# 客户端只关闭 Forward 监听和连接，不退出、不影响 Proxy。重新开启后，在线
-# 客户端按最新全局规则自动恢复仍获授权的 Forward。
-forwards:
-  # 可选，默认 false。关闭时可以保留全局规则及客户端 Forward 配置，之后热加载
-  # 开启时自动按最新规则恢复。
-  enabled: false
-  # 可选。服务端控制的 UDP Forward 生命周期与容量限制；热加载后随 UDP
-  # Forward Binding 下发给已认证客户端。默认值与硬上限同 proxies.udp。
-  udp:
-    association_idle_timeout: 60s
-    link_write_timeout: 3s
-    max_datagram_size: 8192
-    max_associations: 4096
-    max_associations_per_client: 512
-    max_associations_per_proxy: 256
-    max_associations_per_source_ip: 64
-    max_pending_associations: 1024
-    max_pending_associations_per_client: 128
-    max_pending_associations_per_proxy: 64
-    max_new_associations_per_second: 1000
-    max_new_associations_per_second_per_client: 200
-    max_new_associations_per_second_per_proxy: 100
-    max_queued_datagrams_per_association: 32
-    max_queued_bytes_per_association: 262144
-    max_queued_bytes: 67108864
-  # 配置 forwards 段时必须存在且非空。
-  rules:
-    - ip_range: 10.0.0.0/8
-      tcp:
-        # 端口闭区间，范围 1-65535；必须排序且不得重叠。
-        port_ranges:
-          - start: 22
-            end: 22
-          - start: 5432
-            end: 5432
-      udp:
-        port_ranges:
-          - start: 53
-            end: 53
-    - ip_range: 192.168.10.0/24
-      tcp:
-        port_ranges:
-          - start: 8000
-            end: 8999
-
-# 可选。仅适用于 Managed 客户端的 IPv4 虚拟网络，默认关闭。Linux 和 macOS
-# 主机在首次激活时创建归 Portway 所有的逻辑接口 portway0。VNet 不改变或共享
-# Proxy、Forward Binding。
-virtual_network:
-  # 可选。启用 VNet 地址下发和 Packet Channel，默认 false。
-  enabled: false
-
-  # 可选。入站交付模式。tun 把 TCP/UDP 交给监听虚拟 IP 或通配地址的应用；
-  # loopback 由 Portway 用户态栈终止已授权 TCP/UDP，并连接相同端口的 127.0.0.1。
-  # 默认 tun，修改后必须重启服务端。
-  network_mode: tun
-
-  # 可选。该 VNet 独占的规范私有 IPv4 CIDR，默认 172.20.0.0/16。
-  # 网络地址和广播地址不能分配给节点。
-  cidr: 172.20.0.0/16
-
-  # 可选。分配给 portwayd 的稳定虚拟地址，默认 172.20.0.1。
-  # 必须是 cidr 内可用的主机地址。
-  server_ip: 172.20.0.1
-
-  # 可选。每个活动客户端使用的全双工数据包通道数，默认 4，允许范围 1 到 8。
-  # TCP Transport 为独立加密连接；QUIC Transport 为同一条已认证 QUIC Connection
-  # 上的独立 Stream。内层 TCP/UDP 流通过稳定五元组哈希固定到同一通道。
-  packet_channels: 4
-
-  # 可选。其他 VNet 节点允许访问 portwayd 的 TCP/UDP 端口。省略某个协议即不开放
-  # 该协议的端口。范围包含 start 和 end，必须排序且不能重叠。
-  # server_ports:
-  #   tcp:
-  #     port_ranges:
-  #       - start: 22
-  #         end: 22
-  #       - start: 8000
-  #         end: 8099
-  #   udp:
-  #     port_ranges:
-  #       - start: 53
-  #         end: 53
-
-  # 可选。每个 VNet 客户端的稳定地址和入站端口策略。每个 client_id 都必须对应
-  # managed_clients_path 加载的条目；Shared 和 Governed 客户端不能加入。
-  # ClientID 和 IP 均不能重复。
-  # nodes:
-  #   - client_id: managed-a
-  #     ip: 172.20.0.2
-  #     ports:
-  #       tcp:
-  #         port_ranges:
-  #           - start: 8080
-  #             end: 8080
-  #       udp:
-  #         port_ranges:
-  #           - start: 9000
-  #             end: 9010
-  #   - client_id: managed-b
-  #     ip: 172.20.0.3
-  #     ports:
-  #       tcp:
-  #         port_ranges:
-  #           - start: 3306
-  #             end: 3306
-
-security:
-  # IPv4/IPv6 拒绝列表文件，默认空并禁用。相对路径以服务端主配置文件目录为
-  # 基准；配置后文件必须在启动时存在且有效。每个非注释行是 IP 或 CIDR。
-  ip_deny_file: ""
-  # HTTP/HTTPS 共用的可信 HTTP 层来源 IP Header。默认空，此时根据 TCP socket
-  # peer IP 过滤，HTTPS 在 TLS 握手前完成过滤。配置后，两种入口都改用该 Header
-  # 而不再使用 socket peer IP；HTTPS 在 TLS 解密后检查。启用时必须配置拒绝
-  # 列表及至少一个 HTTP/HTTPS Listener，可信上游必须删除客户端原值并写入已
-  # 验证的来源链；客户端可以绕过可信上游时禁止启用。
-  http_client_ip_header: ""
-
-# 可选运维 HTTP host:port Listener，提供 /healthz、/readyz 和 /metrics；默认空并禁用。
-# 端点不提供应用层认证，应绑定到回环地址或受保护的管理网络。地址不能与
-# Transport、HTTP 或 HTTPS Listener 重复。修改后需要重启 portwayd。
-operations:
-  listen_address: ""
+# 可选运维端点 /healthz、/readyz 和 /metrics，无应用层认证。
+# 绑定回环地址或隔离的管理网络，避免与其他监听冲突。修改 security 和 operations 需要重启。
+# operations:
+#   listen_address: 127.0.0.1:9090

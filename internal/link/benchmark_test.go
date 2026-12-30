@@ -12,6 +12,16 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 )
 
+// Complete the control write inline so the next iteration can reuse its buffer.
+func benchmarkRequest(broker *Broker, target Target, handler StreamHandler) (string, error) {
+	target.Direction = protocol.LinkDirectionProxy
+	offer, err := broker.createPending(target, nil, nil, handler, nil)
+	if err != nil {
+		return "", err
+	}
+	return offer.LinkID, broker.sendOpen(offer)
+}
+
 func BenchmarkBrokerPendingLifecycle(b *testing.B) {
 	ctx, cancelContext := context.WithCancel(context.Background())
 	broker := NewBroker(ctx)
@@ -32,7 +42,7 @@ func BenchmarkBrokerPendingLifecycle(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		controlFrames.Reset()
-		linkID, err := broker.request(target, nil, nil, func(context.Context, string, net.Conn) error {
+		linkID, err := benchmarkRequest(broker, target, func(context.Context, string, net.Conn) error {
 			return nil
 		})
 		if err != nil {
@@ -61,7 +71,7 @@ func BenchmarkBrokerPendingLifecycleParallel(b *testing.B) {
 	b.ReportAllocs()
 	b.RunParallel(func(parallel *testing.PB) {
 		for parallel.Next() {
-			linkID, err := broker.request(target, nil, nil, func(context.Context, string, net.Conn) error {
+			linkID, err := benchmarkRequest(broker, target, func(context.Context, string, net.Conn) error {
 				return nil
 			})
 			if err != nil {
@@ -95,7 +105,7 @@ func BenchmarkBrokerBindLifecycle(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		controlFrames.Reset()
-		linkID, err := broker.request(target, nil, nil, func(context.Context, string, net.Conn) error {
+		linkID, err := benchmarkRequest(broker, target, func(context.Context, string, net.Conn) error {
 			handlerReady <- struct{}{}
 			<-releaseHandler
 			return nil
@@ -118,6 +128,7 @@ func BenchmarkBrokerBindLifecycle(b *testing.B) {
 		serverData, clientData := net.Pipe()
 		go func() {
 			bindResults <- broker.Bind(context.Background(), serverData, protocol.BindLink{
+				Direction: protocol.LinkDirectionProxy,
 				ClientID:  target.ClientID,
 				SessionID: target.SessionID,
 				ProxyType: protocol.ProxyType(target.TrafficType),
@@ -147,5 +158,30 @@ func BenchmarkBrokerBindLifecycle(b *testing.B) {
 			b.Fatal(err)
 		}
 		clientData.Close()
+	}
+}
+
+func BenchmarkBrokerSaturated(b *testing.B) {
+	for _, state := range []string{"Pending", "Active"} {
+		b.Run(state, func(b *testing.B) {
+			broker := NewBroker(b.Context())
+			defer broker.Close()
+			target := Target{ClientID: "client", BindingName: "proxy", MaxActiveLinks: 1}
+			broker.SetIdleReclaimer(func(string, func() bool) {})
+			// Keep quota occupied without the expiration timer skewing long runs.
+			broker.mutex.Lock()
+			if state == "Pending" {
+				broker.incrementPendingLocked(target)
+			} else {
+				broker.incrementActiveLocked(target)
+			}
+			broker.mutex.Unlock()
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := broker.OfferStream(target, nil); err != ErrCapacityReached {
+					b.Fatalf("unexpected admission result: %v", err)
+				}
+			}
+		})
 	}
 }

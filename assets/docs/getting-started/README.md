@@ -18,6 +18,10 @@ The client and server may be installed on the same host. Formulae do not create 
 configuration files. Release archives are also available from GitHub Releases. Windows amd64
 archives include the officially signed `wintun.dll` required by VNet.
 
+**Upgrading an existing deployment**
+
+Upgrade `portway` and `portwayd` together. The wire version stays at 1, but strict message validation can reject fields from a different release. The YAML fields are unchanged.
+
 ## Commands and configuration files
 
 Common commands are:
@@ -37,6 +41,14 @@ portwayd version
 `full` for a fully annotated template. Existing files are never overwritten. Without an explicit
 path, `portway run` reads `client.yaml` and `portwayd run` reads `server.yaml` from the current directory.
 
+Use the same credential on both sides. Before starting, copy the generated client’s `authentication.token` into `authentication.shared.token` on the server. In the full templates, uncomment only the optional examples you need.
+
+Relative paths in YAML start in the directory containing the main configuration file. This applies
+to QUIC certificates, keys and CA files, public HTTPS certificate pairs, authentication directories
+and the IP deny list. If you launch Portway from a different directory, check these paths before
+upgrading or use absolute paths. Command-line paths such as `gen cert --output-dir DIR` still
+start in your current directory.
+
 The following examples use a shared token. Use the same cryptographically secure random token of
 more than 32 UTF-8 characters on both sides, and never commit real credentials.
 
@@ -50,7 +62,9 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 ```
 
 The client publishes local SSH on TCP port `22022` at the server:
@@ -97,16 +111,16 @@ transport:
   listen_address: 0.0.0.0:7000
 
 authentication:
-  shared_token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
+  shared:
+    enabled: true
+    token: REPLACE_WITH_SAME_RANDOM_TOKEN_OVER_32_CHARS
 
 forwards:
   enabled: true
   rules:
-    - ip_range: 10.20.1.0/24
+    - cidr: 10.20.1.0/24
       tcp:
-        port_ranges:
-          - start: 5432
-            end: 5432
+        - 5432
 ```
 
 The client creates a local loopback entry point:
@@ -141,12 +155,12 @@ VNet assigns stable private IPv4 addresses to the server and Managed clients, pr
 VPN-like node-to-node experience. It is not an unrestricted network: each destination node's
 TCP and UDP inbound port policy remains the access boundary.
 
-Create a Managed client record under `managed_clients_path`, then configure addresses and policies
+Create a Managed client record under `managed_clients_dir`, then configure addresses and policies
 on the server:
 
 ```yaml
 authentication:
-  managed_clients_path: ./managed
+  managed_clients_dir: ./managed
 
 virtual_network:
   enabled: true
@@ -154,17 +168,13 @@ virtual_network:
   server_ip: 172.20.0.1
   server_ports:
     tcp:
-      port_ranges:
-        - start: 22
-          end: 22
+      - 22
   nodes:
     - client_id: edge-a
       ip: 172.20.0.2
       ports:
         tcp:
-          port_ranges:
-            - start: 8080
-              end: 8080
+          - 8080
 ```
 
 Managed clients only provide identity, token, and transport settings that match their server-side
@@ -182,7 +192,7 @@ P2P also requires `P+1/UDP`, where `P` is the transport port. See
 TCP and QUIC transport do not change Proxy, Forward, or VNet semantics. In addition to Portway
 token authentication, QUIC requires the client to validate the server TLS certificate.
 
-Run `portwayd gen cert` in the server’s working directory. By default it writes to `./certs/`
+Run `portwayd gen cert` in the directory containing `server.yaml`. By default it writes to `./certs/`
 and creates a certificate valid for `localhost` and `127.0.0.1`. For a remote deployment, supply
 the DNS name or IP address that the client will verify. For example:
 
@@ -190,9 +200,7 @@ the DNS name or IP address that the client will verify. For example:
 portwayd gen cert --server-name gateway.example.com --ip 10.0.0.10
 ```
 
-The full configuration templates use the paths below. Relative QUIC certificate paths resolve
-from each process’s working directory, even when `run` receives an explicit YAML path. If you
-use `gen cert --output-dir DIR`, set `cert_file` and `key_file` to the files in that directory.
+Set the following fields in `server.yaml`.
 
 ```yaml
 transport:
@@ -203,7 +211,7 @@ transport:
     key_file: ./certs/server.key
 ```
 
-Copy `root-ca.crt` to `./certs/` in the client’s working directory. Configure the server’s
+Copy `root-ca.crt` to `./certs/` beside `client.yaml`. Configure the server’s
 reachable address and the identity on its certificate.
 
 ```yaml

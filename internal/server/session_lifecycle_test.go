@@ -43,6 +43,38 @@ func TestClientConnectionLogFieldsIncludeBoundDataIdentity(t *testing.T) {
 	}
 }
 
+func TestDataBindingRequiresCurrentControlOwner(t *testing.T) {
+	service := &Service{clientRegistry: session.NewRegistry()}
+	identity := setupManagedGeneration(t, service, 1)
+	controlConn, peer := net.Pipe()
+	defer controlConn.Close()
+	defer peer.Close()
+	owner := &testStream{Conn: controlConn}
+	now := time.Now()
+	if _, _, _, err := service.clientRegistry.RegisterAuthenticated(identity.ClientID, "", "current", owner, now, identity); err != nil {
+		t.Fatal(err)
+	}
+	check := func(parent transport.Stream, accepted bool) {
+		t.Helper()
+		data := transport.Inbound{Authentication: identity, ParentControl: parent}
+		release, err := service.dataBindingGuard(data, identity.ClientID, "current").Enter()
+		if err == nil {
+			release()
+		}
+		if (err == nil) != accepted {
+			t.Fatalf("binding permitted = %v, want %v", err == nil, accepted)
+		}
+	}
+	check(owner, false)
+	service.clientRegistry.Activate(identity.ClientID, "current", now)
+	check(owner, true)
+	check(&testStream{Conn: peer}, false)
+	check(nil, true) // Independently authenticated TCP stream.
+	service.clientRegistry.Disconnect(identity.ClientID, "current", now)
+	check(owner, false)
+	check(nil, false)
+}
+
 func TestSuspendClientPreservesProxyActivationAfterHeartbeatRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

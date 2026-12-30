@@ -3,13 +3,14 @@ package peer
 import (
 	"context"
 	"encoding/base64"
-	"encoding/binary"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/acexy/portway/internal/config"
+	"github.com/acexy/portway/internal/limits"
 	"github.com/acexy/portway/internal/protocol"
 	"github.com/acexy/portway/internal/vnet"
 	"github.com/acexy/portway/internal/vnet/internal/testpacket"
@@ -136,6 +137,8 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	router.ActivateClient("client-a")
+	router.ActivateClient("client-b")
 	now := time.Unix(100, 0)
 	opener := packetdata.Flow{Protocol: packetdata.ProtocolTCP, SourceIP: netip.MustParseAddr("172.20.0.2"),
 		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 8080, TCPFlags: 2}
@@ -144,8 +147,7 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 	}
 	key, _ := peerFlowKey(opener)
 	state := &peerOfferState{active: true, offer: protocol.VNetPeerOffer{PeerGeneration: 1, PeerClientID: "client-b"}}
-	endpoint := &PeerEndpoint{virtualIP: opener.SourceIP, offers: map[uint64]*peerOfferState{1: state},
-	}
+	endpoint := &PeerEndpoint{virtualIP: opener.SourceIP, offers: map[uint64]*peerOfferState{1: state}}
 	endpoint.flows.Set(key, peerFlowRoute{direct: true, generation: 1, opener: opener, expiresAt: now.Add(peerTCPFlowIdle)})
 	renewals := 0
 	endpoint.SetFlowOpener(func(generation uint64, peerID string, flow packetdata.Flow) error {
@@ -159,6 +161,9 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 	reply := opener
 	reply.SourceIP, reply.DestinationIP = opener.DestinationIP, opener.SourceIP
 	reply.SourcePort, reply.DestinationPort = opener.DestinationPort, opener.SourcePort
+	if endpoint.authorizeInbound(state, reply, now) || renewals != 0 {
+		t.Fatal("reverse SYN reused the original direct flow")
+	}
 	reply.TCPFlags = 0x10
 	for index := 0; index < 61; index++ {
 		now = now.Add(10 * time.Second)
@@ -175,7 +180,7 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 		t.Fatalf("long-lived direct flow could not fall back: %v", err)
 	}
 	configuration := testVNetConfiguration()
-	configuration.Nodes[1].Ports.TCP.PortRanges = nil
+	configuration.Nodes[1].Ports.TCP = nil
 	if err := router.ApplyPolicy(configuration); err != nil {
 		t.Fatal(err)
 	}
@@ -185,9 +190,170 @@ func TestDirectActivityRenewsCenterAuthorizationForLongLivedFlow(t *testing.T) {
 	}
 }
 
+func TestLatePeerRenewalCannotAuthorizeReplacementFlow(t *testing.T) {
+	now := time.Unix(100, 0)
+	flow := packetdata.Flow{Protocol: packetdata.ProtocolUDP, SourceIP: netip.MustParseAddr("172.20.0.2"),
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 53}
+	key := packetdata.MakeKey(flow)
+	state := &peerOfferState{active: true, offer: protocol.VNetPeerOffer{PeerGeneration: 1}}
+	endpoint := &PeerEndpoint{virtualIP: flow.SourceIP, offers: map[uint64]*peerOfferState{1: state}}
+	original := peerFlowRoute{instance: 1, direct: true, generation: 1, opener: flow, expiresAt: now.Add(peerUDPFlowIdle)}
+	endpoint.flows.Set(key, original)
+	replacement := original
+	replacement.instance++
+	endpoint.SetFlowOpener(func(uint64, string, packetdata.Flow) error {
+		// Simulate tuple reuse during the unlocked control write.
+		endpoint.mutex.Lock()
+		endpoint.flows.Set(key, replacement)
+		endpoint.mutex.Unlock()
+		return nil
+	})
+	reply := packetdata.Flow{Protocol: flow.Protocol, SourceIP: flow.DestinationIP, SourcePort: flow.DestinationPort,
+		DestinationIP: flow.SourceIP, DestinationPort: flow.SourcePort}
+	if endpoint.authorizeInbound(state, reply, now) {
+		t.Fatal("accepted an old packet against the replacement flow")
+	}
+	if current, ok := endpoint.flows.Get(key); !ok || current != replacement {
+		t.Fatal("late renewal changed the replacement flow")
+	}
+}
+
+func TestPeerInboundPolicy(t *testing.T) {
+	for _, ranges := range [][]protocol.VNetPeerPortRange{
+		{{Start: 0, End: 1}}, {{Start: 2, End: 1}},
+		{{Start: 1, End: 2}, {Start: 2, End: 3}},
+		{{Start: 4, End: 4}, {Start: 1, End: 2}},
+	} {
+		if validPeerPorts(ranges) {
+			t.Errorf("accepted invalid inbound policy %v", ranges)
+		}
+	}
+	offer := protocol.VNetPeerOffer{InboundTCP: []protocol.VNetPeerPortRange{{Start: 1, End: 22}, {Start: 80, End: 65535}}}
+	if !validPeerPorts(offer.InboundTCP) || !peerPortAllowed(offer, packetdata.ProtocolTCP, 22) ||
+		!peerPortAllowed(offer, packetdata.ProtocolTCP, 65535) || peerPortAllowed(offer, packetdata.ProtocolTCP, 23) ||
+		peerPortAllowed(offer, packetdata.ProtocolUDP, 80) {
+		t.Fatal("inbound policy lost a boundary, gap or protocol constraint")
+	}
+}
+
+func TestPeerOfferRetirementCancelsProbesAndReleasesCapacity(t *testing.T) {
+	endpoint := &PeerEndpoint{context: t.Context(), clientID: "local", offers: make(map[uint64]*peerOfferState)}
+	offer := protocol.VNetPeerOffer{
+		PeerGeneration: 1, PeerClientID: "remote", PeerVirtualIP: "172.20.0.3",
+		PeerFingerprint: strings.Repeat("a", 64),
+		PairTicket:      base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
+		Role:            protocol.VNetPeerRoleServer, ExpiresAtUnixMS: time.Now().Add(time.Minute).UnixMilli(),
+	}
+	invalid := offer
+	invalid.InboundUDP = []protocol.VNetPeerPortRange{{Start: 2, End: 1}}
+	if err := endpoint.ApplyOffer(invalid); err == nil || len(endpoint.offers) != 0 {
+		t.Fatal("invalid policy reached peer discovery")
+	}
+	for i := range limits.HardMaxPeersPerNode {
+		endpoint.offers[uint64(i+2)] = &peerOfferState{}
+	}
+	if err := endpoint.ApplyOffer(offer); err == nil {
+		t.Fatal("excess offer admitted")
+	}
+	delete(endpoint.offers, 2)
+	if err := endpoint.ApplyOffer(offer); err != nil {
+		t.Fatal(err)
+	}
+	state := endpoint.offers[1]
+	endpoint.failPath(state, "probe_timeout")
+	endpoint.failPath(state, "duplicate")
+	if endpoint.offers[1] != nil || state.probeContext.Err() != context.Canceled {
+		t.Fatal("failed offer kept its timer or capacity")
+	}
+	offer.PeerGeneration = 2
+	if err := endpoint.ApplyOffer(offer); err != nil {
+		t.Fatal(err)
+	}
+	state = endpoint.offers[2]
+	endpoint.Revoke(protocol.VNetPeerRevoke{PeerGeneration: 2, PeerClientID: "remote"})
+	if state.probeContext.Err() != context.Canceled {
+		t.Fatal("revocation retained probe tasks")
+	}
+	endpoint.waitGroup.Wait()
+}
+
+func TestPeerSendPinsRelayAndPreservesNewerActivity(t *testing.T) {
+	now := time.Unix(100, 0)
+	endpoint := &PeerEndpoint{mtu: 1150}
+	flow := packetdata.Flow{Protocol: packetdata.ProtocolUDP, SourceIP: netip.MustParseAddr("172.20.0.2"),
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 8080}
+	if sent, err := endpoint.Send(flow, []byte{1}, now); sent || err != nil {
+		t.Fatal("missing path should use relay")
+	}
+	key := packetdata.MakeKey(flow)
+	if route, ok := endpoint.flows.Get(key); !ok || route.direct {
+		t.Fatal("first send returned without recording relay ownership")
+	}
+	endpoint.MarkRelay(flow, now.Add(-time.Second))
+	if route, ok := endpoint.flows.Get(key); !ok || !route.expiresAt.Equal(now.Add(peerUDPFlowIdle)) {
+		t.Fatal("older packet shortened relay lifetime")
+	}
+}
+
+func TestPeerFullTableRejectsUntrackedRelayFlows(t *testing.T) {
+	now := time.Unix(100, 0)
+	endpoint := &PeerEndpoint{mtu: 1150}
+	flow := packetdata.Flow{Protocol: packetdata.ProtocolUDP, SourceIP: netip.MustParseAddr("172.20.0.2"),
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 8080}
+	endpoint.MarkRelay(flow, now)
+	for i := range peerMaximumTrackedFlows - 1 {
+		endpoint.flows.Set(packetdata.Key{FirstPort: uint16(i)}, peerFlowRoute{expiresAt: now.Add(time.Minute)})
+	}
+	if handled, err := endpoint.Send(flow, []byte{1}, now); handled || err != nil {
+		t.Fatalf("full table blocked an established relay flow: %v", err)
+	}
+	if !endpoint.MarkRelay(flow, now) {
+		t.Fatal("full table blocked delivery of an established relay flow")
+	}
+	next := flow
+	next.SourcePort++
+	syn := next
+	syn.Protocol, syn.TCPFlags = packetdata.ProtocolTCP, 2
+	for _, opener := range []packetdata.Flow{next, syn} {
+		if handled, err := endpoint.Send(opener, []byte{1}, now); !handled || err != nil {
+			t.Errorf("untracked protocol %d packet escaped to relay: %v", opener.Protocol, err)
+		}
+		if endpoint.MarkRelay(opener, now) {
+			t.Errorf("untracked protocol %d packet admitted for local delivery", opener.Protocol)
+		}
+		if _, ok := endpoint.flows.Get(packetdata.MakeKey(opener)); ok {
+			t.Fatal("new flow displaced a live entry")
+		}
+	}
+	if endpoint.capacityRejected != 4 || endpoint.flows.Len() != peerMaximumTrackedFlows {
+		t.Fatalf("capacity rejections = %d, entries = %d", endpoint.capacityRejected, endpoint.flows.Len())
+	}
+
+	// Once a slot opens, accept the retried datagram and pin both directions.
+	endpoint.flows.Delete(packetdata.Key{})
+	if handled, err := endpoint.Send(next, []byte{1}, now); handled || err != nil {
+		t.Fatalf("relay admission did not recover: %v", err)
+	}
+	state := &peerOfferState{active: true, offer: protocol.VNetPeerOffer{
+		PeerGeneration: 1, InboundUDP: []protocol.VNetPeerPortRange{{Start: 50000, End: 50002}},
+	}}
+	endpoint.offers = map[uint64]*peerOfferState{1: state}
+	endpoint.flows.Delete(packetdata.Key{FirstPort: 1})
+	reply := next
+	reply.SourceIP, reply.DestinationIP = next.DestinationIP, next.SourceIP
+	reply.SourcePort, reply.DestinationPort = next.DestinationPort, next.SourcePort
+	if endpoint.authorizeInbound(state, reply, now) {
+		t.Fatal("direct activation migrated an established relay flow")
+	}
+	reply.DestinationPort++
+	if !endpoint.authorizeInbound(state, reply, now) {
+		t.Fatal("a new flow could not use the newly active direct path")
+	}
+}
+
 func TestPeerFlowExpiryIsCheckedBetweenCleanupTicks(t *testing.T) {
 	now := time.Unix(100, 0)
-	key := [13]byte{1}
+	key := packetdata.Key{Protocol: packetdata.ProtocolUDP}
 	endpoint := &PeerEndpoint{}
 	endpoint.flows.Set(key, peerFlowRoute{direct: true, expiresAt: now})
 	if _, exists := endpoint.flowLocked(key, now); exists {
@@ -201,17 +367,13 @@ func testVNetConfiguration() config.VirtualNetworkConfig {
 		CIDR:           "172.20.0.0/16",
 		ServerIP:       "172.20.0.1",
 		PacketChannels: 4,
-		ServerPorts: config.VNetPortPermissions{TCP: config.ForwardPortPermission{
-			PortRanges: []config.PortRange{{Start: 22, End: 22}},
-		}},
+		ServerPorts:    config.VNetPortPermissions{TCP: config.PortList{{Start: 22, End: 22}}},
 		Nodes: []config.VNetNodeConfig{
 			{ClientID: "client-a", IP: "172.20.0.2"},
 			{
 				ClientID: "client-b",
 				IP:       "172.20.0.3",
-				Ports: config.VNetPortPermissions{TCP: config.ForwardPortPermission{
-					PortRanges: []config.PortRange{{Start: 8080, End: 8080}},
-				}},
+				Ports:    config.VNetPortPermissions{TCP: config.PortList{{Start: 8080, End: 8080}}},
 			},
 		},
 	}
@@ -221,8 +383,7 @@ func BenchmarkPeerEstablishedFlow(b *testing.B) {
 	endpoint := &PeerEndpoint{context: b.Context()}
 	expires := time.Now().Add(time.Hour)
 	for i := range peerMaximumTrackedFlows - 1 {
-		var key [13]byte
-		binary.BigEndian.PutUint32(key[:4], uint32(i))
+		key := packetdata.Key{FirstPort: uint16(i)}
 		endpoint.flows.Set(key, peerFlowRoute{expiresAt: expires})
 	}
 	flow := packetdata.Flow{
@@ -235,5 +396,54 @@ func BenchmarkPeerEstablishedFlow(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		endpoint.MarkRelay(flow, time.Now())
+	}
+}
+
+func TestDirectResetRetiresBothLocalAndCenterFlow(t *testing.T) {
+	router, err := vnet.NewRouter(testVNetConfiguration(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router.ActivateClient("client-a")
+	router.ActivateClient("client-b")
+	now := time.Unix(100, 0)
+	first := packetdata.Flow{Protocol: packetdata.ProtocolTCP, SourceIP: netip.MustParseAddr("172.20.0.2"),
+		DestinationIP: netip.MustParseAddr("172.20.0.3"), SourcePort: 50000, DestinationPort: 8080, TCPFlags: 2}
+	if _, err := router.AuthorizePeerFlow("client-a", first, now); err != nil {
+		t.Fatal(err)
+	}
+	state := &peerOfferState{active: true, offer: protocol.VNetPeerOffer{PeerGeneration: 1, PeerClientID: "client-b"}}
+	endpoint := &PeerEndpoint{virtualIP: first.SourceIP, offers: map[uint64]*peerOfferState{1: state}}
+	key, _ := peerFlowKey(first)
+	if !endpoint.admitFlowLocked(first, now) {
+		t.Fatal("local admission rejected")
+	}
+	endpoint.flows.Set(key, peerFlowRoute{direct: true, generation: 1, opener: first,
+		renewAt: now.Add(time.Minute), expiresAt: now.Add(peerTCPFlowIdle)})
+	resets := 0
+	endpoint.SetFlowOpener(func(generation uint64, peerID string, flow packetdata.Flow) error {
+		if generation != 1 || peerID != "client-b" || flow.SourceIP != first.SourceIP || !flow.IsTCPReset() {
+			t.Fatal("incorrect retirement metadata")
+		}
+		resets++
+		router.RetirePeerFlow("client-a", flow)
+		router.RetirePeerFlow("client-a", flow)
+		return nil
+	})
+	reset := packetdata.Flow{Protocol: first.Protocol, SourceIP: first.DestinationIP, SourcePort: first.DestinationPort,
+		DestinationIP: first.SourceIP, DestinationPort: first.SourcePort, TCPFlags: packetdata.TCPResetFlag}
+	if !endpoint.authorizeInbound(state, reset, now) || resets != 1 || endpoint.flows.Len() != 0 ||
+		endpoint.admission.Count(first.SourceIP, first.DestinationIP) != 0 {
+		t.Fatal("reset leaked a direct flow")
+	}
+	first.SourcePort++
+	if _, err := router.AuthorizePeerFlow("client-a", first, now); err != nil {
+		t.Fatal("center capacity was not released", err)
+	}
+	endpoint.MarkRelay(first, now)
+	first.TCPFlags = packetdata.TCPResetFlag
+	endpoint.MarkRelay(first, now)
+	if endpoint.flows.Len() != 0 {
+		t.Fatal("relay pin retained after reset")
 	}
 }

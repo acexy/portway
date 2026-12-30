@@ -1,7 +1,6 @@
 package session
 
 import (
-	"net"
 	"testing"
 	"time"
 
@@ -16,16 +15,13 @@ func TestRecoveryInitializationKeepsOriginalExpiry(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			registry := NewRegistry()
-			local, peer := net.Pipe()
-			defer local.Close()
-			defer peer.Close()
 			start := time.Unix(1000, 0)
-			registry.Register("client", "", "old", local, start)
+			registry.Register("client", "", "old", nil, start)
 			if !registry.Activate("client", "old", start) {
 				t.Fatal("activation failed")
 			}
 			registry.Disconnect("client", "old", start)
-			resumed, _, _, err := registry.Register("client", "old", "new", local, start.Add(30*time.Second))
+			resumed, _, _, err := registry.Register("client", "old", "new", nil, start.Add(30*time.Second))
 			if !resumed || err != nil {
 				t.Fatalf("resume failed: %v", err)
 			}
@@ -39,7 +35,7 @@ func TestRecoveryInitializationKeepsOriginalExpiry(t *testing.T) {
 			if accepted, _ := registry.Heartbeat("client", "new", 1, deadline); accepted {
 				t.Fatal("expired session accepted heartbeat")
 			}
-			_, _, _, err = registry.Register("client", "new", "third", local, deadline)
+			_, _, _, err = registry.Register("client", "new", "third", nil, deadline)
 			if err == nil || err.Code != protocol.SessionErrorSessionExpired {
 				t.Fatalf("expired session resumed: %v", err)
 			}
@@ -53,14 +49,11 @@ func TestRecoveryInitializationKeepsOriginalExpiry(t *testing.T) {
 
 func TestSuccessfulRecoveryStartsNewSuspensionWindow(t *testing.T) {
 	registry := NewRegistry()
-	local, peer := net.Pipe()
-	defer local.Close()
-	defer peer.Close()
 	start := time.Unix(1000, 0)
-	registry.Register("client", "", "old", local, start)
+	registry.Register("client", "", "old", nil, start)
 	registry.Activate("client", "old", start)
 	registry.Disconnect("client", "old", start)
-	registry.Register("client", "old", "new", local, start.Add(30*time.Second))
+	registry.Register("client", "old", "new", nil, start.Add(30*time.Second))
 	if !registry.Activate("client", "new", start.Add(40*time.Second)) {
 		t.Fatal("recovery activation failed")
 	}
@@ -77,16 +70,13 @@ func TestSuccessfulRecoveryStartsNewSuspensionWindow(t *testing.T) {
 
 func TestRecoveryRetainsKnownIdentityAcrossLostHellos(t *testing.T) {
 	registry := NewRegistry()
-	local, peer := net.Pipe()
-	defer local.Close()
-	defer peer.Close()
 	start := time.Unix(1000, 0)
-	registry.Register("client", "", "known", local, start)
+	registry.Register("client", "", "known", nil, start)
 	registry.Activate("client", "known", start)
 	registry.Disconnect("client", "known", start)
 	for index, next := range []string{"lost-first", "lost-second", "received"} {
 		now := start.Add(time.Duration(index+1) * time.Second)
-		resumed, _, _, err := registry.Register("client", "known", next, local, now)
+		resumed, _, _, err := registry.Register("client", "known", next, nil, now)
 		if err != nil || !resumed {
 			t.Fatalf("lost Hello made known identity unusable: %v", err)
 		}
@@ -98,8 +88,8 @@ func TestRecoveryRetainsKnownIdentityAcrossLostHellos(t *testing.T) {
 		t.Fatal("final activation failed")
 	}
 	registry.Disconnect("client", "received", start.Add(5*time.Second))
-	_, _, _, err := registry.Register("client", "known", "replay", local, start.Add(6*time.Second))
-	if err == nil || err.Code != protocol.SessionErrorResumeSessionMismatch {
+	_, _, _, err := registry.Register("client", "known", "replay", nil, start.Add(6*time.Second))
+	if err == nil || err.Code != protocol.SessionErrorResumeSessionMismatch || err.Retryable {
 		t.Fatalf("activation retained obsolete identity: %v", err)
 	}
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,11 +29,9 @@ authentication:
 permissions:
   proxies:
     tcp:
-      port_ranges:
-        - start: 20000
-          end: 20999
+      - "20000-20999"
     http:
-      public_schemes: [http]
+      schemes: [http]
       domains:
         - "*.customer-a.example.com"
 `)
@@ -55,14 +54,18 @@ configuration:
 	writeTestConfiguration(t, serverPath, `
 proxies:
   http:
-    listen_address: 127.0.0.1:8080
+    listeners:
+      http:
+        listen_address: 127.0.0.1:8080
 authentication:
-  shared_token: cG9ydHdheS10ZXN0LXNoYXJlZC10b2tlbi0wMDAwMDE
-  governed_clients_path: governed
-  managed_clients_path: managed
+  shared:
+    enabled: true
+    token: cG9ydHdheS10ZXN0LXNoYXJlZC10b2tlbi0wMDAwMDE
+  governed_clients_dir: governed
+  managed_clients_dir: managed
 `)
 
-	configuration, err := LoadServer(serverPath, false)
+	configuration, err := LoadServer(serverPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,10 +136,10 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  managed_clients_path: managed
+  managed_clients_dir: managed
 `)
 
-	if _, err := LoadServer(serverPath, false); err == nil ||
+	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "requires the public HTTP listener") {
 		t.Fatalf("managed unavailable scheme error = %v", err)
 	}
@@ -160,9 +163,7 @@ authentication:
 permissions:
   proxies:
     tcp:
-      port_ranges:
-        - start: 20000
-          end: 20999
+      - "20000-20999"
 `)
 	writeTestConfiguration(t, filepath.Join(managedDirectory, "internal-a.yaml"), `
 authentication:
@@ -175,11 +176,11 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  governed_clients_path: governed
-  managed_clients_path: managed
+  governed_clients_dir: governed
+  managed_clients_dir: managed
 `)
 
-	_, err := LoadServer(serverPath, false)
+	_, err := LoadServer(serverPath)
 	if err == nil || !strings.Contains(err.Error(), "globally unique") {
 		t.Fatalf("expected duplicate Token rejection, got %v", err)
 	}
@@ -212,59 +213,40 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  governed_clients_path: governed
-  managed_clients_path: managed
+  governed_clients_dir: governed
+  managed_clients_dir: managed
 `)
 
-	_, err := LoadServer(serverPath, false)
+	_, err := LoadServer(serverPath)
 	if err == nil || !strings.Contains(err.Error(), "both governed and managed") {
 		t.Fatalf("expected duplicate ClientID rejection, got %v", err)
 	}
 }
 
-func TestLoadServerRejectsRemovedTokenField(t *testing.T) {
-	serverPath := filepath.Join(t.TempDir(), "server.yaml")
-	writeTestConfiguration(t, serverPath, `
-authentication:
-  token: removed-server-token-field-with-at-least-32-bytes
-`)
-
-	if _, err := LoadServer(serverPath, false); err == nil {
-		t.Fatal("expected removed authentication.token field to be rejected")
-	}
-}
-
-func TestValidateManagedProxiesRejectsPublicBindingConflicts(t *testing.T) {
-	tests := []struct {
-		name    string
-		proxies []ProxyConfig
+func TestManagedPublicBindingConflicts(t *testing.T) {
+	for _, test := range []struct {
+		kind     protocol.ProxyType
+		public   ProxyPublicConfig
+		conflict string
 	}{
-		{
-			name: "duplicate TCP port",
-			proxies: []ProxyConfig{
-				{Name: "first", Type: "tcp", Local: EndpointConfig{IP: "127.0.0.1", Port: 1}, Public: ProxyPublicConfig{Port: 20000}},
-				{Name: "second", Type: "tcp", Local: EndpointConfig{IP: "127.0.0.1", Port: 2}, Public: ProxyPublicConfig{Port: 20000}},
-			},
-		},
-		{
-			name: "duplicate UDP port",
-			proxies: []ProxyConfig{
-				{Name: "first", Type: "udp", Local: EndpointConfig{IP: "127.0.0.1", Port: 1}, Public: ProxyPublicConfig{Port: 20000}},
-				{Name: "second", Type: "udp", Local: EndpointConfig{IP: "127.0.0.1", Port: 2}, Public: ProxyPublicConfig{Port: 20000}},
-			},
-		},
-		{
-			name: "duplicate HTTP domain",
-			proxies: []ProxyConfig{
-				{Name: "first", Type: "http", Local: EndpointConfig{IP: "127.0.0.1", Port: 1}, Public: ProxyPublicConfig{Domain: "app.example.com", Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}}},
-				{Name: "second", Type: "http", Local: EndpointConfig{IP: "127.0.0.1", Port: 2}, Public: ProxyPublicConfig{Domain: "app.example.com", Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}}},
-			},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if err := ValidateManagedProxies(test.proxies); err == nil {
-				t.Fatal("expected managed public binding conflict rejection")
+		{protocol.ProxyTypeTCP, ProxyPublicConfig{Port: 20000}, "TCP remote port"},
+		{protocol.ProxyTypeUDP, ProxyPublicConfig{Port: 20000}, "UDP remote port"},
+		{protocol.ProxyTypeHTTP, ProxyPublicConfig{Domain: "app.example.com"}, "HTTP domain"},
+	} {
+		t.Run(string(test.kind), func(t *testing.T) {
+			proxies := []ProxyConfig{
+				{Name: "first", Type: test.kind, Local: EndpointConfig{Port: 1}, Public: test.public},
+				{Name: "second", Type: test.kind, Local: EndpointConfig{Port: 2}, Public: test.public},
+			}
+			if err := ValidateManagedConfiguration(ManagedConfiguration{Proxies: proxies}); err == nil || !strings.Contains(err.Error(), "duplicated") {
+				t.Fatalf("duplicate binding within one client: %v", err)
+			}
+			clients := map[string]ManagedClientConfig{
+				"client-a": {Configuration: ManagedConfiguration{Proxies: proxies[:1]}},
+				"client-b": {Configuration: ManagedConfiguration{Proxies: proxies[1:]}},
+			}
+			if err := validateManagedClientConflicts(clients, nil); err == nil || !strings.Contains(err.Error(), test.conflict) {
+				t.Fatalf("duplicate binding across clients: %v", err)
 			}
 		})
 	}
@@ -283,14 +265,33 @@ func TestProxyLocalIPDefaultsConsistently(t *testing.T) {
 		t.Fatalf("unexpected client local IP %q", clientConfiguration.Proxies[0].Local.IP)
 	}
 
-	managedProxies := []ProxyConfig{{
-		Name: "managed-proxy", Type: "tcp", Local: EndpointConfig{Port: 22}, Public: ProxyPublicConfig{Port: 22023},
-	}}
-	if err := ValidateManagedProxies(managedProxies); err != nil {
-		t.Fatalf("validate managed proxies: %v", err)
+	directory := t.TempDir()
+	writeTestConfiguration(t, filepath.Join(directory, "customer-node.yaml"), `
+authentication:
+  client_id: managed-client
+  token: cG9ydHdheS10ZXN0LW1hbmFnZWQtdG9rZW4tMDAwMDE
+configuration:
+  revision: 1
+  proxies:
+    - name: ssh
+      type: tcp
+      local:
+        port: 22
+      public:
+        port: 22022
+`)
+
+	clients, err := loadManagedClients(directory, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if managedProxies[0].Local.IP != "127.0.0.1" {
-		t.Fatalf("unexpected managed local IP %q", managedProxies[0].Local.IP)
+	proxies := clients["managed-client"].Configuration.Proxies
+	if len(proxies) != 1 {
+		t.Fatal("Managed client must be indexed by its client ID regardless of file name")
+	}
+	proxy := proxies[0]
+	if proxy.Local.IP != "127.0.0.1" {
+		t.Fatalf("unexpected managed local IP %q", proxy.Local.IP)
 	}
 }
 
@@ -308,121 +309,10 @@ func TestValidateEndpointIPsRequireCanonicalForm(t *testing.T) {
 
 	serverConfiguration := DefaultServer()
 	sharedToken := "cG9ydHdheS10ZXN0LXNlcnZlci10b2tlbi0wMDAwMDA"
-	serverConfiguration.Authentication.SharedToken = &sharedToken
+	serverConfiguration.Authentication.Shared = SharedAuthenticationConfig{Enabled: true, Token: sharedToken}
 	serverConfiguration.Proxies.BindIP = "2001:0db8::1"
 	if err := validateServer(serverConfiguration); err == nil {
 		t.Fatal("expected non-canonical proxy bind IP rejection")
-	}
-}
-
-func TestLoadManagedClientAppliesProxyDefaults(t *testing.T) {
-	directory := t.TempDir()
-	writeTestConfiguration(t, filepath.Join(directory, "managed-client.yaml"), `
-authentication:
-  client_id: managed-client
-  token: cG9ydHdheS10ZXN0LW1hbmFnZWQtdG9rZW4tMDAwMDE
-configuration:
-  revision: 1
-  proxies:
-    - name: ssh
-      type: tcp
-      local:
-        port: 22
-      public:
-        port: 22022
-`)
-
-	clients, err := loadManagedClients(directory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proxy := clients["managed-client"].Configuration.Proxies[0]
-	if proxy.Local.IP != "127.0.0.1" {
-		t.Fatalf("unexpected managed local IP %q", proxy.Local.IP)
-	}
-}
-
-func TestLoadManagedClientAllowsFileNameIndependentOfClientID(t *testing.T) {
-	directory := t.TempDir()
-	writeTestConfiguration(t, filepath.Join(directory, "customer-node.yaml"), `
-authentication:
-  client_id: managed-client
-  token: cG9ydHdheS10ZXN0LW1hbmFnZWQtdG9rZW4tMDAwMDE
-configuration:
-  revision: 1
-  proxies: []
-`)
-
-	clients, err := loadManagedClients(directory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := clients["managed-client"]; !exists {
-		t.Fatal("managed client was not indexed by its configured client ID")
-	}
-}
-
-func TestValidateManagedClientConflictsRejectsGlobalBindings(t *testing.T) {
-	tests := []struct {
-		name        string
-		firstProxy  ProxyConfig
-		secondProxy ProxyConfig
-		errorText   string
-	}{
-		{
-			name: "TCP port",
-			firstProxy: ProxyConfig{
-				Name: "first", Type: "tcp", Public: ProxyPublicConfig{Port: 20000},
-			},
-			secondProxy: ProxyConfig{
-				Name: "second", Type: "tcp", Public: ProxyPublicConfig{Port: 20000},
-			},
-			errorText: "managed TCP remote port",
-		},
-		{
-			name: "UDP port",
-			firstProxy: ProxyConfig{
-				Name: "first", Type: "udp", Public: ProxyPublicConfig{Port: 20000},
-			},
-			secondProxy: ProxyConfig{
-				Name: "second", Type: "udp", Public: ProxyPublicConfig{Port: 20000},
-			},
-			errorText: "managed UDP remote port",
-		},
-		{
-			name: "HTTP domain",
-			firstProxy: ProxyConfig{
-				Name: "first", Type: "http", Public: ProxyPublicConfig{Domain: "app.example.com", Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}},
-			},
-			secondProxy: ProxyConfig{
-				Name: "second", Type: "http", Public: ProxyPublicConfig{Domain: "app.example.com", Schemes: []protocol.HTTPPublicScheme{protocol.HTTPPublicSchemeHTTP}},
-			},
-			errorText: "managed HTTP domain",
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			clients := map[string]ManagedClientConfig{
-				"client-a": {
-					Authentication: ClientAuthenticationConfig{ClientID: "client-a"},
-					Configuration: ManagedConfiguration{
-						Revision: 1,
-						Proxies:  []ProxyConfig{test.firstProxy},
-					},
-				},
-				"client-b": {
-					Authentication: ClientAuthenticationConfig{ClientID: "client-b"},
-					Configuration: ManagedConfiguration{
-						Revision: 1,
-						Proxies:  []ProxyConfig{test.secondProxy},
-					},
-				},
-			}
-			if err := validateManagedClientConflicts(clients); err == nil ||
-				!strings.Contains(err.Error(), test.errorText) {
-				t.Fatalf("expected global managed conflict rejection, got %v", err)
-			}
-		})
 	}
 }
 
@@ -459,10 +349,10 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  managed_clients_path: managed
+  managed_clients_dir: managed
 `)
 
-	if _, err := LoadServer(serverPath, false); err == nil ||
+	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "managed TCP remote port") {
 		t.Fatalf("expected startup managed binding conflict rejection, got %v", err)
 	}
@@ -477,7 +367,7 @@ func TestValidateGovernedPermissionsRequiresRulesForAllowedTypes(t *testing.T) {
 			name: "TCP without ranges",
 			permissions: GovernedPermissions{
 				Proxies: GovernedProxyPermissions{
-					TCP: &ProxyPermission{}, Limits: DefaultProxyPermissionLimits(),
+					TCP: PortList{}, Limits: DefaultProxyPermissionLimits(),
 				},
 				Forwards: GovernedForwardPermissions{Limits: DefaultForwardPermissionLimits()},
 			},
@@ -486,7 +376,7 @@ func TestValidateGovernedPermissionsRequiresRulesForAllowedTypes(t *testing.T) {
 			name: "UDP without ranges",
 			permissions: GovernedPermissions{
 				Proxies: GovernedProxyPermissions{
-					UDP: &ProxyPermission{}, Limits: DefaultProxyPermissionLimits(),
+					UDP: PortList{}, Limits: DefaultProxyPermissionLimits(),
 				},
 				Forwards: GovernedForwardPermissions{Limits: DefaultForwardPermissionLimits()},
 			},
@@ -512,10 +402,10 @@ func TestValidateGovernedPermissionsRequiresRulesForAllowedTypes(t *testing.T) {
 	valid := GovernedPermissions{
 		Proxies: GovernedProxyPermissions{
 			Limits: DefaultProxyPermissionLimits(),
-			TCP:    &ProxyPermission{PortRanges: []PortRange{{Start: 20000, End: 20999}}},
-			UDP:    &ProxyPermission{PortRanges: []PortRange{{Start: 30000, End: 30999}}},
+			TCP:    PortList{{Start: 20000, End: 20999}},
+			UDP:    PortList{{Start: 30000, End: 30999}},
 			HTTP: &HTTPPermission{
-				PublicSchemes: []protocol.HTTPPublicScheme{
+				Schemes: []protocol.HTTPPublicScheme{
 					protocol.HTTPPublicSchemeHTTP,
 					protocol.HTTPPublicSchemeHTTPS,
 				},
@@ -527,7 +417,7 @@ func TestValidateGovernedPermissionsRequiresRulesForAllowedTypes(t *testing.T) {
 	if err := validateGovernedPermissions(valid); err != nil {
 		t.Fatalf("valid governed permissions were rejected: %v", err)
 	}
-	valid.Proxies.TCP.PortRanges = []PortRange{
+	valid.Proxies.TCP = []PortRange{
 		{Start: 22000, End: 22099},
 		{Start: 20000, End: 20999},
 	}
@@ -544,7 +434,7 @@ authentication:
   token: cG9ydHdheS10ZXN0LWdvdmVybmVkLXRva2VuLTAwMDE
 `)
 
-	clients, err := loadGovernedClients(directory)
+	clients, err := loadGovernedClients(directory, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +460,7 @@ func TestLoadGovernedClientRejectsPermissionLimitOutsideHardBoundary(t *testing.
 		},
 		{
 			name:  "active link overflow",
-			field: "max_active_links",
+			field: "max_links",
 			value: hardMaxActiveLinksPerClient + 1,
 		},
 	}
@@ -587,27 +477,11 @@ permissions:
       %s: %d
 `, test.field, test.value))
 
-			if _, err := loadGovernedClients(directory); err == nil ||
+			if _, err := loadGovernedClients(directory, nil); err == nil ||
 				!strings.Contains(err.Error(), test.field) {
 				t.Fatalf("expected %s rejection, got %v", test.field, err)
 			}
 		})
-	}
-}
-
-func TestValidateManagedProxiesRejectsHardLimitOverflow(t *testing.T) {
-	proxies := make([]ProxyConfig, hardMaxBindingsPerClient+1)
-	for index := range proxies {
-		proxies[index] = ProxyConfig{
-			Name:   fmt.Sprintf("tcp-%d", index),
-			Type:   "tcp",
-			Local:  EndpointConfig{IP: "127.0.0.1", Port: 1},
-			Public: ProxyPublicConfig{Port: uint16(20000 + index)},
-		}
-	}
-	if err := ValidateManagedProxies(proxies); err == nil ||
-		!strings.Contains(err.Error(), "at most 128") {
-		t.Fatalf("expected managed proxy hard limit rejection, got %v", err)
 	}
 }
 
@@ -645,10 +519,10 @@ configuration:
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  managed_clients_path: managed
+  managed_clients_dir: managed
 `)
 
-	if _, err := LoadServer(serverPath, false); err == nil ||
+	if _, err := LoadServer(serverPath); err == nil ||
 		!strings.Contains(err.Error(), "at most 128") {
 		t.Fatalf("expected managed startup hard limit rejection, got %v", err)
 	}
@@ -663,7 +537,7 @@ func TestServerSourceManifestDetectsAuthenticationFileChange(t *testing.T) {
 	serverPath := filepath.Join(configurationDirectory, "server.yaml")
 	writeTestConfiguration(t, serverPath, `
 authentication:
-  governed_clients_path: governed
+  governed_clients_dir: governed
 `)
 	clientPath := filepath.Join(governedDirectory, "customer-a.yaml")
 	writeTestConfiguration(t, clientPath, `
@@ -672,7 +546,7 @@ authentication:
   token: cG9ydHdheS10ZXN0LWdvdmVybmVkLXRva2VuLTAwMDE
 permissions: {}
 `)
-	configuration, err := LoadServer(serverPath, false)
+	configuration, err := LoadServer(serverPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -719,7 +593,7 @@ func TestAuthenticationFilesRejectsDirectoryTotalSizeLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := authenticationFiles(directory); err == nil ||
+	if err := scanAuthenticationFiles(directory, nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "total bytes") {
 		t.Fatalf("expected authentication directory total size rejection, got %v", err)
 	}
@@ -731,7 +605,7 @@ func TestAuthenticationFilesRejectsDirectorySymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := authenticationFiles(link); err == nil ||
+	if err := scanAuthenticationFiles(link, nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "without symbolic links") {
 		t.Fatalf("expected authentication directory symlink rejection, got %v", err)
 	}
@@ -745,7 +619,7 @@ func TestReadAuthenticationFileRejectsSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readAuthenticationFile(link); err == nil ||
+	if err := scanAuthenticationFiles(directory, nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "without symbolic links") {
 		t.Fatalf("expected authentication file symlink rejection, got %v", err)
 	}
@@ -764,7 +638,7 @@ func TestReadAuthenticationFileEnforcesReadLimit(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readAuthenticationFile(path); err == nil ||
+	if err := scanAuthenticationFiles(filepath.Dir(path), nil, nil); err == nil ||
 		!strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected authentication file size rejection, got %v", err)
 	}
@@ -774,5 +648,65 @@ func writeTestConfiguration(t *testing.T, path string, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(strings.TrimSpace(content)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSourceDigestTracksDecodedBytesAcrossReplacement(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "server.yaml")
+	writeTestConfiguration(t, path, "log_level: info\n")
+	candidate := newSourceDigest(path, []byte("log_level: debug\n"))
+	configuration := ServerConfig{SourcePath: path, SourceDigest: hex.EncodeToString(candidate.Sum(nil))}
+	unchanged, err := ServerSourcesUnchanged(configuration)
+	if err != nil || unchanged {
+		t.Fatalf("incorrect main file match: %v, %v", unchanged, err)
+	}
+
+	// Restore the original file from inside the decoder, between the two passes.
+	writeTestConfiguration(t, path, "log_level: debug\n")
+	digest := newSourceDigest("", nil)
+	err = scanAuthenticationFiles(directory, digest, func(file string, data []byte) error {
+		writeTestConfiguration(t, file, "log_level: info\n")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	configuration = ServerConfig{Authentication: ServerAuthenticationConfig{GovernedClientsDir: directory}, SourceDigest: hex.EncodeToString(digest.Sum(nil))}
+	if unchanged, err := ServerSourcesUnchanged(configuration); err != nil || unchanged {
+		t.Fatalf("incorrect directory match: %v, %v", unchanged, err)
+	}
+}
+func TestAuthenticationScanRejectsReplacementAfterEnumeration(t *testing.T) {
+	directory := t.TempDir()
+	for _, name := range []string{"b.yaml", "a.yaml", "replacement.tmp"} {
+		writeTestConfiguration(t, filepath.Join(directory, name), "log_level: info")
+	}
+	var decoded []string
+	err := scanAuthenticationFiles(directory, nil, func(path string, _ []byte) error {
+		decoded = append(decoded, filepath.Base(path))
+		return os.Rename(filepath.Join(directory, "replacement.tmp"), filepath.Join(directory, "b.yaml"))
+	})
+	if err == nil || !strings.Contains(err.Error(), "changed while opening") || strings.Join(decoded, ",") != "a.yaml" {
+		t.Fatalf("decoded=%v, error=%v", decoded, err)
+	}
+}
+func TestAuthenticationScanAcrossDirectoryBatches(t *testing.T) {
+	directory := t.TempDir()
+	const count = 131
+	for i := count - 1; i >= 0; i-- {
+		writeTestConfiguration(t, filepath.Join(directory, fmt.Sprintf("%03d.yaml", i)), "log_level: info")
+	}
+	writeTestConfiguration(t, filepath.Join(directory, "ignore.tmp"), "ignored")
+	decoded := 0
+	err := scanAuthenticationFiles(directory, nil, func(path string, _ []byte) error {
+		if filepath.Base(path) != fmt.Sprintf("%03d.yaml", decoded) {
+			return fmt.Errorf("unexpected file %q at index %d", path, decoded)
+		}
+		decoded++
+		return nil
+	})
+	if err != nil || decoded != count {
+		t.Fatalf("decoded %d of %d files: %v", decoded, count, err)
 	}
 }

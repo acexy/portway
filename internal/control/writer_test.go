@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/acexy/portway/internal/protocol"
@@ -112,4 +113,76 @@ func TestExpiredWriteDoesNotEmitBytes(t *testing.T) {
 	if err := writer.WriteUntil(time.Now().Add(-time.Second), protocol.MessagePing, protocol.Heartbeat{}); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatal(err)
 	}
+}
+
+type blockedControlPayload struct {
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (payload blockedControlPayload) MarshalJSON() ([]byte, error) {
+	close(payload.started)
+	<-payload.resume
+	return []byte("{}"), nil
+}
+
+func TestHeartbeatOvertakesEncodingWithoutInterleaving(t *testing.T) {
+	local, remote := net.Pipe()
+	defer local.Close()
+	defer remote.Close()
+	_ = remote.SetDeadline(time.Now().Add(time.Second))
+	writer := NewWriter(local)
+	payload := blockedControlPayload{make(chan struct{}), make(chan struct{})}
+	result := make(chan error, 2)
+	go func() { result <- writer.Write(protocol.MessageManagedConfigPrepare, payload) }()
+	select {
+	case <-payload.started:
+	case <-time.After(time.Second):
+		close(payload.resume)
+		t.Fatal("encoder did not start")
+	}
+	go func() { result <- writer.Write(protocol.MessagePing, protocol.Heartbeat{Sequence: 1}) }()
+	first, err := protocol.ReadControl(remote)
+	close(payload.resume)
+	if err != nil || first.Type != protocol.MessagePing {
+		t.Fatalf("heartbeat stalled behind encoding: %s %v", first.Type, err)
+	}
+	second, err := protocol.ReadControl(remote)
+	if err != nil || second.Type != protocol.MessageManagedConfigPrepare {
+		t.Fatalf("ordinary frame corrupted: %s %v", second.Type, err)
+	}
+	for range 2 {
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestInitializingWriterOrdersNotificationsAfterCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, client := net.Pipe()
+		defer server.Close()
+		defer client.Close()
+		writer := NewInitializingWriter(server, nil)
+		done := make(chan error, 2)
+		go func() {
+			done <- writer.WriteUntil(time.Now().Add(time.Second), protocol.MessageForwardBindingActivated, protocol.ForwardBindingActivated{})
+		}()
+		synctest.Wait()
+		go func() {
+			done <- writer.Write(protocol.MessageManagedConfigCommitted, protocol.ManagedConfigStatus{})
+			writer.Ready()
+		}()
+		for _, expected := range []protocol.MessageType{protocol.MessageManagedConfigCommitted, protocol.MessageForwardBindingActivated} {
+			frame, err := protocol.ReadControl(client)
+			if err != nil || frame.Type != expected {
+				t.Fatalf("expected %s, got %s: %v", expected, frame.Type, err)
+			}
+		}
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
 }

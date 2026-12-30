@@ -128,8 +128,55 @@ func TestWindowsVNetNetworkConflictReportsFailureAndStopsClient(t *testing.T) {
 func lifecycleVNetAssignment() protocol.VNetAssignment {
 	return protocol.VNetAssignment{
 		NetworkMode: "tun", CIDR: "172.20.0.0/16", ClientIP: "172.20.0.2", ServerIP: "172.20.0.1",
-		MTU: 1280, PacketChannels: 1, TransportGeneration: 1,
+		MTU: system.MTU, PacketChannels: 1, TransportGeneration: 1,
 		PoolGeneration: 1, ConfigGeneration: 1, State: protocol.VNetStateEnabled,
+	}
+}
+
+func TestVNetRejectsUnnegotiatedAssignmentBeforeSetup(t *testing.T) {
+	ticket := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	for _, test := range []struct {
+		mode   protocol.VNetNetworkMode
+		peer   bool
+		ticket string
+	}{
+		{protocol.VNetNetworkModeLoopback, false, ""},
+		{protocol.VNetNetworkModeTUN, false, ticket},
+		{protocol.VNetNetworkModeTUN, true, "invalid"},
+	} {
+		assignment := lifecycleVNetAssignment()
+		assignment.NetworkMode, assignment.PeerRegistrationTicket = test.mode, test.ticket
+		var wire bytes.Buffer
+		if err := protocol.WriteControl(&wire, protocol.MessageVNetAssignment, assignment); err != nil {
+			t.Fatal(err)
+		}
+		envelope, err := protocol.ReadControl(&wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager := &clientVNetManager{clientID: "managed-a", logger: logging.New("test")}
+		session := &controlSession{vnet: manager, peerNegotiated: test.peer}
+		if err := session.handleVNet(envelope); !errors.Is(err, transport.ErrProtocol) || manager.assignment.PoolGeneration != 0 {
+			t.Errorf("mode=%s peer=%t: invalid assignment passed admission: %v", test.mode, test.peer, err)
+		}
+	}
+}
+
+func TestPeerStatusWriteFailureAllowsReconnect(t *testing.T) {
+	local, remote := net.Pipe()
+	defer local.Close()
+	remote.Close()
+	session := &controlSession{
+		peerNegotiated: true,
+		vnet:           &clientVNetManager{writer: control.NewWriter(local)},
+	}
+	offer := protocol.Envelope{Type: protocol.MessageVNetPeerOffer, Payload: []byte(`{"peer_client_id":"remote","peer_generation":1}`)}
+	if err := session.handleVNet(offer); err == nil || transport.IsPermanent(err) {
+		t.Fatalf("expected a retryable status write failure, got %v", err)
+	}
+	offer.Payload = []byte(`{"peer_client_id":"remote","peer_generation":0}`)
+	if err := session.handleVNet(offer); !errors.Is(err, transport.ErrProtocol) {
+		t.Fatalf("invalid generation did not fail the protocol: %v", err)
 	}
 }
 
@@ -137,15 +184,22 @@ func TestVNetDeviceSurvivesControlSessionRebind(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	service := NewService(logging.New("test"), config.ClientConfig{})
-	manager := service.attachVNetManager(
-		ctx, logging.New("test"), "managed-a", "session-a",
-		control.NewWriter(&bytes.Buffer{}), nil, "127.0.0.1:3344",
-	)
+	const serverAddress = "127.0.0.1:3344"
+	hello := protocol.ServerHello{
+		ClientID: "managed-a", SessionID: "session-a", ManagementMode: protocol.ManagementModeManaged,
+		Capabilities: []protocol.Capability{protocol.CapabilityVNetIPv4, protocol.CapabilityVNetP2PQUIC},
+	}
+	first := &controlSession{hello: hello, writer: control.NewWriter(&bytes.Buffer{})}
+	manager := service.attachVNetManager(ctx, first, serverAddress)
+	if manager == nil || !first.peerNegotiated {
+		t.Fatal("initial VNet session did not negotiate direct paths")
+	}
 	device := &countingVNetDevice{}
 	assignment := lifecycleVNetAssignment()
 	manager.mutex.Lock()
 	manager.assignment = assignment
 	manager.device = device
+	oldSession := manager.sessionContext
 	manager.mutex.Unlock()
 
 	manager.detachSession()
@@ -154,12 +208,11 @@ func TestVNetDeviceSurvivesControlSessionRebind(t *testing.T) {
 	}
 
 	secondStatus := &bytes.Buffer{}
-	rebound := service.attachVNetManager(
-		ctx, logging.New("test"), "managed-a", "session-b",
-		control.NewWriter(secondStatus), nil, "127.0.0.1:3344",
-	)
-	if rebound != manager {
-		t.Fatal("control-session rebind replaced the VNet manager")
+	hello.SessionID = "session-b"
+	hello.Capabilities = []protocol.Capability{protocol.CapabilityVNetIPv4}
+	second := &controlSession{hello: hello, writer: control.NewWriter(secondStatus)}
+	if rebound := service.attachVNetManager(ctx, second, serverAddress); rebound != manager || second.peerNegotiated {
+		t.Fatal("losing P2P should retire only the direct path")
 	}
 	prepared := atomic.Int32{}
 	manager.prepareNetwork = func(context.Context, system.NetworkSpec) (system.Device, error) {
@@ -174,6 +227,19 @@ func TestVNetDeviceSurvivesControlSessionRebind(t *testing.T) {
 	}
 	if !bytes.Contains(secondStatus.Bytes(), []byte(`"state":"ready"`)) {
 		t.Fatalf("rebound session status = %q", secondStatus.String())
+	}
+
+	// A restarted server can assign the old pool number to the new session.
+	// The old reader may finish only after the new channels have been published.
+	manager.mutex.Lock()
+	manager.channels = []clientVNetChannel{{}}
+	manager.mutex.Unlock()
+	closed, peer := net.Pipe()
+	_ = peer.Close()
+	manager.readChannel(oldSession, device, assignment, &observedVNetStream{Conn: closed})
+	_ = closed.Close()
+	if len(manager.channels) != 1 || bytes.Contains(secondStatus.Bytes(), []byte(`"state":"failed"`)) {
+		t.Fatal("a retired session reported failure or closed the replacement pool")
 	}
 
 	service.closeVNetManager()
@@ -327,7 +393,7 @@ func TestVNetDeviceReaderUsesReplacementPool(t *testing.T) {
 	manager.mutex.Lock()
 	manager.channels = []clientVNetChannel{{
 		stream: stream,
-		writer: vnet.NewPacketWriter(ctx, stream, 1280, time.Second),
+		writer: vnet.NewPacketWriter(ctx, stream, replacement.MTU, time.Second),
 	}}
 	manager.mutex.Unlock()
 	packet := make([]byte, 28)
@@ -339,16 +405,16 @@ func TestVNetDeviceReaderUsesReplacementPool(t *testing.T) {
 	binary.BigEndian.PutUint16(packet[22:24], 53)
 	binary.BigEndian.PutUint16(packet[24:26], 8)
 	_ = peer.SetReadDeadline(time.Now().Add(time.Second))
-	for _, size := range []int{64, 1200, 8} {
+	for _, size := range []int{64, int(replacement.MTU) - len(packet), 8} {
 		next := append(bytes.Clone(packet), bytes.Repeat([]byte{byte(size)}, size)...)
 		binary.BigEndian.PutUint16(next[2:4], uint16(len(next)))
 		binary.BigEndian.PutUint16(next[24:26], uint16(size+8))
 		device.packets <- next
-		if received, err := vnet.ReadPacket(peer, 1280); err != nil || !bytes.Equal(received, next) {
+		if received, err := vnet.ReadPacket(peer, replacement.MTU); err != nil || !bytes.Equal(received, next) {
 			t.Fatalf("replacement pool received %d of %d bytes: %v", len(received), len(next), err)
 		}
 	}
-	manager.failPool(initial.PoolGeneration, vnetFailureChannelReadFailed)
+	manager.failPool(ctx, initial.PoolGeneration, vnetFailureChannelReadFailed)
 	manager.mutex.Lock()
 	remaining := len(manager.channels)
 	manager.mutex.Unlock()
@@ -372,7 +438,7 @@ func TestVNetPoolCleanupDetachesBeforeClosingAndPreservesDevice(t *testing.T) {
 			return manager.applyAssignment(assignment)
 		}},
 		{name: "pool failure", run: func(manager *clientVNetManager) error {
-			manager.failPool(manager.assignment.PoolGeneration, vnetFailureChannelWriteTimeout)
+			manager.failPool(manager.context, manager.assignment.PoolGeneration, vnetFailureChannelWriteTimeout)
 			return nil
 		}},
 		{name: "pool close", run: func(manager *clientVNetManager) error {
@@ -572,9 +638,11 @@ func TestVNetTicketExpiryOnlyRetiresCandidate(t *testing.T) {
 					if err := manager.offer(offer); err != nil {
 						t.Fatal(err)
 					}
+				} else if err := manager.offer(offer); !errors.Is(err, transport.ErrProtocol) {
+					t.Fatalf("second use of transferred ticket = %v", err)
 				}
 				manager.waitGroup.Wait()
-				if opened == expired || manager.activated || time.Since(deadline) != 100*time.Millisecond {
+				if opened == expired || manager.activated || manager.offers != nil || time.Since(deadline) != 100*time.Millisecond {
 					t.Fatalf("opened=%t, delay=%v, activated=%t", opened, time.Since(deadline), manager.activated)
 				}
 				envelope, err := protocol.ReadControl(&output)

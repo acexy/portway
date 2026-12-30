@@ -1,5 +1,10 @@
 package protocol
 
+import (
+	jsonv2 "encoding/json/v2"
+	"errors"
+)
+
 // ConfigurationSyncStatus identifies the atomic combined configuration outcome.
 type ConfigurationSyncStatus string
 
@@ -54,6 +59,29 @@ type SyncConfiguration struct {
 	Revision uint64               `json:"revision"`
 	Proxies  []ProxyDeclaration   `json:"proxies"`
 	Forwards []ForwardDeclaration `json:"forwards"`
+}
+
+// A capacity error preserves only the revision needed for a rejection.
+var (
+	ErrTooManyProxies  = errors.New("proxy limit exceeded")
+	ErrTooManyForwards = errors.New("client Forward limit exceeded")
+)
+
+func (request *SyncConfiguration) declarationLimitError(data []byte, cause error) error {
+	for _, limit := range []error{ErrTooManyProxies, ErrTooManyForwards, ErrTooManyPublicSchemes} {
+		if errors.Is(cause, limit) {
+			// Object field order is arbitrary. Skip both arrays on this error path.
+			var header struct {
+				Revision uint64 `json:"revision"`
+			}
+			if err := jsonv2.Unmarshal(data, &header); err != nil {
+				return ErrInvalidControlMessage
+			}
+			*request = SyncConfiguration{Revision: header.Revision}
+			return limit
+		}
+	}
+	return nil
 }
 
 // SyncConfigurationResult reports an atomic configuration result.

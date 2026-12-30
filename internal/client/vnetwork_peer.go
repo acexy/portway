@@ -14,7 +14,7 @@ func (manager *clientVNetManager) preparePeerEndpoint(assignment protocol.VNetAs
 	existing := manager.peerEndpoint
 	previous := manager.assignment
 	var stale *peer.PeerEndpoint
-	if existing != nil && (previous.ClientIP != assignment.ClientIP || previous.MTU != assignment.MTU) {
+	if existing != nil && (!existing.Healthy() || previous.ClientIP != assignment.ClientIP || previous.MTU != assignment.MTU) {
 		stale = existing
 		manager.peerEndpoint = nil
 		existing = nil
@@ -53,7 +53,11 @@ func (manager *clientVNetManager) preparePeerEndpoint(assignment protocol.VNetAs
 			return err
 		}
 		endpoint.SetFlowOpener(func(generation uint64, peerClientID string, flow packetdata.Flow) error {
-			return manager.writePeerControl(protocol.MessageVNetPeerFlowOpen, protocol.VNetPeerFlowOpen{
+			message := protocol.MessageVNetPeerFlowOpen
+			if flow.IsTCPReset() {
+				message = protocol.MessageVNetPeerFlowClose
+			}
+			return manager.writePeerControl(message, protocol.VNetPeerFlow{
 				PeerGeneration: generation, PeerClientID: peerClientID, Protocol: flow.Protocol,
 				SourceIP: flow.SourceIP.String(), SourcePort: flow.SourcePort,
 				DestinationIP: flow.DestinationIP.String(), DestinationPort: flow.DestinationPort,

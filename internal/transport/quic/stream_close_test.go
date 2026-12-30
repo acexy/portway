@@ -16,22 +16,8 @@ func newStreamCloseTestPair(t *testing.T) (transport.Stream, transport.Stream) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
-	certificateFile, keyFile := writeTestCertificate(t)
-	server, err := NewServer(ctx, ServerConfig{
-		Address: "127.0.0.1:0", CertFile: certificateFile, KeyFile: keyFile,
-		Credentials: testCredentials(t, testToken),
-	}, 8)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { server.Close() })
-	client, err := NewClient(ClientConfig{
-		Address: server.listener.Addr().String(), ServerName: "localhost",
-		CAFile: certificateFile, Token: testToken,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	server, configuration := newTestServer(t, ctx, nil)
+	client := newTestClient(t, configuration)
 	session, err := client.Connect(ctx)
 	if err != nil {
 		t.Fatal(err)

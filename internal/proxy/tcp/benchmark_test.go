@@ -8,6 +8,24 @@ import (
 	"testing"
 )
 
+// Unlike the steady-state benchmark, measure both copy tasks and teardown per Link.
+func BenchmarkTCPForwardLifecycle(b *testing.B) {
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		visitor, left := newDuplexPipe()
+		right, backend := newDuplexPipe()
+		visitor.CloseWrite()
+		backend.CloseWrite()
+		_, err := Forward(ctx, left, right)
+		visitor.Close()
+		backend.Close()
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkTCPForward(b *testing.B) {
 	for _, payloadSize := range []int{1024, 32 * 1024, 1024 * 1024} {
 		b.Run(tcpPayloadSizeName(payloadSize), func(b *testing.B) {

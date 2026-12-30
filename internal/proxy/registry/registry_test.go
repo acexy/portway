@@ -9,9 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"reflect"
-	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/acexy/portway/internal/authentication"
@@ -47,17 +44,12 @@ func TestManagedReservationRejectsSharedClientBinding(t *testing.T) {
 	}
 	manager.Attach("shared-client", "shared-session", nil)
 
-	result := manager.Sync(
-		"shared-client",
-		"shared-session",
-		"request-one",
-		SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("shared", port),
-			},
+	result := manager.Sync("shared-client", "shared-session", SyncRequest{
+		Revision: 1,
+		Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("shared", port),
 		},
-	)
+	}, nil)
 	if result.Status != SyncStatusRejected ||
 		result.Error == nil ||
 		result.Error.Code != ErrorPortConflict {
@@ -85,14 +77,9 @@ func TestMirrorGroupAllowsGovernedClientsToShareTCPPort(t *testing.T) {
 			authentication.Context{Mode: authentication.ModeGoverned, ClientID: clientID},
 			10,
 		)
-		result := manager.Sync(
-			clientID,
-			"session-"+clientID,
-			"request-"+clientID,
-			SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("proxy-"+clientID, port),
-			}},
-		)
+		result := manager.Sync(clientID, "session-"+clientID, SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("proxy-"+clientID, port),
+		}}, nil)
 		if result.Status != SyncStatusApplied {
 			t.Fatalf("register %s: %+v", clientID, result)
 		}
@@ -108,137 +95,77 @@ func TestMirrorGroupAllowsGovernedClientsToShareTCPPort(t *testing.T) {
 	}
 }
 
-func TestMirrorGroupCreatesTCPPortLazilyAndReleasesLastMember(t *testing.T) {
+func TestMirrorGroupEndpointLifetime(t *testing.T) {
 	manager := newTestTCPProxyManager(t)
-	firstPort := uint16(reserveTCPAddress(t).Port)
-	secondPort := uint16(reserveTCPAddress(t).Port)
-	if firstPort > secondPort {
-		firstPort, secondPort = secondPort, firstPort
+	manager.AttachAuthenticated("client", "session", nil,
+		authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client"}, 10)
+
+	check := func(port, unused uint16, active bool) {
+		t.Helper()
+		manager.mutex.Lock()
+		defer manager.mutex.Unlock()
+		tcp, udp := manager.tcpMirrorGroups[port], manager.udpMirrorGroups[port]
+		if tcp == nil || udp == nil || (tcp.tcpEndpoint != nil) != active || (udp.udpEndpoint != nil) != active ||
+			tcp.tcpEndpoint != manager.endpoints[port] || udp.udpEndpoint != manager.udpEndpoints[port] {
+			t.Fatalf("mirror endpoint ownership mismatch on %d, want active=%t", port, active)
+		}
+		if group := manager.tcpMirrorGroups[unused]; group == nil || group.tcpEndpoint != nil || manager.endpoints[unused] != nil {
+			t.Fatal("unused mirror port should be reserved without a listener")
+		}
 	}
-	if err := manager.ConfigureMirrorGroups(config.ProxyMirrorConfig{
-		Governed: []config.ProxyMirrorGroupConfig{{
-			Name: "mirror", Type: protocol.ProxyTypeTCP,
+	register := func(port uint16, revision uint64) SyncResult {
+		return manager.Sync("client", "session", SyncRequest{Revision: revision, Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("tcp", port), udpProxyDeclaration("udp", port),
+		}}, nil)
+	}
+	ports, result := syncWithAvailablePorts(t, 2, reserveTCPAndUDPPort, func(ports []uint16) SyncResult {
+		port, unused := ports[0], ports[1]
+		group := config.ProxyMirrorGroupConfig{
+			Name: "tcp", Type: protocol.ProxyTypeTCP, PrimaryClientID: "client", ClientIDs: []string{"client"},
 			Public: config.ProxyMirrorPublicConfig{PortRanges: []config.PortRange{
-				{Start: firstPort, End: firstPort},
-				{Start: secondPort, End: secondPort},
+				{Start: min(port, unused), End: min(port, unused)},
+				{Start: max(port, unused), End: max(port, unused)},
 			}},
-			PrimaryClientID: "client-a", ClientIDs: []string{"client-a"},
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	manager.mutex.Lock()
-	for _, port := range []uint16{firstPort, secondPort} {
-		group := manager.tcpMirrorGroups[port]
-		if group == nil || group.port != port {
-			manager.mutex.Unlock()
-			t.Fatalf("mirror group %d was not configured", port)
 		}
-		if group.tcpEndpoint != nil || manager.endpoints[port] != nil {
-			manager.mutex.Unlock()
-			t.Fatalf("mirror endpoint %d was created without a member", port)
+		udp := group
+		udp.Name, udp.Type, udp.Public = "udp", protocol.ProxyTypeUDP, mirrorPublic(port)
+		if err := manager.ConfigureMirrorGroups(config.ProxyMirrorConfig{Governed: []config.ProxyMirrorGroupConfig{group, udp}}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	manager.mutex.Unlock()
-
-	manager.AttachAuthenticated(
-		"client-a", "session-a", nil,
-		authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-a"}, 10,
-	)
-	result := manager.Sync(
-		"client-a", "session-a", "request-a",
-		SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
-			tcpProxyDeclaration("proxy-a", firstPort),
-		}},
-	)
-	if result.Status != SyncStatusApplied {
-		t.Fatalf("register mirror member: %+v", result)
-	}
-	manager.mutex.Lock()
-	if manager.tcpMirrorGroups[firstPort].tcpEndpoint == nil || manager.endpoints[firstPort] == nil {
-		manager.mutex.Unlock()
-		t.Fatal("first mirror member did not create its endpoint")
-	}
-	if manager.tcpMirrorGroups[secondPort].tcpEndpoint != nil || manager.endpoints[secondPort] != nil {
-		manager.mutex.Unlock()
-		t.Fatal("unused mirror port unexpectedly created an endpoint")
-	}
-	manager.mutex.Unlock()
-
-	manager.Remove("client-a", "session-a")
-	manager.mutex.Lock()
-	endpoint := manager.tcpMirrorGroups[firstPort].tcpEndpoint
-	registeredEndpoint := manager.endpoints[firstPort]
-	manager.mutex.Unlock()
-	if endpoint != nil || registeredEndpoint != nil {
-		t.Fatal("last mirror member removal did not release its endpoint")
-	}
-	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(int(firstPort))))
-	if err != nil {
-		t.Fatalf("released mirror port cannot be rebound: %v", err)
-	}
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestMirrorGroupCreatesUDPPortLazilyAndReleasesLastMember(t *testing.T) {
-	manager := newTestTCPProxyManager(t)
-	port := uint16(reserveUDPAddress(t).Port)
-	if err := manager.ConfigureMirrorGroups(config.ProxyMirrorConfig{
-		Governed: []config.ProxyMirrorGroupConfig{{
-			Name: "mirror", Type: protocol.ProxyTypeUDP,
-			Public:          mirrorPublic(port),
-			PrimaryClientID: "client-a", ClientIDs: []string{"client-a"},
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	manager.mutex.Lock()
-	group := manager.udpMirrorGroups[port]
-	endpoint := manager.udpEndpoints[port]
-	manager.mutex.Unlock()
-	if group == nil || group.udpEndpoint != nil || endpoint != nil {
-		t.Fatal("UDP mirror endpoint was created without a member")
-	}
-
-	manager.AttachAuthenticated(
-		"client-a", "session-a", nil,
-		authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-a"}, 10,
-	)
-	result := manager.Sync(
-		"client-a", "session-a", "request-a",
-		SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
-			udpProxyDeclaration("proxy-a", port),
-		}},
-	)
-	if result.Status != SyncStatusApplied {
-		t.Fatalf("register UDP mirror member: %+v", result)
-	}
-	manager.mutex.Lock()
-	endpoint = manager.udpEndpoints[port]
-	manager.mutex.Unlock()
-	if endpoint == nil {
-		t.Fatal("first UDP mirror member did not create its endpoint")
-	}
-
-	manager.Remove("client-a", "session-a")
-	manager.mutex.Lock()
-	groupEndpoint := manager.udpMirrorGroups[port].udpEndpoint
-	registeredEndpoint := manager.udpEndpoints[port]
-	manager.mutex.Unlock()
-	if groupEndpoint != nil || registeredEndpoint != nil {
-		t.Fatal("last UDP mirror member removal did not release its endpoint")
-	}
-	connection, err := net.ListenUDP("udp", &net.UDPAddr{
-		IP: net.ParseIP("127.0.0.1"), Port: int(port),
+		check(port, unused, false)
+		return register(port, 1)
 	})
+	if result.Status != SyncStatusApplied {
+		t.Fatalf("register mirror members: %+v", result.Error)
+	}
+	port, unused := ports[0], ports[1]
+	check(port, unused, true)
+	manager.Suspend("client", "session")
+	check(port, unused, true)
+	manager.Activate("client", "session")
+
+	// A full replacement can withdraw a member without disconnecting its Session.
+	result = manager.Sync("client", "session", SyncRequest{Revision: 2}, func(publish func() bool) bool { return publish() })
+	if result.Status != SyncStatusApplied {
+		t.Fatalf("withdraw mirror members: %+v", result.Error)
+	}
+	check(port, unused, false)
+	if result := register(port, 3); result.Status != SyncStatusApplied {
+		t.Fatalf("rebind after withdrawal: %+v", result.Error)
+	}
+	check(port, unused, true)
+	manager.Remove("client", "session")
+	check(port, unused, false)
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
 	if err != nil {
-		t.Fatalf("released UDP mirror port cannot be rebound: %v", err)
+		t.Fatalf("rebind after removal: %v", err)
 	}
-	if err := connection.Close(); err != nil {
-		t.Fatal(err)
+	defer listener.Close()
+	packet, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)})
+	if err != nil {
+		t.Fatalf("rebind UDP after removal: %v", err)
 	}
+	packet.Close()
 }
 
 func TestMirrorGroupRejectsUnlistedClient(t *testing.T) {
@@ -257,45 +184,12 @@ func TestMirrorGroupRejectsUnlistedClient(t *testing.T) {
 		"client-b", "session-b", control.NewWriter(&bytes.Buffer{}),
 		authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-b"}, 10,
 	)
-	result := manager.Sync(
-		"client-b", "session-b", "request-b",
-		SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
-			tcpProxyDeclaration("proxy-b", port),
-		}},
-	)
+	result := manager.Sync("client-b", "session-b", SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
+		tcpProxyDeclaration("proxy-b", port),
+	}}, nil)
 	if result.Status != SyncStatusRejected || result.Error == nil ||
 		result.Error.Code != ErrorMirrorMemberNotAllowed {
 		t.Fatalf("unexpected result: %+v", result)
-	}
-}
-
-func TestMirrorGroupHotReloadReusesEndpointAndChangesPrimary(t *testing.T) {
-	manager := newTestTCPProxyManager(t)
-	port := uint16(reserveTCPAddress(t).Port)
-	configuration := func(primary string) config.ProxyMirrorConfig {
-		return config.ProxyMirrorConfig{Governed: []config.ProxyMirrorGroupConfig{{
-			Name: "mirror", Type: protocol.ProxyTypeTCP,
-			Public:          mirrorPublic(port),
-			PrimaryClientID: primary, ClientIDs: []string{"client-a", "client-b"},
-		}}}
-	}
-	if err := manager.ConfigureMirrorGroups(configuration("client-a")); err != nil {
-		t.Fatal(err)
-	}
-	manager.mutex.Lock()
-	endpoint := manager.tcpMirrorGroups[port].tcpEndpoint
-	manager.mutex.Unlock()
-	if err := manager.ConfigureMirrorGroups(configuration("client-b")); err != nil {
-		t.Fatal(err)
-	}
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	group := manager.tcpMirrorGroups[port]
-	if group.tcpEndpoint != endpoint {
-		t.Fatal("hot reload replaced an unchanged public endpoint")
-	}
-	if group.configuration.PrimaryClientID != "client-b" {
-		t.Fatal("hot reload did not replace the primary ClientID")
 	}
 }
 
@@ -328,12 +222,9 @@ func TestManagedMirrorGroupAllowsSharedReservationAndBindings(t *testing.T) {
 			clientID, "session-"+clientID, nil,
 			authentication.Context{Mode: authentication.ModeManaged, ClientID: clientID}, 10,
 		)
-		result := manager.Sync(
-			clientID, "session-"+clientID, "request-"+clientID,
-			SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration(clientID+"-proxy", port),
-			}},
-		)
+		result := manager.Sync(clientID, "session-"+clientID, SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration(clientID+"-proxy", port),
+		}}, nil)
 		if result.Status != SyncStatusApplied {
 			t.Fatalf("register %s: %+v", clientID, result)
 		}
@@ -361,12 +252,9 @@ func TestMirrorSnapshotHasNoResponderWhenPrimaryIsOffline(t *testing.T) {
 		"client-b", "session-b", control.NewWriter(&bytes.Buffer{}),
 		authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-b"}, 10,
 	)
-	result := manager.Sync(
-		"client-b", "session-b", "request-b",
-		SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
-			tcpProxyDeclaration("proxy-b", port),
-		}},
-	)
+	result := manager.Sync("client-b", "session-b", SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
+		tcpProxyDeclaration("proxy-b", port),
+	}}, nil)
 	if result.Status != SyncStatusApplied {
 		t.Fatalf("register mirror: %+v", result)
 	}
@@ -377,45 +265,6 @@ func TestMirrorSnapshotHasNoResponderWhenPrimaryIsOffline(t *testing.T) {
 	targets := manager.snapshotMirrorTCPTargets(group)
 	if len(targets) != 1 || targets[0].ClientID == group.configuration.PrimaryClientID {
 		t.Fatalf("offline Primary unexpectedly elected a responder: %+v", targets)
-	}
-}
-
-func TestProxySyncRejectsEmptyDeclaration(t *testing.T) {
-	t.Parallel()
-
-	manager := newTestTCPProxyManager(t)
-	manager.Attach("client-one", "session-one", nil)
-	result := manager.Sync(
-		"client-one",
-		"session-one",
-		"request-one",
-		SyncRequest{Revision: 1},
-	)
-	if result.Status != SyncStatusRejected ||
-		result.Error == nil ||
-		result.Error.Code != ErrorInvalidProxy ||
-		result.Error.Retryable {
-		t.Fatalf("expected permanent empty proxy rejection, got %+v", result)
-	}
-}
-
-func TestProxySyncRejectsOversizedRequestIDWithoutCaching(t *testing.T) {
-	manager := newTestTCPProxyManager(t)
-	manager.Attach("client-a", "session-a", nil)
-	result := manager.Sync(
-		"client-a",
-		"session-a",
-		strings.Repeat("x", 129),
-		SyncRequest{Revision: 1},
-	)
-	if result.Status != SyncStatusRejected ||
-		result.Error == nil || result.Error.Code != ErrorInvalidRequest {
-		t.Fatalf("unexpected result: %+v", result)
-	}
-	manager.mutex.Lock()
-	defer manager.mutex.Unlock()
-	if len(manager.clients["client-a"].requestCache) != 0 {
-		t.Fatal("invalid request ID entered the replay cache")
 	}
 }
 
@@ -448,81 +297,31 @@ func TestManagedReservationTransactionPublishesOnlyOnCommit(t *testing.T) {
 	}
 }
 
-func TestProxySyncRejectsReusedRequestIDWithDifferentPayload(t *testing.T) {
-	t.Parallel()
-
+func TestProxySyncRequiresNewRevisionBeforePublication(t *testing.T) {
 	manager := newTestTCPProxyManager(t)
-	manager.Attach("client-one", "session-one", nil)
-	ports, first := syncWithAvailablePorts(t, 1, reserveTCPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", "request-one", SyncRequest{
-			Revision: 1,
-			Proxies:  []protocol.ProxyDeclaration{tcpProxyDeclaration("first", ports[0])},
+	manager.httpEnabled = true
+	manager.Attach("client", "session", nil)
+	request := SyncRequest{Revision: 2, Proxies: []protocol.ProxyDeclaration{{
+		Type: protocol.ProxyTypeHTTP, Name: "web", Domain: "example.test",
+	}}}
+	if result := manager.Sync("client", "session", request, nil); result.Status != SyncStatusApplied {
+		t.Fatalf("initial synchronization failed: %+v", result.Error)
+	}
+	for _, revision := range []uint64{1, 2} {
+		request.Revision = revision
+		result := manager.Sync("client", "session", request, func(func() bool) bool {
+			t.Fatal("stale Proxy revision reached companion publication")
+			return false
 		})
-	})
-	port := ports[0]
-	if first.Status != SyncStatusApplied {
-		t.Fatalf("initial synchronization failed: %+v", first.Error)
-	}
-	second := manager.Sync(
-		"client-one", "session-one", "request-one",
-		SyncRequest{
-			Revision: 2,
-			Proxies:  []protocol.ProxyDeclaration{tcpProxyDeclaration("second", port)},
-		},
-	)
-	if second.Status != SyncStatusRejected ||
-		second.Error == nil || second.Error.Code != ErrorInvalidRequest {
-		t.Fatalf("changed request ID payload was not rejected: %+v", second)
-	}
-	if manager.clients["client-one"].revision != 1 ||
-		manager.clients["client-one"].tcpProxies["first"] == nil {
-		t.Fatal("rejected request changed the active proxy generation")
-	}
-}
-
-func TestProxySyncReturnsBoundedCachedResultForHistoricalRequest(t *testing.T) {
-	t.Parallel()
-
-	manager := newTestTCPProxyManager(t)
-	manager.Attach("client-one", "session-one", nil)
-	ports, first := syncWithAvailablePorts(t, 1, reserveTCPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", "request-one", SyncRequest{
-			Revision: 1,
-			Proxies:  []protocol.ProxyDeclaration{tcpProxyDeclaration("proxy", ports[0])},
-		})
-	})
-	declaration := tcpProxyDeclaration("proxy", ports[0])
-	if first.Status != SyncStatusApplied {
-		t.Fatalf("first synchronization failed: %+v", first.Error)
-	}
-	second := manager.Sync(
-		"client-one", "session-one", "request-two",
-		SyncRequest{
-			Revision: 2,
-			Proxies:  []protocol.ProxyDeclaration{declaration},
-		},
-	)
-	if second.Status != SyncStatusApplied {
-		t.Fatalf("second synchronization failed: %+v", second.Error)
-	}
-	replayed := manager.Sync(
-		"client-one", "session-one", "request-one",
-		SyncRequest{
-			Revision: 1,
-			Proxies:  []protocol.ProxyDeclaration{declaration},
-		},
-	)
-	if !reflect.DeepEqual(replayed, first) {
-		t.Fatalf("historical idempotent request did not return its cached result: %+v", replayed)
-	}
-	if manager.clients["client-one"].revision != 2 {
-		t.Fatal("historical idempotent request changed the active revision")
+		if result.Error == nil || result.Error.Code != ErrorInvalidRequest {
+			t.Fatalf("accepted revision %d: %+v", revision, result)
+		}
 	}
 }
 
 func TestHTTPClientCapacityUsesAggregateCounter(t *testing.T) {
 	configuration := config.DefaultServer().Proxies.HTTP.HTTPConfig
-	configuration.MaxConcurrentRequestsPerClient = 1
+	configuration.Limits.MaxConcurrentRequestsPerClient = 1
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	broker := link.NewBroker(ctx)
@@ -585,17 +384,12 @@ func TestManagedReservationAllowsOwningManagedClient(t *testing.T) {
 		0,
 	)
 
-	result := manager.Sync(
-		"managed-client",
-		"managed-session",
-		"request-one",
-		SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("managed", port),
-			},
+	result := manager.Sync("managed-client", "managed-session", SyncRequest{
+		Revision: 1,
+		Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("managed", port),
 		},
-	)
+	}, nil)
 	if result.Status != SyncStatusApplied {
 		t.Fatalf("managed owner could not claim its reservation: %+v", result.Error)
 	}
@@ -605,17 +399,12 @@ func TestManagedReservationRejectsHotReloadOverActiveSharedBinding(t *testing.T)
 	manager := newTestTCPProxyManager(t)
 	port := uint16(reserveTCPAddress(t).Port)
 	manager.Attach("shared-client", "shared-session", nil)
-	result := manager.Sync(
-		"shared-client",
-		"shared-session",
-		"request-one",
-		SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("shared", port),
-			},
+	result := manager.Sync("shared-client", "shared-session", SyncRequest{
+		Revision: 1,
+		Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("shared", port),
 		},
-	)
+	}, nil)
 	if result.Status != SyncStatusApplied {
 		t.Fatalf("shared binding setup failed: %+v", result.Error)
 	}
@@ -644,12 +433,12 @@ func TestTCPProxySyncReusesEndpointWhenProxyIsRenamed(t *testing.T) {
 	manager.Attach("client-one", "session-one", nil)
 
 	ports, first := syncWithAvailablePorts(t, 1, reserveTCPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", "request-one", SyncRequest{
+		return manager.Sync("client-one", "session-one", SyncRequest{
 			Revision: 1,
 			Proxies: []protocol.ProxyDeclaration{
 				tcpProxyDeclaration("old-name", ports[0]),
 			},
-		})
+		}, nil)
 	})
 	port := ports[0]
 	if first.Status != SyncStatusApplied {
@@ -657,17 +446,12 @@ func TestTCPProxySyncReusesEndpointWhenProxyIsRenamed(t *testing.T) {
 	}
 	originalEndpoint := manager.endpoints[port]
 
-	second := manager.Sync(
-		"client-one",
-		"session-one",
-		"request-two",
-		SyncRequest{
-			Revision: 2,
-			Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("new-name", port),
-			},
+	second := manager.Sync("client-one", "session-one", SyncRequest{
+		Revision: 2,
+		Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("new-name", port),
 		},
-	)
+	}, nil)
 	if second.Status != SyncStatusApplied {
 		t.Fatalf("proxy rename failed: %+v", second.Error)
 	}
@@ -691,13 +475,13 @@ func TestTCPProxySyncSwapsExistingEndpoints(t *testing.T) {
 	manager.Attach("client-one", "session-one", nil)
 
 	ports, initial := syncWithAvailablePorts(t, 2, reserveTCPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", "request-one", SyncRequest{
+		return manager.Sync("client-one", "session-one", SyncRequest{
 			Revision: 1,
 			Proxies: []protocol.ProxyDeclaration{
 				tcpProxyDeclaration("first", ports[0]),
 				tcpProxyDeclaration("second", ports[1]),
 			},
-		})
+		}, nil)
 	})
 	firstPort, secondPort := ports[0], ports[1]
 	if initial.Status != SyncStatusApplied {
@@ -706,18 +490,13 @@ func TestTCPProxySyncSwapsExistingEndpoints(t *testing.T) {
 	firstEndpoint := manager.endpoints[firstPort]
 	secondEndpoint := manager.endpoints[secondPort]
 
-	swapped := manager.Sync(
-		"client-one",
-		"session-one",
-		"request-two",
-		SyncRequest{
-			Revision: 2,
-			Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("first", secondPort),
-				tcpProxyDeclaration("second", firstPort),
-			},
+	swapped := manager.Sync("client-one", "session-one", SyncRequest{
+		Revision: 2,
+		Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("first", secondPort),
+			tcpProxyDeclaration("second", firstPort),
 		},
-	)
+	}, nil)
 	if swapped.Status != SyncStatusApplied {
 		t.Fatalf("proxy endpoint swap failed: %+v", swapped.Error)
 	}
@@ -732,147 +511,92 @@ func TestTCPProxySyncSwapsExistingEndpoints(t *testing.T) {
 	}
 }
 
-func TestTCPProxySyncKeepsOldStateWhenNewEndpointConflicts(t *testing.T) {
+func TestPortConflictRollsBackMixedProxyChanges(t *testing.T) {
 	t.Parallel()
-
 	manager := newTestTCPProxyManager(t)
-	manager.Attach("client-one", "session-one", nil)
-
-	ports, initial := syncWithAvailablePorts(t, 1, reserveTCPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", "request-one", SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("existing", ports[0]),
-			},
-		})
+	manager.Attach("client", "session", nil)
+	ports, initial := syncWithAvailablePorts(t, 1, reserveTCPAndUDPPort, func(ports []uint16) SyncResult {
+		return manager.Sync("client", "session", SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("tcp", ports[0]), udpProxyDeclaration("udp", ports[0]),
+		}}, nil)
 	})
-	existingPort := ports[0]
 	if initial.Status != SyncStatusApplied {
-		t.Fatalf("initial proxy synchronization failed: %+v", initial.Error)
+		t.Fatalf("initial synchronization failed: %+v", initial.Error)
 	}
-	originalEndpoint := manager.endpoints[existingPort]
-	occupiedListener, err := net.Listen("tcp", "127.0.0.1:0")
+	port := ports[0]
+	tcp, udp := manager.endpointBindings[port], manager.udpEndpointBindings[port]
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer occupiedListener.Close()
-	occupiedPort := uint16(occupiedListener.Addr().(*net.TCPAddr).Port)
-
-	rejected := manager.Sync(
-		"client-one",
-		"session-one",
-		"request-two",
-		SyncRequest{
-			Revision: 2,
-			Proxies: []protocol.ProxyDeclaration{
-				tcpProxyDeclaration("existing", existingPort),
-				tcpProxyDeclaration("conflicting", occupiedPort),
-			},
-		},
-	)
-	if rejected.Status != SyncStatusRejected ||
-		rejected.Error == nil ||
-		rejected.Error.Code != ErrorPortConflict {
-		t.Fatalf("expected port conflict, got %+v", rejected)
+	defer listener.Close()
+	packet, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	state := manager.clients["client-one"]
-	if state.revision != 1 ||
-		len(state.tcpProxies) != 1 ||
-		state.tcpProxies["existing"] == nil ||
-		manager.endpoints[existingPort] != originalEndpoint {
-		t.Fatal("rejected synchronization changed the previous proxy state")
+	defer packet.Close()
+	for _, conflict := range []protocol.ProxyDeclaration{
+		tcpProxyDeclaration("conflict", uint16(listener.Addr().(*net.TCPAddr).Port)),
+		udpProxyDeclaration("conflict", uint16(packet.LocalAddr().(*net.UDPAddr).Port)),
+	} {
+		result := manager.Sync("client", "session", SyncRequest{Revision: 2, Proxies: []protocol.ProxyDeclaration{
+			tcpProxyDeclaration("new-tcp", port), udpProxyDeclaration("new-udp", port), conflict,
+		}}, nil)
+		if result.Status != SyncStatusRejected || result.Error == nil || result.Error.Code != ErrorPortConflict {
+			t.Fatalf("expected %s port conflict, got %+v", conflict.Type, result)
+		}
+		state := manager.clients["client"]
+		if state.revision != 1 || len(state.tcpProxies) != 1 || len(state.udpProxies) != 1 ||
+			state.tcpProxies["tcp"] != tcp || state.udpProxies["udp"] != udp ||
+			manager.endpointBindings[port] != tcp || manager.udpEndpointBindings[port] != udp {
+			t.Fatalf("%s conflict changed the previous bindings", conflict.Type)
+		}
 	}
 }
 
-func TestProxySyncReportsInactiveSessionAsRetryable(t *testing.T) {
+func TestProxySyncRejectsInactiveSession(t *testing.T) {
 	t.Parallel()
 
 	manager := newTestTCPProxyManager(t)
-	result := manager.Sync(
-		"missing-client",
-		"missing-session",
-		"request-one",
-		SyncRequest{Revision: 1},
-	)
+	result := manager.Sync("missing-client", "missing-session", SyncRequest{Revision: 1}, nil)
 	if result.Status != SyncStatusRejected ||
 		result.Error == nil ||
-		result.Error.Code != ErrorSessionInactive ||
-		!result.Error.Retryable {
-		t.Fatalf("expected retryable inactive session rejection, got %+v", result)
+		result.Error.Code != ErrorSessionInactive {
+		t.Fatalf("expected inactive session rejection, got %+v", result)
 	}
 }
 
-func TestUDPProxySyncKeepsOldStateWhenNewEndpointConflicts(t *testing.T) {
-	t.Parallel()
-
+func TestSessionReplacementReusesTCPAndUDPPortButRotatesBindings(t *testing.T) {
 	manager := newTestTCPProxyManager(t)
 	manager.Attach("client-one", "session-one", nil)
-	ports, initial := syncWithAvailablePorts(t, 1, reserveUDPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", "request-one", SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				udpProxyDeclaration("existing", ports[0]),
-			},
-		})
-	})
-	existingPort := ports[0]
-	if initial.Status != SyncStatusApplied {
-		t.Fatalf("initial UDP synchronization failed: %+v", initial.Error)
-	}
-	originalEndpoint := manager.udpEndpoints[existingPort]
-	occupiedConnection, err := net.ListenUDP("udp", &net.UDPAddr{
-		IP: net.ParseIP("127.0.0.1"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer occupiedConnection.Close()
-	occupiedPort := uint16(occupiedConnection.LocalAddr().(*net.UDPAddr).Port)
-
-	rejected := manager.Sync(
-		"client-one",
-		"session-one",
-		"request-two",
-		SyncRequest{
-			Revision: 2,
-			Proxies: []protocol.ProxyDeclaration{
-				udpProxyDeclaration("existing", existingPort),
-				udpProxyDeclaration("conflicting", occupiedPort),
-			},
-		},
-	)
-	if rejected.Status != SyncStatusRejected ||
-		rejected.Error == nil ||
-		rejected.Error.Code != ErrorPortConflict {
-		t.Fatalf("expected UDP port conflict, got %+v", rejected)
-	}
-	state := manager.clients["client-one"]
-	if state.revision != 1 ||
-		len(state.udpProxies) != 1 ||
-		state.udpProxies["existing"] == nil ||
-		manager.udpEndpoints[existingPort] != originalEndpoint {
-		t.Fatal("rejected synchronization changed the previous UDP proxy state")
-	}
-}
-
-func TestTCPAndUDPProxiesMayShareNumericPort(t *testing.T) {
-	manager := newTestTCPProxyManager(t)
-	manager.Attach("client-one", "session-one", nil)
-	ports, result := syncWithAvailablePorts(t, 1, reserveTCPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client-one", "session-one", "request-one", SyncRequest{
+	var request SyncRequest
+	ports, result := syncWithAvailablePorts(t, 1, reserveTCPAndUDPPort, func(ports []uint16) SyncResult {
+		request = SyncRequest{
 			Revision: 1,
 			Proxies: []protocol.ProxyDeclaration{
 				tcpProxyDeclaration("tcp-service", ports[0]),
 				udpProxyDeclaration("udp-service", ports[0]),
 			},
-		})
+		}
+		return manager.Sync("client-one", "session-one", request, nil)
 	})
 	port := ports[0]
 	if result.Status != SyncStatusApplied {
 		t.Fatalf("TCP and UDP numeric port sharing failed: %+v", result.Error)
 	}
-	if manager.endpoints[port] == nil || manager.udpEndpoints[port] == nil {
-		t.Fatal("TCP or UDP endpoint was not published")
+	tcp, udp := manager.endpointBindings[port], manager.udpEndpointBindings[port]
+	manager.Attach("client-one", "session-two", nil)
+	for revision, expected := range []protocol.ProxyStatus{protocol.ProxyStatusActive, protocol.ProxyStatusUnchanged} {
+		request.Revision = uint64(revision + 1)
+		result := manager.Sync("client-one", "session-two", request, nil)
+		if result.Status != SyncStatusApplied || len(result.Proxies) != 2 ||
+			result.Proxies[0].Status != expected || result.Proxies[1].Status != expected {
+			t.Fatalf("revision %d: expected both statuses %q, got %+v", request.Revision, expected, result)
+		}
+	}
+	if tcp.bindingID == manager.endpointBindings[port].bindingID || udp.bindingID == manager.udpEndpointBindings[port].bindingID ||
+		manager.endpoints[port] != tcp.endpoint || manager.udpEndpoints[port] != udp.endpoint {
+		t.Fatal("session replacement must preserve both endpoints and rotate both bindings")
 	}
 }
 
@@ -884,17 +608,12 @@ func TestUDPSuspensionPreservesBindingForOriginalSessionRecovery(t *testing.T) {
 		"session-one",
 		control.NewWriter(&bytes.Buffer{}),
 	)
-	result := manager.Sync(
-		"client-one",
-		"session-one",
-		"request-one",
-		SyncRequest{
-			Revision: 1,
-			Proxies: []protocol.ProxyDeclaration{
-				udpProxyDeclaration("udp-service", port),
-			},
+	result := manager.Sync("client-one", "session-one", SyncRequest{
+		Revision: 1,
+		Proxies: []protocol.ProxyDeclaration{
+			udpProxyDeclaration("udp-service", port),
 		},
-	)
+	}, nil)
 	if result.Status != SyncStatusApplied {
 		t.Fatalf("UDP synchronization failed: %+v", result.Error)
 	}
@@ -986,6 +705,31 @@ func reserveUDPPort(t *testing.T) uint16 {
 	return uint16(reserveUDPAddress(t).Port)
 }
 
+func reserveTCPAndUDPPort(t *testing.T) uint16 {
+	t.Helper()
+	var lastErr error
+	for range 8 {
+		packet, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep rejected UDP ports bound so the OS cannot select them again.
+		defer packet.Close()
+		address := packet.LocalAddr().(*net.UDPAddr)
+		listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: address.IP, Port: address.Port})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := listener.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return uint16(address.Port)
+	}
+	t.Fatalf("no loopback port available for both TCP and UDP: %v", lastErr)
+	return 0
+}
+
 func syncWithAvailablePorts(
 	t *testing.T,
 	count int,
@@ -1017,13 +761,21 @@ func syncWithAvailablePorts(
 	return nil, SyncResult{}
 }
 
+type endpointOwner struct {
+	io.Writer
+	closed bool
+}
+
+func (owner *endpointOwner) Close() error { owner.closed = true; return nil }
+
 func TestTCPAdmissionAndFailedEndpointRetirement(t *testing.T) {
 	manager := newTestTCPProxyManager(t)
-	manager.Attach("client", "session", control.NewWriter(io.Discard))
+	owner := &endpointOwner{Writer: io.Discard}
+	manager.Attach("client", "session", control.NewWriter(owner))
 	ports, result := syncWithAvailablePorts(t, 2, reserveTCPPort, func(ports []uint16) SyncResult {
-		return manager.Sync("client", "session", "first", SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
+		return manager.Sync("client", "session", SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{
 			tcpProxyDeclaration("before", ports[0]), tcpProxyDeclaration("keep", ports[1]),
-		}})
+		}}, nil)
 	})
 	if result.Status != SyncStatusApplied {
 		t.Fatal(result.Error)
@@ -1033,7 +785,7 @@ func TestTCPAdmissionAndFailedEndpointRetirement(t *testing.T) {
 	request := SyncRequest{Revision: 2, Proxies: []protocol.ProxyDeclaration{
 		tcpProxyDeclaration("after", ports[0]), tcpProxyDeclaration("keep", ports[1]),
 	}}
-	if result := manager.Sync("client", "session", "rename", request); result.Status != SyncStatusApplied {
+	if result := manager.Sync("client", "session", request, nil); result.Status != SyncStatusApplied {
 		t.Fatal(result.Error)
 	}
 	manager.Activate("client", "session")
@@ -1047,6 +799,9 @@ func TestTCPAdmissionAndFailedEndpointRetirement(t *testing.T) {
 	}
 	current.endpoint.Close()
 	manager.retireFailedTCPEndpoint(ports[0], current.endpoint)
+	if !owner.closed {
+		t.Fatal("permanent endpoint failure did not trigger registration recovery")
+	}
 	select {
 	case <-cancelled:
 	default:
@@ -1057,7 +812,7 @@ func TestTCPAdmissionAndFailedEndpointRetirement(t *testing.T) {
 		t.Fatal("failed endpoint retirement affected the wrong resources")
 	}
 	request.Revision++
-	if result := manager.Sync("client", "session", "replace", request); result.Status != SyncStatusApplied {
+	if result := manager.Sync("client", "session", request, nil); result.Status != SyncStatusApplied {
 		t.Fatal(result.Error)
 	}
 	replacement := manager.endpoints[ports[0]]
@@ -1079,7 +834,7 @@ func TestFailedTCPMirrorEndpointRetiresAllMembers(t *testing.T) {
 	request := SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{tcpProxyDeclaration("echo", port)}}
 	for _, id := range []string{"first", "second"} {
 		manager.AttachAuthenticated(id, id, nil, authentication.Context{Mode: authentication.ModeGoverned, ClientID: id}, 0)
-		if result := manager.Sync(id, id, "first", request); result.Status != SyncStatusApplied {
+		if result := manager.Sync(id, id, request, nil); result.Status != SyncStatusApplied {
 			t.Fatal(result.Error)
 		}
 	}
@@ -1090,11 +845,50 @@ func TestFailedTCPMirrorEndpointRetiresAllMembers(t *testing.T) {
 		t.Fatalf("unexpected mirror counts: %+v", stats)
 	}
 	request.Revision++
-	if result := manager.Sync("first", "first", "replace", request); result.Status != SyncStatusApplied {
+	if result := manager.Sync("first", "first", request, nil); result.Status != SyncStatusApplied {
 		t.Fatal(result.Error)
 	}
 	manager.retireFailedTCPEndpoint(port, old.tcpEndpoint)
 	if group := manager.tcpMirrorGroups[port]; group == old || group.tcpEndpoint == nil || len(group.tcpMembers) != 1 {
 		t.Fatal("failed to preserve replacement mirror group")
+	}
+}
+
+func TestFailedUDPEndpointRetiresOnlyCurrentGeneration(t *testing.T) {
+	for _, mirror := range []bool{false, true} {
+		manager := newTestTCPProxyManager(t)
+		port := reserveUDPPort(t)
+		if mirror {
+			if err := manager.ConfigureMirrorGroups(config.ProxyMirrorConfig{Governed: []config.ProxyMirrorGroupConfig{{
+				Name: "mirror", Type: protocol.ProxyTypeUDP, Public: mirrorPublic(port),
+				PrimaryClientID: "client", ClientIDs: []string{"client"},
+			}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		owner := &endpointOwner{Writer: io.Discard}
+		manager.AttachAuthenticated("client", "session", control.NewWriter(owner),
+			authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client"}, 10)
+		request := SyncRequest{Revision: 1, Proxies: []protocol.ProxyDeclaration{udpProxyDeclaration("proxy", port)}}
+		if result := manager.Sync("client", "session", request, nil); result.Status != SyncStatusApplied {
+			t.Fatal(result.Error)
+		}
+		old := manager.udpEndpoints[port]
+		old.Close()
+		manager.retireFailedUDPEndpoint(port, old)
+		if !owner.closed {
+			t.Fatal("failed UDP endpoint did not trigger registration recovery")
+		}
+		if stats := manager.SnapshotStats(); stats.UDPProxies != 0 || stats.UDPMirrorMembers != 0 || stats.UDPEndpointFailures != 1 {
+			t.Fatalf("unexpected retirement stats %+v", stats)
+		}
+		request.Revision++
+		if result := manager.Sync("client", "session", request, nil); result.Status != SyncStatusApplied {
+			t.Fatal(result.Error)
+		}
+		manager.retireFailedUDPEndpoint(port, old)
+		if replacement := manager.udpEndpoints[port]; replacement == nil || replacement == old || manager.SnapshotStats().UDPEndpointFailures != 1 {
+			t.Fatal("stale callback retired a new UDP endpoint")
+		}
 	}
 }

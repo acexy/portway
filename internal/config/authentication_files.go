@@ -2,10 +2,12 @@ package config
 
 import (
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strings"
 
 	"github.com/acexy/portway/internal/authentication"
 )
@@ -17,14 +19,11 @@ func BuildAuthenticationSnapshot(configuration ServerConfig) (*authentication.Sn
 		0,
 		1+len(configuration.GovernedClients)+len(configuration.ManagedClients),
 	)
-	sharedToken := ""
-	if configuration.Authentication.SharedToken != nil {
-		sharedToken = *configuration.Authentication.SharedToken
-	}
-	if sharedToken != "" {
+	shared := configuration.Authentication.Shared
+	if shared.Enabled && shared.Token != "" {
 		records = append(records, authentication.Record{
 			Context: authentication.Context{Mode: authentication.ModeShared},
-			Token:   sharedToken,
+			Token:   shared.Token,
 		})
 	}
 	for _, client := range configuration.GovernedClients {
@@ -48,20 +47,12 @@ func BuildAuthenticationSnapshot(configuration ServerConfig) (*authentication.Sn
 	return authentication.NewSnapshot(records)
 }
 
-func loadServerAuthenticationFiles(configuration *ServerConfig) error {
-	baseDirectory := "."
-	if configuration.SourcePath != "" {
-		baseDirectory = filepath.Dir(configuration.SourcePath)
-	}
-	governedClients, err := loadGovernedClients(
-		resolveConfigurationPath(baseDirectory, configuration.Authentication.GovernedClientsPath),
-	)
+func loadServerAuthenticationFiles(configuration *ServerConfig, manifest hash.Hash) error {
+	governedClients, err := loadGovernedClients(configuration.Authentication.GovernedClientsDir, manifest)
 	if err != nil {
 		return err
 	}
-	managedClients, err := loadManagedClients(
-		resolveConfigurationPath(baseDirectory, configuration.Authentication.ManagedClientsPath),
-	)
+	managedClients, err := loadManagedClients(configuration.Authentication.ManagedClientsDir, manifest)
 	if err != nil {
 		return err
 	}
@@ -72,31 +63,15 @@ func loadServerAuthenticationFiles(configuration *ServerConfig) error {
 	}
 	configuration.GovernedClients = governedClients
 	configuration.ManagedClients = managedClients
-	if err := validateManagedClientConflicts(managedClients, configuration.Proxies.Mirror); err != nil {
-		return err
-	}
 	if _, err := BuildAuthenticationSnapshot(*configuration); err != nil {
 		return err
 	}
 	return nil
 }
-func resolveConfigurationPath(baseDirectory string, path string) string {
-	if path == "" || filepath.IsAbs(path) {
-		return path
-	}
-	return filepath.Join(baseDirectory, path)
-}
 
-func loadGovernedClients(path string) (map[string]GovernedClientConfig, error) {
+func loadGovernedClients(path string, manifest hash.Hash) (map[string]GovernedClientConfig, error) {
 	clients := make(map[string]GovernedClientConfig)
-	if path == "" {
-		return clients, nil
-	}
-	files, err := authenticationFiles(path)
-	if err != nil {
-		return nil, err
-	}
-	for _, file := range files {
+	err := scanAuthenticationFiles(path, manifest, func(file string, data []byte) error {
 		client := GovernedClientConfig{
 			Permissions: GovernedPermissions{
 				Proxies: GovernedProxyPermissions{
@@ -107,74 +82,75 @@ func loadGovernedClients(path string) (map[string]GovernedClientConfig, error) {
 				},
 			},
 		}
-		if err := loadAuthenticationYAML(file, &client); err != nil {
-			return nil, err
+		if err := decodeYAML(file, data, &client); err != nil {
+			return err
 		}
 		applyGovernedPermissionDefaults(&client.Permissions)
 		clientID := client.Authentication.ClientID
 		if err := validateAuthenticationClientFile(file, clientID, client.Authentication.Token); err != nil {
-			return nil, err
+			return err
 		}
 		if err := validateGovernedPermissions(client.Permissions); err != nil {
-			return nil, fmt.Errorf("validate governed client %q: %w", clientID, err)
+			return fmt.Errorf("validate governed client %q: %w", clientID, err)
 		}
 		if _, duplicate := clients[clientID]; duplicate {
-			return nil, fmt.Errorf("client_id %q is duplicated", clientID)
+			return fmt.Errorf("client_id %q is duplicated", clientID)
 		}
 		clients[clientID] = client
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return clients, nil
 }
 
-func loadManagedClients(path string) (map[string]ManagedClientConfig, error) {
+func loadManagedClients(path string, manifest hash.Hash) (map[string]ManagedClientConfig, error) {
 	clients := make(map[string]ManagedClientConfig)
-	if path == "" {
-		return clients, nil
-	}
-	files, err := authenticationFiles(path)
-	if err != nil {
-		return nil, err
-	}
-	for _, file := range files {
+	err := scanAuthenticationFiles(path, manifest, func(file string, data []byte) error {
 		var client ManagedClientConfig
-		if err := loadAuthenticationYAML(file, &client); err != nil {
-			return nil, err
+		if err := decodeYAML(file, data, &client); err != nil {
+			return err
 		}
 		clientID := client.Authentication.ClientID
 		if err := validateAuthenticationClientFile(file, clientID, client.Authentication.Token); err != nil {
-			return nil, err
+			return err
 		}
 		if client.Configuration.Revision == 0 {
-			return nil, fmt.Errorf(
+			return fmt.Errorf(
 				"validate managed client %q: configuration.revision must be greater than zero",
 				clientID,
 			)
 		}
 		if err := ValidateManagedConfiguration(client.Configuration); err != nil {
-			return nil, fmt.Errorf("validate managed client %q: %w", clientID, err)
+			return fmt.Errorf("validate managed client %q: %w", clientID, err)
 		}
 		if err := validateForwardRules(
-			"permissions.forwards.rules",
-			client.Permissions.Forwards.Rules,
+			"restrictions.forwards.rules",
+			client.Restrictions.Forwards.Rules,
 		); err != nil {
-			return nil, fmt.Errorf("validate managed client %q: %w", clientID, err)
+			return fmt.Errorf("validate managed client %q: %w", clientID, err)
 		}
 		if len(client.Configuration.Forwards) == 0 &&
-			len(client.Permissions.Forwards.Rules) != 0 {
-			return nil, fmt.Errorf(
-				"validate managed client %q: permissions.forwards.rules must be empty without configuration.forwards",
+			len(client.Restrictions.Forwards.Rules) != 0 {
+			return fmt.Errorf(
+				"validate managed client %q: restrictions.forwards.rules must be empty without configuration.forwards",
 				clientID,
 			)
 		}
 		if _, duplicate := clients[clientID]; duplicate {
-			return nil, fmt.Errorf("client_id %q is duplicated", clientID)
+			return fmt.Errorf("client_id %q is duplicated", clientID)
 		}
 		clients[clientID] = client
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return clients, nil
 }
 
-func authenticationFiles(path string) ([]string, error) {
+func openAuthenticationRoot(path string) (*os.Root, error) {
 	directoryInfo, err := os.Lstat(path)
 	if err != nil {
 		return nil, fmt.Errorf("inspect authentication directory %q: %w", path, err)
@@ -185,81 +161,74 @@ func authenticationFiles(path string) ([]string, error) {
 			path,
 		)
 	}
-	entries, err := os.ReadDir(path)
+	root, err := os.OpenRoot(path)
 	if err != nil {
-		return nil, fmt.Errorf("read authentication directory %q: %w", path, err)
+		return nil, fmt.Errorf("open authentication directory %q: %w", path, err)
 	}
-	files := make([]string, 0, len(entries))
+	opened, err := root.Stat(".")
+	if err != nil {
+		root.Close()
+		return nil, fmt.Errorf("inspect opened authentication directory %q: %w", path, err)
+	}
+	if !os.SameFile(directoryInfo, opened) {
+		root.Close()
+		return nil, fmt.Errorf("authentication directory %q changed while opening", path)
+	}
+	return root, nil
+}
+
+func authenticationFiles(root *os.Root) ([]os.FileInfo, error) {
+	directory, err := root.Open(".")
+	if err != nil {
+		return nil, fmt.Errorf("open authentication directory %q: %w", root.Name(), err)
+	}
+	defer directory.Close()
+
+	// Ignore unrelated entries without retaining the whole directory in memory.
+	var files []os.FileInfo
 	var totalBytes int64
-	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) != ".yaml" {
-			continue
+	for {
+		entries, err := directory.ReadDir(128)
+		if err == io.EOF {
+			break
 		}
-		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
-			return nil, fmt.Errorf(
-				"authentication file %q must be a regular file without symbolic links",
-				filepath.Join(path, entry.Name()),
-			)
-		}
-		if len(files) >= maxAuthenticationFiles {
-			return nil, fmt.Errorf(
-				"authentication directory %q exceeds %d YAML files",
-				path,
-				maxAuthenticationFiles,
-			)
-		}
-		info, err := entry.Info()
 		if err != nil {
-			return nil, fmt.Errorf("inspect authentication file %q: %w", entry.Name(), err)
+			return nil, fmt.Errorf("read authentication directory %q: %w", root.Name(), err)
 		}
-		if info.Size() > maxAuthenticationFileBytes {
-			return nil, fmt.Errorf(
-				"authentication file %q exceeds %d bytes",
-				entry.Name(),
-				maxAuthenticationFileBytes,
-			)
+		for _, entry := range entries {
+			name := entry.Name()
+			if filepath.Ext(name) != ".yaml" {
+				continue
+			}
+			if len(files) >= maxAuthenticationFiles {
+				return nil, fmt.Errorf("authentication directory %q exceeds %d YAML files", root.Name(), maxAuthenticationFiles)
+			}
+			info, err := root.Lstat(name)
+			if err != nil {
+				return nil, fmt.Errorf("inspect authentication file %q: %w", name, err)
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("authentication file %q must be a regular file without symbolic links", filepath.Join(root.Name(), name))
+			}
+			if info.Size() > maxAuthenticationFileBytes {
+				return nil, fmt.Errorf("authentication file %q exceeds %d bytes", name, maxAuthenticationFileBytes)
+			}
+			totalBytes += info.Size()
+			if totalBytes > maxAuthenticationTotalBytes {
+				return nil, fmt.Errorf("authentication directory %q exceeds %d total bytes", root.Name(), maxAuthenticationTotalBytes)
+			}
+			files = append(files, info)
 		}
-		totalBytes += info.Size()
-		if totalBytes > maxAuthenticationTotalBytes {
-			return nil, fmt.Errorf(
-				"authentication directory %q exceeds %d total bytes",
-				path,
-				maxAuthenticationTotalBytes,
-			)
-		}
-		files = append(files, filepath.Join(path, entry.Name()))
 	}
-	sort.Strings(files)
+	slices.SortFunc(files, func(left, right os.FileInfo) int {
+		return strings.Compare(left.Name(), right.Name())
+	})
 	return files, nil
 }
 
-func readAuthenticationFile(path string) ([]byte, error) {
-	directory := filepath.Dir(path)
-	name := filepath.Base(path)
-	root, err := os.OpenRoot(directory)
-	if err != nil {
-		return nil, fmt.Errorf("open authentication directory %q: %w", directory, err)
-	}
-	defer root.Close()
-
-	before, err := root.Lstat(name)
-	if err != nil {
-		return nil, fmt.Errorf("inspect authentication file %q: %w", path, err)
-	}
-	if before.Mode()&os.ModeSymlink != 0 || !before.Mode().IsRegular() {
-		return nil, fmt.Errorf(
-			"authentication file %q must be a regular file without symbolic links",
-			path,
-		)
-	}
-	if before.Size() > maxAuthenticationFileBytes {
-		return nil, fmt.Errorf(
-			"authentication file %q exceeds %d bytes",
-			name,
-			maxAuthenticationFileBytes,
-		)
-	}
-
+func readRootAuthenticationFile(root *os.Root, before os.FileInfo) ([]byte, error) {
+	name := before.Name()
+	path := filepath.Join(root.Name(), name)
 	file, err := root.Open(name)
 	if err != nil {
 		return nil, fmt.Errorf("open authentication file %q: %w", path, err)
@@ -269,7 +238,8 @@ func readAuthenticationFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("inspect opened authentication file %q: %w", path, err)
 	}
-	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) {
+	if !opened.Mode().IsRegular() || !os.SameFile(before, opened) || before.Size() != opened.Size() ||
+		!before.ModTime().Equal(opened.ModTime()) {
 		return nil, fmt.Errorf("authentication file %q changed while opening", path)
 	}
 

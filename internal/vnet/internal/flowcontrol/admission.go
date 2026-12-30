@@ -12,6 +12,8 @@ const (
 	MaximumPairFlows  = 1024
 	NewFlowBurst      = 256
 	newFlowsPerSecond = 128
+	cleanupBatchSize  = 256
+	bucketRefillTime  = time.Second * NewFlowBurst / newFlowsPerSecond
 	TCPFlowIdle       = 5 * time.Minute
 	UDPFlowIdle       = time.Minute
 )
@@ -33,6 +35,8 @@ type pairAdmission struct {
 // Idle buckets remain briefly to prevent quota release from resetting rate limits.
 type Admission struct {
 	pairs       map[nodePair]pairAdmission
+	cleanupKeys []nodePair
+	cursor      int
 	nextCleanup time.Time
 }
 
@@ -48,13 +52,8 @@ func (admission *Admission) Admit(flow packetdata.Flow, now time.Time, maximumBu
 	if admission.pairs == nil {
 		admission.pairs = make(map[nodePair]pairAdmission)
 	}
-	if !now.Before(admission.nextCleanup) {
-		for key, state := range admission.pairs {
-			if state.count == 0 && now.Sub(state.updated) >= time.Duration(NewFlowBurst/newFlowsPerSecond)*time.Second {
-				delete(admission.pairs, key)
-			}
-		}
-		admission.nextCleanup = now.Add(time.Second)
+	if len(admission.pairs) > 0 && !now.Before(admission.nextCleanup) {
+		admission.removeIdle(now)
 	}
 	key := makeNodePair(flow.SourceIP, flow.DestinationIP)
 	state, exists := admission.pairs[key]
@@ -62,6 +61,7 @@ func (admission *Admission) Admit(flow packetdata.Flow, now time.Time, maximumBu
 		if len(admission.pairs) >= maximumBuckets {
 			return ErrFlowCapacity
 		}
+		admission.cleanupKeys = append(admission.cleanupKeys, key)
 		state = pairAdmission{tokens: NewFlowBurst, updated: now}
 	}
 	if state.count >= MaximumPairFlows {
@@ -79,6 +79,28 @@ func (admission *Admission) Admit(flow packetdata.Flow, now time.Time, maximumBu
 	state.count++
 	admission.pairs[key] = state
 	return nil
+}
+
+// Spread one pass over a second of admissions without scanning the whole
+// pair table under the router or peer lock. Only this method removes keys.
+func (admission *Admission) removeIdle(now time.Time) {
+	batches := (len(admission.cleanupKeys) + cleanupBatchSize - 1) / cleanupBatchSize
+	admission.nextCleanup = now.Add(time.Second / time.Duration(batches))
+	for range min(cleanupBatchSize, len(admission.cleanupKeys)) {
+		if admission.cursor >= len(admission.cleanupKeys) {
+			admission.cursor = 0
+		}
+		key := admission.cleanupKeys[admission.cursor]
+		state := admission.pairs[key]
+		if state.count != 0 || now.Sub(state.updated) < bucketRefillTime {
+			admission.cursor++
+			continue
+		}
+		delete(admission.pairs, key)
+		last := len(admission.cleanupKeys) - 1
+		admission.cleanupKeys[admission.cursor] = admission.cleanupKeys[last]
+		admission.cleanupKeys = admission.cleanupKeys[:last]
+	}
 }
 
 // Release returns capacity without resetting the pair's rate budget.

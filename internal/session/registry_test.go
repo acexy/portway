@@ -9,212 +9,92 @@ import (
 	"github.com/acexy/portway/internal/protocol"
 )
 
-func TestClientRegistryRejectsDuplicateActiveClient(t *testing.T) {
+func TestClientRegistryRegistrationConflicts(t *testing.T) {
 	registry := NewRegistry()
 	now := time.Now()
-	serverConnection, peerConnection := net.Pipe()
-	defer serverConnection.Close()
-	defer peerConnection.Close()
-
-	_, created, _, sessionError := registry.Register(
-		"client-one",
-		"",
-		"session-one",
-		serverConnection,
-		now,
-	)
-	if !created || sessionError != nil {
-		t.Fatalf("initial registration failed: created=%t error=%v", created, sessionError)
+	if _, created, _, err := registry.Register("client", "", "current", nil, now); !created || err != nil {
+		t.Fatalf("initial registration failed: %v", err)
 	}
-	if !registry.Activate("client-one", "session-one", now) {
-		t.Fatal("initial session was not activated")
+	reject := func(resumeID string, expected protocol.SessionErrorCode) {
+		t.Helper()
+		resumed, created, _, err := registry.Register("client", resumeID, "other", nil, now)
+		retryable := expected == protocol.SessionErrorClientIDRecoveryPending
+		if resumed || created || err == nil || err.Code != expected || err.Retryable != retryable {
+			t.Fatalf("resume ID %q: expected %s (retryable=%t), got %#v", resumeID, expected, retryable, err)
+		}
 	}
 
-	_, _, _, sessionError = registry.Register(
-		"client-one",
-		"",
-		"session-two",
-		serverConnection,
-		now,
-	)
-	if sessionError == nil || sessionError.Code != protocol.SessionErrorClientIDAlreadyOnline {
-		t.Fatalf("expected duplicate client error, got %#v", sessionError)
-	}
-	if sessionError.Retryable {
-		t.Fatal("duplicate active client error must be permanent")
-	}
-}
-
-func TestClientRegistryReportsRecoveryPendingForMatchingActiveSession(t *testing.T) {
-	registry := NewRegistry()
-	now := time.Now()
-	serverConnection, peerConnection := net.Pipe()
-	defer serverConnection.Close()
-	defer peerConnection.Close()
-
-	registry.Register("client-one", "", "session-one", serverConnection, now)
-	registry.Activate("client-one", "session-one", now)
-
-	_, _, _, sessionError := registry.Register(
-		"client-one",
-		"session-one",
-		"session-two",
-		serverConnection,
-		now.Add(time.Second),
-	)
-	if sessionError == nil ||
-		sessionError.Code != protocol.SessionErrorClientIDRecoveryPending ||
-		!sessionError.Retryable {
-		t.Fatalf("expected retryable recovery pending error, got %#v", sessionError)
-	}
-}
-
-func TestClientRegistryRejectsMismatchedActiveSession(t *testing.T) {
-	registry := NewRegistry()
-	now := time.Now()
-	serverConnection, peerConnection := net.Pipe()
-	defer serverConnection.Close()
-	defer peerConnection.Close()
-
-	registry.Register("client-one", "", "session-one", serverConnection, now)
-	registry.Activate("client-one", "session-one", now)
-
-	_, _, _, sessionError := registry.Register(
-		"client-one",
-		"different-session",
-		"session-two",
-		serverConnection,
-		now.Add(time.Second),
-	)
-	if sessionError == nil ||
-		sessionError.Code != protocol.SessionErrorClientIDAlreadyOnline ||
-		sessionError.Retryable {
-		t.Fatalf("expected permanent duplicate client error, got %#v", sessionError)
-	}
-}
-
-func TestClientRegistryKeepsInitializingSessionOutOfHeartbeatLifecycle(t *testing.T) {
-	registry := NewRegistry()
-	now := time.Now()
-	serverConnection, peerConnection := net.Pipe()
-	defer serverConnection.Close()
-	defer peerConnection.Close()
-
-	registry.Register("client-one", "", "session-one", serverConnection, now)
-
-	_, _, _, sessionError := registry.Register(
-		"client-one",
-		"",
-		"session-two",
-		serverConnection,
-		now.Add(time.Second),
-	)
-	if sessionError == nil ||
-		sessionError.Code != protocol.SessionErrorClientIDRecoveryPending ||
-		!sessionError.Retryable {
-		t.Fatalf("expected initializing recovery pending error, got %#v", sessionError)
-	}
-	_, _, _, sessionError = registry.Register(
-		"client-one",
-		"different-session",
-		"session-three",
-		serverConnection,
-		now.Add(time.Second),
-	)
-	if sessionError == nil ||
-		sessionError.Code != protocol.SessionErrorClientIDAlreadyOnline ||
-		sessionError.Retryable {
-		t.Fatalf("expected initializing duplicate client error, got %#v", sessionError)
-	}
-	if heartbeatAccepted(registry, "client-one", "session-one", 1, now.Add(time.Second)) {
+	reject("", protocol.SessionErrorClientIDRecoveryPending)
+	reject("current", protocol.SessionErrorClientIDRecoveryPending)
+	reject("different", protocol.SessionErrorClientIDAlreadyOnline)
+	if heartbeatAccepted(registry, "client", "current", 1, now) {
 		t.Fatal("initializing session accepted a heartbeat")
 	}
-	suspended, expired := registry.Sweep(
-		now.Add(time.Hour),
-		10*time.Second,
-	)
-	if len(suspended) != 0 || len(expired) != 0 {
-		t.Fatalf("initializing session entered heartbeat lifecycle: %v %v", suspended, expired)
+	if suspended, expired := registry.Sweep(now.Add(time.Hour), 10*time.Second); len(suspended)+len(expired) != 0 {
+		t.Fatal("new initializing session entered the heartbeat lifecycle")
 	}
+
+	if !registry.Activate("client", "current", now) {
+		t.Fatal("initial session was not activated")
+	}
+	reject("", protocol.SessionErrorClientIDAlreadyOnline)
+	reject("current", protocol.SessionErrorClientIDRecoveryPending)
+	reject("different", protocol.SessionErrorClientIDAlreadyOnline)
+
+	registry.Disconnect("client", "current", now)
+	reject("", protocol.SessionErrorClientIDRecoveryPending)
+	reject("different", protocol.SessionErrorResumeSessionMismatch)
 }
 
-func TestClientRegistryRejectsNonIncreasingHeartbeatSequence(t *testing.T) {
+func TestClientRegistryHeartbeatSequence(t *testing.T) {
 	registry := NewRegistry()
-	now := time.Now()
-	serverConnection, peerConnection := net.Pipe()
-	defer serverConnection.Close()
-	defer peerConnection.Close()
-
-	registry.Register("client-one", "", "session-one", serverConnection, now)
-	registry.Activate("client-one", "session-one", now)
-	if heartbeatAccepted(registry, "client-one", "session-one", 0, now.Add(time.Second)) {
-		t.Fatal("zero heartbeat sequence was accepted")
+	now := time.Unix(100, 0)
+	registry.Register("client", "", "session", nil, now)
+	registry.Activate("client", "session", now)
+	for _, step := range []struct {
+		sequence uint64
+		accepted bool
+	}{
+		{0, false}, {2, true}, {2, false}, {1, false}, {3, true},
+	} {
+		now = now.Add(time.Second)
+		accepted, reactivated := registry.Heartbeat("client", "session", step.sequence, now)
+		if accepted != step.accepted || reactivated {
+			t.Fatalf("sequence %d: accepted=%t reactivated=%t", step.sequence, accepted, reactivated)
+		}
 	}
-	accepted, reactivated := registry.Heartbeat(
-		"client-one",
-		"session-one",
-		1,
-		now.Add(time.Second),
-	)
-	if !accepted || reactivated {
-		t.Fatal("first heartbeat sequence was rejected")
-	}
-	if heartbeatAccepted(registry, "client-one", "session-one", 1, now.Add(2*time.Second)) {
-		t.Fatal("duplicate heartbeat sequence was accepted")
-	}
-	if heartbeatAccepted(registry, "client-one", "session-one", 0, now.Add(2*time.Second)) {
-		t.Fatal("regressed heartbeat sequence was accepted")
-	}
-	if !heartbeatAccepted(registry, "client-one", "session-one", 2, now.Add(3*time.Second)) {
-		t.Fatal("increasing heartbeat sequence was rejected")
-	}
-	registry.Disconnect("client-one", "session-one", now.Add(4*time.Second))
-	accepted, reactivated = registry.Heartbeat(
-		"client-one",
-		"session-one",
-		3,
-		now.Add(5*time.Second),
-	)
-	if !accepted || !reactivated {
-		t.Fatal("suspended session heartbeat did not report reactivation")
+	registry.Disconnect("client", "session", now)
+	if ok, reactivated := registry.Heartbeat("client", "session", 4, now.Add(time.Second)); !ok || !reactivated {
+		t.Fatal("suspended session did not reactivate")
 	}
 }
 
 func TestClientRegistryRevokesOnlyMatchingAuthenticationGeneration(t *testing.T) {
 	registry := NewRegistry()
 	now := time.Now()
-	firstServer, firstPeer := net.Pipe()
-	defer firstServer.Close()
-	defer firstPeer.Close()
-	secondServer, secondPeer := net.Pipe()
-	defer secondServer.Close()
-	defer secondPeer.Close()
-	first := authentication.Context{
-		Mode:         authentication.ModeGoverned,
-		ClientID:     "client-one",
-		CredentialID: authentication.Selector("first-token-with-at-least-32-random-bytes"),
-		Generation:   1,
+	snapshot, err := authentication.NewSnapshot([]authentication.Record{
+		{Context: authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-one"}, Token: "test-one"},
+		{Context: authentication.Context{Mode: authentication.ModeGoverned, ClientID: "client-two"}, Token: "test-two"},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	second := authentication.Context{
-		Mode:         authentication.ModeGoverned,
-		ClientID:     "client-two",
-		CredentialID: authentication.Selector("second-token-with-at-least-32-random-bytes"),
-		Generation:   1,
+	store := authentication.NewStore(snapshot)
+	var first authentication.Context
+	for _, identity := range store.Load().Contexts() {
+		if identity.ClientID == "client-one" {
+			first = identity
+		}
+		id := "session-" + identity.ClientID
+		registry.RegisterAuthenticated(identity.ClientID, "", id, nil, now, identity)
+		registry.Activate(identity.ClientID, id, now)
 	}
-	registry.RegisterAuthenticated(
-		"client-one", "", "session-one", firstServer, now, first,
-	)
-	registry.Activate("client-one", "session-one", now)
-	registry.RegisterAuthenticated(
-		"client-two", "", "session-two", secondServer, now, second,
-	)
-	registry.Activate("client-two", "session-two", now)
-
-	revoked := registry.RevokeAuthentication([]authentication.Context{first})
+	store.ReplaceRevoking(snapshot, []authentication.Context{first})
+	revoked := registry.RevokeStale(store.Load())
 	if len(revoked) != 1 || revoked[0].ClientID != "client-one" {
 		t.Fatalf("unexpected revoked sessions: %#v", revoked)
 	}
-	if !heartbeatAccepted(registry, "client-two", "session-two", 1, now.Add(time.Second)) {
+	if !heartbeatAccepted(registry, "client-two", "session-client-two", 1, now.Add(time.Second)) {
 		t.Fatal("unrelated session was revoked")
 	}
 }
@@ -225,52 +105,26 @@ func TestClientRegistryResumesSuspendedClient(t *testing.T) {
 	oldConnection, oldPeer := net.Pipe()
 	defer oldConnection.Close()
 	defer oldPeer.Close()
-	newConnection, newPeer := net.Pipe()
-	defer newConnection.Close()
-	defer newPeer.Close()
 
-	registry.Register("client-one", "", "session-one", oldConnection, now)
-	registry.Activate("client-one", "session-one", now)
-	registry.Disconnect("client-one", "session-one", now.Add(time.Second))
-
-	resumed, created, previousConnection, sessionError := registry.Register(
-		"client-one",
-		"session-one",
-		"session-two",
-		newConnection,
-		now.Add(2*time.Second),
-	)
-	if sessionError != nil || !resumed || created {
-		t.Fatalf(
-			"resume failed: resumed=%t created=%t error=%v",
-			resumed,
-			created,
-			sessionError,
-		)
+	registry.Register("client", "", "old", oldConnection, now)
+	registry.Activate("client", "old", now)
+	registry.Disconnect("client", "old", now)
+	resumed, created, previous, err := registry.Register("client", "old", "new", nil, now)
+	if err != nil || !resumed || created || previous != oldConnection {
+		t.Fatalf("resume: resumed=%t created=%t returned old connection=%t err=%v", resumed, created, previous == oldConnection, err)
 	}
-	if previousConnection != oldConnection {
-		t.Fatal("resume did not return the previous connection")
-	}
-	if !registry.Activate("client-one", "session-two", now.Add(2*time.Second)) {
+	if !registry.Activate("client", "new", now) {
 		t.Fatal("resumed session was not activated")
 	}
-
-	// A delayed cleanup from the old handler must not suspend the new session.
-	registry.Disconnect("client-one", "session-one", now.Add(3*time.Second))
-	if !heartbeatAccepted(registry, "client-one", "session-two", 1, now.Add(4*time.Second)) {
-		t.Fatal("new session was changed by stale cleanup")
+	registry.Disconnect("client", "old", now)
+	if accepted, reactivated := registry.Heartbeat("client", "new", 1, now.Add(time.Second)); !accepted || reactivated {
+		t.Fatal("stale cleanup changed the new session")
 	}
 }
 
 func TestClientRegistryRejectsResumeWithDifferentAuthenticationContext(t *testing.T) {
 	registry := NewRegistry()
 	now := time.Now()
-	oldConnection, oldPeer := net.Pipe()
-	defer oldConnection.Close()
-	defer oldPeer.Close()
-	newConnection, newPeer := net.Pipe()
-	defer newConnection.Close()
-	defer newPeer.Close()
 	originalAuthentication := authentication.Context{
 		Mode:         authentication.ModeGoverned,
 		ClientID:     "client-one",
@@ -280,166 +134,55 @@ func TestClientRegistryRejectsResumeWithDifferentAuthenticationContext(t *testin
 	differentAuthentication := originalAuthentication
 	differentAuthentication.Generation = 2
 
-	registry.RegisterAuthenticated(
-		"client-one", "", "session-one", oldConnection, now, originalAuthentication,
-	)
-	registry.Activate("client-one", "session-one", now)
-	registry.Disconnect("client-one", "session-one", now.Add(time.Second))
-
-	resumed, created, _, sessionError := registry.RegisterAuthenticated(
-		"client-one",
-		"session-one",
-		"session-two",
-		newConnection,
-		now.Add(2*time.Second),
-		differentAuthentication,
-	)
-	if resumed || created || sessionError == nil ||
-		sessionError.Code != protocol.SessionErrorAuthenticationFailed {
-		t.Fatalf(
-			"authentication-changing resume result: resumed=%t created=%t error=%v",
-			resumed,
-			created,
-			sessionError,
-		)
+	registry.RegisterAuthenticated("client-one", "", "old", nil, now, originalAuthentication)
+	registry.Activate("client-one", "old", now)
+	registry.Disconnect("client-one", "old", now)
+	resumed, created, _, err := registry.RegisterAuthenticated("client-one", "old", "new", nil, now, differentAuthentication)
+	if resumed || created || err == nil || err.Code != protocol.SessionErrorAuthenticationFailed {
+		t.Fatalf("changed credentials: resumed=%t created=%t err=%v", resumed, created, err)
 	}
-
-	resumed, created, _, sessionError = registry.RegisterAuthenticated(
-		"client-one",
-		"session-one",
-		"session-three",
-		newConnection,
-		now.Add(3*time.Second),
-		originalAuthentication,
-	)
-	if !resumed || created || sessionError != nil {
-		t.Fatalf("original authentication could not resume: %v", sessionError)
-	}
-}
-
-func TestClientRegistryRejectsPreviousSessionIDAfterSuccessfulResume(t *testing.T) {
-	registry := NewRegistry()
-	now := time.Now()
-	oldConnection, oldPeer := net.Pipe()
-	defer oldConnection.Close()
-	defer oldPeer.Close()
-	newConnection, newPeer := net.Pipe()
-	defer newConnection.Close()
-	defer newPeer.Close()
-
-	registry.Register("client-one", "", "session-one", oldConnection, now)
-	registry.Activate("client-one", "session-one", now)
-	registry.Disconnect("client-one", "session-one", now.Add(time.Second))
-	resumed, _, _, sessionError := registry.Register(
-		"client-one", "session-one", "session-two", newConnection, now.Add(2*time.Second),
-	)
-	if !resumed || sessionError != nil ||
-		!registry.Activate("client-one", "session-two", now.Add(2*time.Second)) {
-		t.Fatal("failed to establish the resumed session")
-	}
-	registry.Disconnect("client-one", "session-two", now.Add(3*time.Second))
-
-	_, _, _, sessionError = registry.Register(
-		"client-one", "session-one", "session-three", oldConnection, now.Add(4*time.Second),
-	)
-	if sessionError == nil ||
-		sessionError.Code != protocol.SessionErrorResumeSessionMismatch ||
-		sessionError.Retryable {
-		t.Fatalf("previous session ID remained recoverable: %#v", sessionError)
+	resumed, created, _, err = registry.RegisterAuthenticated("client-one", "old", "new", nil, now, originalAuthentication)
+	if !resumed || created || err != nil {
+		t.Fatalf("original authentication could not resume: %v", err)
 	}
 }
 
 func TestClientRegistryEnforcesClientCapacity(t *testing.T) {
 	registry := NewRegistryWithLimit(1)
 	now := time.Now()
-	firstConnection, firstPeer := net.Pipe()
-	defer firstConnection.Close()
-	defer firstPeer.Close()
-	secondConnection, secondPeer := net.Pipe()
-	defer secondConnection.Close()
-	defer secondPeer.Close()
-
-	_, created, _, sessionError := registry.Register(
-		"client-one", "", "session-one", firstConnection, now,
-	)
-	if !created || sessionError != nil {
+	if _, created, _, err := registry.Register("first", "", "one", nil, now); !created || err != nil {
 		t.Fatal("first client was not admitted")
 	}
-	_, _, _, sessionError = registry.Register(
-		"client-two", "", "session-two", secondConnection, now,
-	)
-	if sessionError == nil ||
-		sessionError.Code != protocol.SessionErrorServerCapacityReached ||
-		!sessionError.Retryable {
-		t.Fatalf("expected retryable server capacity error, got %#v", sessionError)
-	}
-}
-
-func TestClientRegistryReportsRecoveryPendingWithoutSessionID(t *testing.T) {
-	registry := NewRegistry()
-	now := time.Now()
-	serverConnection, peerConnection := net.Pipe()
-	defer serverConnection.Close()
-	defer peerConnection.Close()
-
-	registry.Register("client-one", "", "session-one", serverConnection, now)
-	registry.Activate("client-one", "session-one", now)
-	registry.Disconnect("client-one", "session-one", now.Add(time.Second))
-
-	_, _, _, sessionError := registry.Register(
-		"client-one",
-		"",
-		"session-two",
-		serverConnection,
-		now.Add(2*time.Second),
-	)
-	if sessionError == nil ||
-		sessionError.Code != protocol.SessionErrorClientIDRecoveryPending ||
-		!sessionError.Retryable {
-		t.Fatalf("expected retryable recovery pending error, got %#v", sessionError)
+	_, _, _, err := registry.Register("second", "", "two", nil, now)
+	if err == nil || err.Code != protocol.SessionErrorServerCapacityReached || !err.Retryable {
+		t.Fatalf("expected retryable server capacity error, got %#v", err)
 	}
 }
 
 func TestClientRegistryExpiresAfterRecoveryWindow(t *testing.T) {
+	const timeout = 10 * time.Second
 	registry := NewRegistry()
-	now := time.Now()
-	serverConnection, peerConnection := net.Pipe()
-	defer serverConnection.Close()
-	defer peerConnection.Close()
-
-	registry.Register("client-one", "", "session-one", serverConnection, now)
-	registry.Activate("client-one", "session-one", now)
-	suspendedClientIDs, expiredClients := registry.Sweep(
-		now.Add(10*time.Second),
-		10*time.Second,
-	)
-	if len(suspendedClientIDs) != 1 || len(expiredClients) != 0 {
-		t.Fatalf(
-			"unexpected suspension result: suspended=%v expired=%v",
-			suspendedClientIDs,
-			expiredClients,
-		)
+	now := time.Unix(100, 0)
+	connection, peer := net.Pipe()
+	defer connection.Close()
+	defer peer.Close()
+	registry.Register("client", "", "session", connection, now)
+	registry.Activate("client", "session", now)
+	suspended, expired := registry.Sweep(now.Add(timeout), timeout)
+	if len(suspended) != 1 || suspended[0].SessionID != "session" || len(expired) != 0 {
+		t.Fatalf("unexpected suspension: suspended=%v expired=%v", suspended, expired)
 	}
-
-	_, expiredClients = registry.Sweep(
-		now.Add(70*time.Second),
-		10*time.Second,
-	)
-	if len(expiredClients) != 1 || expiredClients[0].ClientID != "client-one" {
-		t.Fatalf("unexpected expiration result: %#v", expiredClients)
+	deadline := now.Add(timeout + RecoveryWindow)
+	_, expired = registry.Sweep(deadline, timeout)
+	if len(expired) != 1 || expired[0].ClientID != "client" || expired[0].Connection != connection {
+		t.Fatalf("unexpected expiration: %#v", expired)
 	}
-	if heartbeatAccepted(registry, "client-one", "session-one", 1, now.Add(71*time.Second)) {
+	if heartbeatAccepted(registry, "client", "session", 1, deadline) {
 		t.Fatal("expired client remained registered")
 	}
 }
 
-func heartbeatAccepted(
-	registry *Registry,
-	clientID string,
-	sessionID string,
-	sequence uint64,
-	now time.Time,
-) bool {
+func heartbeatAccepted(registry *Registry, clientID, sessionID string, sequence uint64, now time.Time) bool {
 	accepted, _ := registry.Heartbeat(clientID, sessionID, sequence, now)
 	return accepted
 }

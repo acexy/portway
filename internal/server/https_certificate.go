@@ -19,6 +19,7 @@ import (
 
 	"github.com/acexy/portway/internal/config"
 	"github.com/acexy/portway/internal/logging"
+	proxyhttp "github.com/acexy/portway/internal/proxy/http"
 )
 
 const maxHTTPSCertificateFileBytes = 4 * 1024 * 1024
@@ -58,7 +59,10 @@ func (manager *httpsCertificateManager) getCertificate(
 	if hello == nil || hello.ServerName == "" {
 		return nil, errors.New("HTTPS client did not provide SNI")
 	}
-	serverName := strings.ToLower(strings.TrimSuffix(hello.ServerName, "."))
+	serverName, err := proxyhttp.NormalizeServerName(hello.ServerName)
+	if err != nil {
+		return nil, fmt.Errorf("invalid HTTPS SNI: %w", err)
+	}
 	snapshot := manager.snapshot.Load()
 	if snapshot == nil {
 		return nil, errors.New("HTTPS certificates are unavailable")

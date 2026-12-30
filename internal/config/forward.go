@@ -4,9 +4,23 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
+	"sort"
 
 	"github.com/acexy/portway/internal/protocol"
 )
+
+// ValidForwardTargetIP ensures the authorized address family matches the
+// actual dial and excludes wildcard, multicast and limited broadcast targets.
+func ValidForwardTargetIP(ip string) bool {
+	address, err := netip.ParseAddr(ip)
+	return err == nil && address.String() == ip && validForwardTargetAddress(address)
+}
+
+func validForwardTargetAddress(address netip.Addr) bool {
+	return !address.Is4In6() && address.Zone() == "" &&
+		(address.IsGlobalUnicast() || address.IsLoopback() || address.IsLinkLocalUnicast())
+}
 
 func validateForwards(forwards []ForwardConfig, field string) error {
 	if len(forwards) > hardMaxBindingsPerClient {
@@ -34,9 +48,8 @@ func validateForwards(forwards []ForwardConfig, field string) error {
 		if forward.Listen.Port == 0 {
 			return fmt.Errorf("%s[%d].listen.port must be between 1 and 65535", field, index)
 		}
-		targetAddress, err := netip.ParseAddr(forward.Target.IP)
-		if err != nil || targetAddress.String() != forward.Target.IP {
-			return fmt.Errorf("%s[%d].target.ip must be a canonical IP address", field, index)
+		if !ValidForwardTargetIP(forward.Target.IP) {
+			return fmt.Errorf("%s[%d].target.ip must be a canonical unicast IP address", field, index)
 		}
 		if forward.Target.Port == 0 {
 			return fmt.Errorf("%s[%d].target.port must be between 1 and 65535", field, index)
@@ -64,52 +77,57 @@ func validateProxyForwardNames(proxies []ProxyConfig, forwards []ForwardConfig) 
 }
 
 func validateForwardServerConfig(configuration ForwardServerConfig) error {
-	if configuration.Configured && len(configuration.Rules) == 0 {
-		return errors.New("forwards.rules must not be empty when forwards is configured")
-	}
 	if configuration.Enabled && len(configuration.Rules) == 0 {
 		return errors.New("forwards.rules must not be empty when forwards.enabled is true")
 	}
 	if err := validateForwardRules("forwards.rules", configuration.Rules); err != nil {
 		return err
 	}
-	return validateUDPConfig(EffectiveForwardUDPConfig(configuration))
+	return validateUDPLimits("forwards.udp", EffectiveForwardUDPConfig(configuration), "max_per_forward")
 }
 
 func validateForwardRules(field string, rules []ForwardIPRule) error {
-	prefixes := make([]netip.Prefix, len(rules))
+	prefixes := make([]indexedRule, len(rules))
 	for index, rule := range rules {
-		prefix, err := netip.ParsePrefix(rule.IPRange)
-		if err != nil || prefix.String() != rule.IPRange || prefix != prefix.Masked() {
-			return fmt.Errorf("%s[%d].ip_range must be a canonical CIDR", field, index)
+		prefix, err := netip.ParsePrefix(rule.CIDR)
+		if err != nil || prefix.String() != rule.CIDR || prefix != prefix.Masked() {
+			return fmt.Errorf("%s[%d].cidr must be a canonical CIDR", field, index)
 		}
-		if len(rule.TCP.PortRanges) == 0 && len(rule.UDP.PortRanges) == 0 {
+		// Only reject entire unusable ranges. Broader rules can still contain
+		// unicast addresses, so Match also validates the concrete destination.
+		address := prefix.Addr()
+		multicastOnly := address.IsMulticast() && (address.Is6() || prefix.Bits() >= 4)
+		if address.Is4In6() || multicastOnly || (prefix.IsSingleIP() && !validForwardTargetAddress(address)) {
+			return fmt.Errorf("%s[%d].cidr must contain a unicast target", field, index)
+		}
+		if rule.TCP != nil && len(rule.TCP) == 0 {
+			return fmt.Errorf("%s[%d].tcp must not be empty", field, index)
+		}
+		if rule.UDP != nil && len(rule.UDP) == 0 {
+			return fmt.Errorf("%s[%d].udp must not be empty", field, index)
+		}
+		if len(rule.TCP) == 0 && len(rule.UDP) == 0 {
 			return fmt.Errorf("%s[%d] must contain tcp or udp port ranges", field, index)
 		}
 		if err := validateSortedPortRanges(
-			fmt.Sprintf("%s[%d].tcp.port_ranges", field, index),
-			rule.TCP.PortRanges,
+			fmt.Sprintf("%s[%d].tcp", field, index),
+			rule.TCP,
 		); err != nil {
 			return err
 		}
 		if err := validateSortedPortRanges(
-			fmt.Sprintf("%s[%d].udp.port_ranges", field, index),
-			rule.UDP.PortRanges,
+			fmt.Sprintf("%s[%d].udp", field, index),
+			rule.UDP,
 		); err != nil {
 			return err
 		}
-		for previousIndex, previous := range prefixes[:index] {
-			if previous.Contains(prefix.Addr()) || prefix.Contains(previous.Addr()) {
-				return fmt.Errorf(
-					"%s[%d].ip_range overlaps %s[%d].ip_range",
-					field,
-					index,
-					field,
-					previousIndex,
-				)
-			}
+		prefixes[index] = indexedRule{prefix: prefix, index: index}
+	}
+	sortPrefixes(prefixes)
+	for i := 1; i < len(prefixes); i++ {
+		if prefixes[i-1].prefix.Overlaps(prefixes[i].prefix) {
+			return fmt.Errorf("%s[%d].cidr overlaps %s[%d].cidr", field, prefixes[i].index, field, prefixes[i-1].index)
 		}
-		prefixes[index] = prefix
 	}
 	return nil
 }
@@ -128,50 +146,78 @@ func validateSortedPortRanges(field string, ranges []PortRange) error {
 	return nil
 }
 
-// ForwardTargetAllowed reports whether one concrete target matches one rule.
-func ForwardTargetAllowed(
-	rules []ForwardIPRule,
-	forwardType protocol.ForwardType,
-	targetIP string,
-	targetPort uint16,
-) bool {
-	_, allowed := MatchingForwardRule(rules, forwardType, targetIP, targetPort)
-	return allowed
+type indexedRule struct {
+	prefix netip.Prefix
+	index  int
 }
 
-// MatchingForwardRule returns the unique rule authorizing one target.
-func MatchingForwardRule(
-	rules []ForwardIPRule,
-	forwardType protocol.ForwardType,
-	targetIP string,
-	targetPort uint16,
-) (ForwardIPRule, bool) {
-	address, err := netip.ParseAddr(targetIP)
-	if err != nil || targetPort == 0 {
-		return ForwardIPRule{}, false
+func sortPrefixes(entries []indexedRule) {
+	slices.SortFunc(entries, func(a, b indexedRule) int {
+		return a.prefix.Addr().Compare(b.prefix.Addr())
+	})
+}
+
+// ForwardRuleIndex borrows validated, immutable rules for one configuration.
+// Non-overlap means only the predecessor of the target address can match.
+type ForwardRuleIndex struct {
+	rules   []ForwardIPRule
+	entries []indexedRule
+}
+
+func IndexForwardRules(rules []ForwardIPRule) ForwardRuleIndex {
+	entries := make([]indexedRule, len(rules))
+	for i, rule := range rules {
+		prefix, err := netip.ParsePrefix(rule.CIDR)
+		if err != nil {
+			return ForwardRuleIndex{}
+		}
+		entries[i] = indexedRule{prefix: prefix, index: i}
 	}
-	for _, rule := range rules {
-		prefix, parseError := netip.ParsePrefix(rule.IPRange)
-		if parseError != nil || !prefix.Contains(address) {
-			continue
-		}
-		var ranges []PortRange
-		switch forwardType {
-		case protocol.ForwardTypeTCP:
-			ranges = rule.TCP.PortRanges
-		case protocol.ForwardTypeUDP:
-			ranges = rule.UDP.PortRanges
-		default:
-			return ForwardIPRule{}, false
-		}
-		for _, portRange := range ranges {
-			if targetPort >= portRange.Start && targetPort <= portRange.End {
-				return rule, true
-			}
-		}
-		return ForwardIPRule{}, false
+	sortPrefixes(entries)
+	return ForwardRuleIndex{rules: rules, entries: entries}
+}
+
+func (index ForwardRuleIndex) lookup(address netip.Addr) (indexedRule, bool) {
+	i := sort.Search(len(index.entries), func(i int) bool {
+		return index.entries[i].prefix.Addr().Compare(address) > 0
+	})
+	if i == 0 || !index.entries[i-1].prefix.Contains(address) {
+		return indexedRule{}, false
 	}
-	return ForwardIPRule{}, false
+	return index.entries[i-1], true
+}
+
+// ForwardRuleMatch identifies only the rule actually used by a binding.
+// Changes to unrelated ports or protocols must not interrupt this binding.
+type ForwardRuleMatch struct {
+	CIDR  string
+	Ports PortRange
+}
+
+func (index ForwardRuleIndex) Match(kind protocol.ForwardType, ip string, port uint16) (ForwardRuleMatch, bool) {
+	address, err := netip.ParseAddr(ip)
+	if err != nil || !validForwardTargetAddress(address) || port == 0 {
+		return ForwardRuleMatch{}, false
+	}
+	entry, ok := index.lookup(address)
+	if !ok {
+		return ForwardRuleMatch{}, false
+	}
+	rule := index.rules[entry.index]
+	var ranges []PortRange
+	switch kind {
+	case protocol.ForwardTypeTCP:
+		ranges = rule.TCP
+	case protocol.ForwardTypeUDP:
+		ranges = rule.UDP
+	default:
+		return ForwardRuleMatch{}, false
+	}
+	ports, allowed := portRangeContaining(ranges, port)
+	if !allowed {
+		return ForwardRuleMatch{}, false
+	}
+	return ForwardRuleMatch{CIDR: rule.CIDR, Ports: ports}, true
 }
 
 // ValidateForwardConfiguration validates cross-file Forward safety boundaries.
@@ -183,9 +229,10 @@ func ValidateForwardConfiguration(configuration ServerConfig) error {
 }
 
 func validateForwardConfiguration(configuration ServerConfig) error {
+	global := IndexForwardRules(configuration.Forwards.Rules)
 	for clientID, client := range configuration.GovernedClients {
 		if err := validateForwardRuleSubset(
-			configuration.Forwards.Rules,
+			"permissions.forwards.rules", global,
 			client.Permissions.Forwards.Rules,
 		); err != nil {
 			return fmt.Errorf("governed client %q: %w", clientID, err)
@@ -193,22 +240,21 @@ func validateForwardConfiguration(configuration ServerConfig) error {
 	}
 	for clientID, client := range configuration.ManagedClients {
 		if err := validateForwardRuleSubset(
-			configuration.Forwards.Rules,
-			client.Permissions.Forwards.Rules,
+			"restrictions.forwards.rules", global,
+			client.Restrictions.Forwards.Rules,
 		); err != nil {
 			return fmt.Errorf("managed client %q: %w", clientID, err)
 		}
-		effectiveRules := configuration.Forwards.Rules
-		if len(client.Permissions.Forwards.Rules) != 0 {
-			effectiveRules = client.Permissions.Forwards.Rules
+		effectiveRules := global
+		if len(client.Restrictions.Forwards.Rules) != 0 {
+			effectiveRules = IndexForwardRules(client.Restrictions.Forwards.Rules)
 		}
 		for index, forward := range client.Configuration.Forwards {
-			if !ForwardTargetAllowed(
-				effectiveRules,
+			if _, allowed := effectiveRules.Match(
 				forward.Type,
 				forward.Target.IP,
 				forward.Target.Port,
-			) {
+			); !allowed {
 				return fmt.Errorf(
 					"managed client %q configuration.forwards[%d] target is not allowed",
 					clientID,
@@ -220,26 +266,15 @@ func validateForwardConfiguration(configuration ServerConfig) error {
 	return nil
 }
 
-func validateForwardRuleSubset(global []ForwardIPRule, child []ForwardIPRule) error {
+func validateForwardRuleSubset(field string, global ForwardRuleIndex, child []ForwardIPRule) error {
 	for childIndex, childRule := range child {
-		childPrefix, _ := netip.ParsePrefix(childRule.IPRange)
-		matched := false
-		for _, globalRule := range global {
-			globalPrefix, _ := netip.ParsePrefix(globalRule.IPRange)
-			if !globalPrefix.Contains(childPrefix.Addr()) ||
-				globalPrefix.Bits() > childPrefix.Bits() {
-				continue
-			}
-			if !portRangesAreSubset(childRule.TCP.PortRanges, globalRule.TCP.PortRanges) ||
-				!portRangesAreSubset(childRule.UDP.PortRanges, globalRule.UDP.PortRanges) {
-				continue
-			}
-			matched = true
-			break
-		}
-		if !matched {
+		childPrefix, err := netip.ParsePrefix(childRule.CIDR)
+		entry, ok := global.lookup(childPrefix.Addr())
+		if err != nil || !ok || entry.prefix.Bits() > childPrefix.Bits() ||
+			!portRangesAreSubset(childRule.TCP, global.rules[entry.index].TCP) ||
+			!portRangesAreSubset(childRule.UDP, global.rules[entry.index].UDP) {
 			return fmt.Errorf(
-				"permissions.forwards.rules[%d] is not a subset of server forwards.rules",
+				"%s[%d] is not a subset of server forwards.rules", field,
 				childIndex,
 			)
 		}
@@ -248,15 +283,9 @@ func validateForwardRuleSubset(global []ForwardIPRule, child []ForwardIPRule) er
 }
 
 func portRangesAreSubset(child []PortRange, parent []PortRange) bool {
-	for _, childRange := range child {
-		contained := false
-		for _, parentRange := range parent {
-			if childRange.Start >= parentRange.Start && childRange.End <= parentRange.End {
-				contained = true
-				break
-			}
-		}
-		if !contained {
+	for _, interval := range child {
+		containing, ok := portRangeContaining(parent, interval.End)
+		if !ok || containing.Start > interval.Start {
 			return false
 		}
 	}

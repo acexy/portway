@@ -43,6 +43,16 @@ func newPeerCertificate(clientID string) (tls.Certificate, string, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: privateKey}, hex.EncodeToString(digest[:]), nil
 }
 
+// ValidFingerprint checks the wire format before storing or forwarding a registration.
+func ValidFingerprint(value string) bool {
+	if len(value) != hex.EncodedLen(sha256.Size) {
+		return false
+	}
+	var digest [sha256.Size]byte
+	_, err := hex.Decode(digest[:], []byte(value))
+	return err == nil
+}
+
 func verifyPeerFingerprint(expected string) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCertificates [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCertificates) != 1 {

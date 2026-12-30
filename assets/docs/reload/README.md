@@ -7,22 +7,23 @@ changes.
 
 ## What is watched
 
-When `portwayd` starts from an explicit configuration file, it scans every
-three seconds:
+`portwayd run` watches `server.yaml` in the directory where you started the server.
+`portwayd run FILE` watches the specified file. In both cases, the server scans
+the main file and any configured authentication directories every three seconds.
 
-- the active server YAML file;
-- `authentication.governed_clients_path`;
-- `authentication.managed_clients_path`;
-- ordinary `*.yaml` files directly inside those directories.
-
-Authentication directories are not scanned recursively. Symbolic links are
-rejected. Relative directory paths are resolved from the server configuration
-file, not from an arbitrary process working directory.
+The server scans only regular `*.yaml` files directly inside `authentication.governed_clients_dir`
+and `authentication.managed_clients_dir`. It rejects symbolic links.
+Resolve these directories using the [configuration file path rules](../getting-started/README.md#commands-and-configuration-files).
 
 ## Atomic candidate behavior
 
-Every scan builds one candidate from the main file and every Governed and
-Managed record:
+The server normally compares the SHA-256 digest of the configuration sources
+with the digest recorded when it loaded the active configuration. If they match,
+the server skips parsing YAML and building a candidate.
+
+If the digests differ or the comparison fails, the server attempts to load the
+main file and all Governed and Managed records as a single candidate. If a reload
+fails, the next scan retries the full load without this preliminary comparison.
 
 ```text
 read all sources
@@ -37,17 +38,15 @@ The candidate is all-or-nothing. If one newly added client file is valid and a
 second file is invalid, neither file is published. The previous generation,
 sessions, listeners, bindings, and proxy behavior remain active.
 
-If startup generated the Shared Token because `shared_token` was empty or was
-omitted without independent authentication directories, later scans reuse that
-same effective Token. They do not silently generate a new credential.
+Shared access requires `authentication.shared.enabled` to be `true`. Reload reuses a token generated at startup. Switching from disabled access or an explicit token to automatic generation requires a restart. To enable Shared during reload, set `authentication.shared.token` as well. Removing an authentication directory never enables Shared access.
 
 ## Which changes require a restart?
 
 | When changes take effect | Server settings |
 |---|---|
 | Online | `log_level`, explicit Shared Token, authentication directories and records, client permissions and quotas, Managed declarations, [mirror groups](../proxy-mirroring/README.md), [Forward](../forward/README.md) rules, switch and UDP parameters |
-| Conditional | [VNet](../vnetwork/README.md) reloads online except for changes to the effective `virtual_network.network_mode`. With HTTPS running, `proxies.https.certificates` entries, paths and contents can change together. Invalid certificates leave the previous set in use. |
-| Restart | `transport.*` (including QUIC certificates), `proxies.bind_ip`, `proxies.http.*`, `proxies.https.listen_address`, `proxies.udp.*`, `security.*` and `operations.*`. Clearing an explicit Shared Token to generate a replacement also requires a restart. |
+| Conditional | [VNet](../vnetwork/README.md) reloads online except for changes to the effective `virtual_network.delivery_mode`. With HTTPS running, `proxies.http.listeners.https.certificates` entries, paths and contents can change together. Invalid certificates leave the previous set in use. |
+| Restart | `transport.*` (including QUIC certificates), `proxies.bind_ip`, `proxies.http.timeouts.*`, `proxies.http.limits.*`, `proxies.http.listeners.http.listen_address`, `proxies.http.listeners.https.listen_address`, `proxies.udp.*`, `security.*` and `operations.*`. |
 
 A `restart_required` error rejects the entire update. Deny-list contents [refresh separately](../security/README.md).
 Restart `portway` after editing its local YAML. Reconnecting does not reread the file.
@@ -55,6 +54,7 @@ Restart `portway` after editing its local YAML. Reconnecting does not reread the
 ## Which connections are interrupted?
 
 - Rotating the Shared Token revokes all Shared sessions. Changing an individual Token or Governed permissions revokes only that client's sessions, including recovery state, bindings, pending tickets and active links.
+- Adding a Governed or Managed record reserves its ClientID. A Shared session using that ID loses its connection and recovery state. Other Shared sessions stay online if their Token is unchanged.
 - Turning off `forwards.enabled` stops Forward listeners and connections. Declarations, permissions, control sessions and proxies remain in place. Clients connecting while disabled also stay online and log `forward_disabled`. Re-enabling restores authorized listeners in the same session.
 - Managed declaration changes roll out independently to each client. Offline clients get the latest configuration when they connect.
 
