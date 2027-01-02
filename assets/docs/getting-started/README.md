@@ -20,7 +20,20 @@ archives include the officially signed `wintun.dll` required by VNet.
 
 **Upgrading an existing deployment**
 
-Upgrade `portway` and `portwayd` together. The wire version stays at 1, but strict message validation can reject fields from a different release. The YAML fields are unchanged.
+Upgrade `portway` and `portwayd` together. The wire version stays at 1, but strict message
+validation can reject fields from a different release.
+
+When upgrading from v0.1.x to v0.2.0, migrate both YAML files using the v0.2.0
+[client](https://github.com/acexy/portway/blob/v0.2.0/config/client.yaml) and
+[server](https://github.com/acexy/portway/blob/v0.2.0/config/server.yaml) templates.
+Port lists, permission scopes, HTTP/UDP settings and VNet delivery settings have changed.
+Shared authentication is disabled by default. If you use it, set
+`authentication.shared.enabled: true` and move the server token from
+`authentication.shared_token` to `authentication.shared.token`.
+Relative paths now resolve from the main YAML file's directory; check certificates,
+authentication directories and the IP deny list before upgrading.
+See the [v0.2.0 release notes](https://github.com/acexy/portway/releases/tag/v0.2.0)
+for the breaking changes.
 
 ## Commands and configuration files
 
