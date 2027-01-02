@@ -19,7 +19,16 @@ brew install acexy/tap/portwayd
 
 **升级已有部署**
 
-请同步升级 `portway` 与 `portwayd`。线协议版本保持为 1，严格的消息校验仍可能拒绝其他版本发送的字段。YAML 字段保持不变。
+请同步升级 `portway` 与 `portwayd`。线协议版本保持为 1，但严格的消息校验仍可能拒绝其他版本发送的字段。
+
+从 v0.1.x 升级到 v0.2.0 时，请按该版本的
+[客户端](https://github.com/acexy/portway/blob/v0.2.0/config/zh/client.yaml)与
+[服务端](https://github.com/acexy/portway/blob/v0.2.0/config/zh/server.yaml)模板迁移两端 YAML。
+端口列表、权限范围、HTTP/UDP 设置和 VNet 递送设置均有变更。
+Shared 认证默认关闭；若继续使用，请设置 `authentication.shared.enabled: true`，
+并将原服务端 `authentication.shared_token` 迁至 `authentication.shared.token`。
+相对路径现以主 YAML 文件所在目录为基准，升级前请核对证书、认证目录和 IP 拒绝列表。
+不兼容变更详见 [v0.2.0 发布说明](https://github.com/acexy/portway/releases/tag/v0.2.0)。
 
 ## 命令与配置文件
 
